@@ -14,6 +14,8 @@ export async function exerciseProvider(t, openOfficialProvider) {
     'https://lf-zt.douyin.com/obj/uc-assets/zt/@byted/x-storage-web/4.0.8/dist/latest/index.html';
   let clock = Date.now(),
     holdReload;
+  const firstPoll = { entered:Promise.withResolvers(), release:Promise.withResolvers() };
+  t.after(()=>firstPoll.release.resolve());
   let clicks = 0,
     helperLoads = 0;
   let selfStatus = 200,
@@ -39,7 +41,7 @@ export async function exerciseProvider(t, openOfficialProvider) {
   }
   const body =
     '<body><button id="entry">登录</button><script>entry.onclick=()=>{console.log("clicked");fetch("/passport/web/get_qrcode/");}</script>';
-  await context.route('**/*', (r) => {
+  await context.route('**/*', async (r) => {
     const path = new URL(r.request().url()).pathname;
     if (path === '/user/self' && holdReload) {
       const gate = holdReload;
@@ -53,6 +55,11 @@ export async function exerciseProvider(t, openOfficialProvider) {
     }
     if (path === pollPath) {
       polls++;
+      if (polls === 1) {
+        firstPoll.entered.resolve();
+        await firstPoll.release.promise;
+        return r.fulfill({headers:{'content-type':'application/json','set-cookie':'uid_tt=rotated; Secure; HttpOnly; Path=/'},body:'{}'});
+      }
       return r.fulfill({
         headers: {
           'content-type': 'application/json',
@@ -63,7 +70,8 @@ export async function exerciseProvider(t, openOfficialProvider) {
     }
     if (path === '/passport/web/validate_code/') {
       sms++;
-      return r.fulfill({ body: '{}' });
+      return r.fulfill({ headers: {'content-type':'application/json',
+        'set-cookie':'sessionid=synthetic-sms; Secure; HttpOnly; Path=/'}, body:'{}' });
     }
     if (path.startsWith('/passport/')) {
       forbiddenCalls++;
@@ -108,6 +116,7 @@ export async function exerciseProvider(t, openOfficialProvider) {
   assert.equal(await native(page, qrPath), false, 'pre-login account check cannot issue a QR');
   assert.equal(await native(page, pollPath, 'POST'), false);
   assert.equal(await native(page, '/passport/web/send_code/', 'POST'), false);
+  await context.addCookies([{name:'sessionid',value:'preexisting',url:'https://www.douyin.com'}]);
   await provider.beginLogin(() => {
     assert.ok(owned);
   });
@@ -168,8 +177,21 @@ export async function exerciseProvider(t, openOfficialProvider) {
   assert.equal(first.phase, 'ready');
   assert.match(first.image, /^data:image\/png;base64,/);
   await provider.qrShown(first.imageToken);
+  const pendingPoll = native(page, pollPath, 'POST');
+  await firstPoll.entered.promise;
+  try {
+    await context.addCookies([{name:'sessionid',value:'unconfirmed',url:'https://www.douyin.com'}]);
+    assert.equal((await provider.loginView()).phase,'ready','first official poll has not responded yet');
+    await context.addCookies([{name:'sessionid',value:'preexisting',url:'https://www.douyin.com'}]);
+  } finally {
+    firstPoll.release.resolve();
+  }
+  assert.equal(await pendingPoll,true);
+  assert.equal((await provider.loginView()).phase,'ready','rotating only uid_tt does not establish a new login');
   assert.equal(await native(page, pollPath, 'POST'), true);
   assert.ok(await provider.sessionKey(), 'normal official Set-Cookie establishes the synthetic session');
+  assert.deepEqual(await provider.loginView(), { phase:'connecting', signedIn:true },
+    'a successful official poll may leave the same QR painted');
   assert.equal(await native(page, '/passport/web/sms_login/', 'POST'), false);
   await context.clearCookies();
   await page.evaluate(() => {
@@ -225,7 +247,9 @@ export async function exerciseProvider(t, openOfficialProvider) {
     { code: 'MANUAL_UNAVAILABLE' }
   );
   assert.equal(await page.locator('body').getAttribute('data-confirmed'), '1');
-  assert.ok(!JSON.stringify(await provider.loginView()).includes('123456'));
+  const stillManual = await provider.loginView();
+  assert.equal(stillManual.phase, 'verification', 'a successful response cannot hide a pending challenge');
+  assert.ok(!JSON.stringify(stillManual).includes('123456'));
   await assert.rejects(provider.manual({ action: 'navigate', url: 'https://fixture.invalid' }));
   await page.evaluate(() => {
     document.body.innerHTML = '<h2>请完成安全验证</h2><p>拖动滑块</p>';
@@ -233,6 +257,11 @@ export async function exerciseProvider(t, openOfficialProvider) {
   const unknown = await provider.loginView();
   assert.equal(unknown.phase, 'verification');
   assert.equal(unknown.manual, null);
+  await page.evaluate(()=>{document.body.innerHTML='<h2>已确认，正在登录</h2>';});
+  assert.deepEqual(await provider.loginView(), {phase:'connecting',signedIn:true},
+    'after the explicit SMS submission the official page can stay on connecting');
+  await page.evaluate(()=>{document.body.innerHTML='<h2>已取消登录</h2>';});
+  await assert.rejects(provider.loginView(),{code:'SOURCE_REFUSED'});
   assert.deepEqual(await provider.self(), { uid: '7345612390836712341', nickname: 'fixture' });
   selfStatus = 403;
   await assert.rejects(
@@ -257,16 +286,22 @@ export async function exerciseProvider(t, openOfficialProvider) {
   await provider.beginLogin(() => assert.ok(owned));
   await page.goto('https://www.douyin.com/').catch(() => {});
   await assert.rejects(provider.loginView(), { code: 'MANUAL_UNAVAILABLE' });
+  await provider.beginLogin(() => assert.ok(owned));
+  await page.evaluate(() => { document.body.innerHTML = '<h2>已确认，正在登录</h2>'; });
+  await context.addCookies([{name:'sessionid',value:'no-authorized-response',url:'https://www.douyin.com'}]);
+  assert.deepEqual(await provider.loginView(),{phase:'connecting'});
+  clock += 31000;
+  await assert.rejects(provider.loginView(),{code:'SOURCE_TIMEOUT'});
   owned = false;
   assert.equal(await native(page, qrPath), false);
   assert.equal(await native(page, pollPath, 'POST'), false);
-  assert.equal(polls, 1);
+  assert.equal(polls, 2);
   assert.equal(forbiddenCalls, 0);
   assert.equal(clicks, 2);
   assert.equal(helperLoads, 1);
 }
 
-export async function delayedStatusDuringVerification(t, makeSource, openOfficialProvider, session) {
+export async function verifyLoginInChromium(t, makeSource, openOfficialProvider, session, mode) {
   const { chromium } = require('playwright-core');
   const browser = await chromium.launch({ headless: true, chromiumSandbox: process.platform === 'linux' });
   t.after(() => browser.close());
@@ -274,7 +309,8 @@ export async function delayedStatusDuringVerification(t, makeSource, openOfficia
     release = Promise.withResolvers(),
     finished = Promise.withResolvers();
   t.after(() => release.resolve());
-  let polls = 0;
+  const pollStatus = mode === 'refused' ? 403 : mode === 'limited' ? 429 : 200;
+  let polls = 0, selfReads = 0, smsSubmits = 0;
   const contexts = [];
   async function createContext(saved) {
     const context = await browser.newContext({
@@ -301,6 +337,7 @@ export async function delayedStatusDuringVerification(t, makeSource, openOfficia
         }
         try {
           await route.fulfill({
+            status:pollStatus,
             headers: {
               'content-type': 'application/json',
               'set-cookie': 'sessionid=' + (delayed ? 'late' : 'first') + '; Secure; HttpOnly; Path=/'
@@ -314,7 +351,12 @@ export async function delayedStatusDuringVerification(t, makeSource, openOfficia
         }
         return;
       }
+      if (path === '/passport/web/validate_code/') {
+        smsSubmits++;
+        return route.fulfill({headers:{'content-type':'application/json','set-cookie':'sessionid=first; Secure; HttpOnly; Path=/'},body:'{}'});
+      }
       if (path === '/aweme/v1/web/user/profile/self/') {
+        selfReads++;
         const cookie = (await req.allHeaders()).cookie || '';
         return route.fulfill({
           json: {
@@ -351,15 +393,18 @@ export async function delayedStatusDuringVerification(t, makeSource, openOfficia
       return wait ? done : undefined;
     }, wait);
   }
-  assert.equal(await poll(true), 200);
-  await poll(false);
-  await entered.promise;
-  let verified;
-  try {
-    // Confirmation invalidates the old QR document. Its routes stay closed while
-    // the already-issued official reply finishes applying the session cookie.
+  assert.equal(await poll(true), pollStatus);
+  if (pollStatus !== 200) {
+    await assert.rejects(source.loginView(session,login.viewId),
+      {code:pollStatus === 429 ? 'SOURCE_RATE_LIMITED' : 'SOURCE_REFUSED'});
+    assert.equal(source.account(),null);
+    assert.equal(selfReads,0);
+    return;
+  }
+  if (mode === 'revoked') {
+    await poll(false);
+    await entered.promise;
     await contexts[0].clearCookies();
-    await page.evaluate(() => { document.body.innerHTML = '<h2>已确认，正在登录</h2>'; });
     await page.reload().catch(() => {});
     await page.evaluate(() => { document.body.innerHTML = '<h2>安全验证</h2><p>拖动滑块</p>'; });
     const challenge = await source.loginView(session, login.viewId);
@@ -373,14 +418,39 @@ export async function delayedStatusDuringVerification(t, makeSource, openOfficia
     assert.equal(await poll(true), 0, 'revoked document cannot start another passport poll');
     assert.equal(polls, 2);
     await contexts[0].addCookies([{name:'sessionid',value:'first',url:'https://www.douyin.com'}]);
-    const success = await source.loginView(session, login.viewId);
+  } else if (mode === 'sms') {
+    await contexts[0].clearCookies();
+    await page.evaluate(() => {
+      document.body.innerHTML = '<div role="dialog" style="position:absolute;top:50px;left:50px;width:460px;height:400px;background:white"><h2>短信验证</h2><input placeholder="短信验证码"><button>确认</button></div>';
+      document.querySelector('button').onclick = async () => {
+        await fetch('/passport/web/validate_code/',{method:'POST',body:new URLSearchParams({fixture:'explicit'})});
+        document.body.innerHTML = '<h2>已确认，正在登录</h2>';
+      };
+    });
+    const challenge = await source.loginView(session, login.viewId);
+    assert.ok(challenge.manual.code);
+    assert.equal(source.account(),null);
+    assert.equal(smsSubmits,0);
+    const response = page.waitForResponse(r => new URL(r.url()).pathname === '/passport/web/validate_code/');
+    const submitted = await source.manualLogin(session, login.viewId, {action:'submit',panelId:challenge.manual.panelId,code:'123456'});
+    assert.ok(['verification','connecting','success'].includes(submitted.phase));
+    await response;
+    if (submitted.phase !== 'success') await page.waitForSelector('h2:text("已确认，正在登录")');
+    assert.equal(smsSubmits,1);
+  } else {
+    assert.equal(await page.locator('canvas.qrcode').isVisible(), true);
+  }
+  let success;
+  try {
+    success = await source.loginView(session, login.viewId);
     assert.equal(success.phase, 'success');
-    verified = success.account;
     assert.deepEqual(await source.loginView(session, login.viewId), success);
+    assert.equal(selfReads,2,'one UID verification in the login browser and one in the clean reader');
   } finally {
     release.resolve();
   }
-  await finished.promise;
+  if (mode === 'revoked') await finished.promise;
+  const verified = success.account;
   assert.equal(verified.uid, '101');
   assert.equal(contexts.length, 2);
   assert.equal(contexts[0].pages().length, 0);

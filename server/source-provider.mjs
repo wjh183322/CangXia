@@ -131,7 +131,14 @@ const panelScript = new Function(
   'options',
   `return (${inspectLoginPanel})(${readVerificationPanel},options)`
 );
-const stateScript = new Function(`const {phase,kind}=(${readQrPage})({});return {phase,kind}`);
+function inspectLoginState(readPage) {
+  const lines = (document.body?.innerText ?? '').split(/\r?\n/);
+  const refused = /^(?:(?:用户|你|您)?已(?:取消|拒绝)(?:本次)?(?:扫码|授权)?登录|登录已(?:取消|拒绝))[。！!]?$/;
+  if (lines.some(line => refused.test(line.trim()))) return {phase:'refused'};
+  const {phase,kind} = readPage({});
+  return {phase,kind};
+}
+const stateScript = new Function(`return (${inspectLoginState})(${readQrPage})`);
 async function launchContext(saved) {
   const browser = await chromium.launch({ headless: true, chromiumSandbox: process.platform === 'linux' });
   try {
@@ -165,7 +172,7 @@ export async function openOfficialProvider(
       login,
       attempt,
       pendingRead;
-    const pollViews = new WeakMap();
+    const confirmationRequests = new WeakMap();
     let startup = !forLogin,
       clicked = false;
     let startupNav;
@@ -337,6 +344,7 @@ export async function openOfficialProvider(
       }
       const view = live(),
         route = url.pathname.replace(/\/$/, '');
+      if (view.issueFailure) return false;
       if (route === '/passport/web/get_qrcode') {
         if (method !== 'GET' || view.issueRequest || now() >= view.openUntil) return false;
         view.issueRequest = request;
@@ -355,12 +363,13 @@ export async function openOfficialProvider(
         )
           return false;
         const state = await page.evaluate(stateScript);
+        if (['limited', 'refused', 'expired', 'verification'].includes(state.phase)) return false;
         if (!['scanned', 'connecting'].includes(state.phase) && (await bitmap())?.hash !== view.shown)
           return false;
         if (live() !== view || !view.shown || view.remaining <= 0 || now() >= view.pollUntil) return false;
         view.remaining--;
-        view.pollSent = true;
-        pollViews.set(request, { view, image: view.shown });
+        view.confirmation ??= { kind: 'qr', until: view.pollUntil };
+        confirmationRequests.set(request, view.confirmation);
         return true;
       }
       const action = view.manual;
@@ -374,17 +383,21 @@ export async function openOfficialProvider(
         now() >= action.until
       )
         return false;
+      if (action.submit) {
+        view.confirmation = { kind: 'sms', until: now() + 45000 };
+        confirmationRequests.set(request, view.confirmation);
+      }
       view.manual = null;
       return true;
     }
     page.on('response', (response) => {
-      const poll = pollViews.get(response.request());
-      const polled = poll?.view;
-      if (polled && polled === attempt && polled.shown === poll.image) {
-        if (response.status() === 200) polled.polled = true;
+      const confirmation = confirmationRequests.get(response.request());
+      if (confirmation && confirmation === attempt?.confirmation) {
+        if (response.status() === 200) confirmation.responded = true;
         else {
-          polled.issueFailure = response.status() === 429 ? 'limited' : 'refused';
-          polled.shown = null;
+          attempt.issueFailure = response.status() === 429 ? 'limited' : 'refused';
+          attempt.confirmation = null;
+          attempt.shown = null;
         }
       }
       const view = login;
@@ -516,9 +529,9 @@ export async function openOfficialProvider(
         stop.removeEventListener('abort', cancel);
       }
     }
-    async function sessionKey() {
+    async function sessionKey(includeUid = true) {
       const cookies = (await context.cookies(origin)).filter(
-        c => ['sessionid', 'sessionid_ss', 'uid_tt'].includes(c.name) && c.value
+        c => (['sessionid', 'sessionid_ss'].includes(c.name) || (includeUid && c.name === 'uid_tt')) && c.value
       );
       if (!cookies.some(c => ['sessionid', 'sessionid_ss'].includes(c.name))) return null;
       return createHash('sha256')
@@ -526,18 +539,26 @@ export async function openOfficialProvider(
         .digest('hex');
     }
     async function completion(view, phase) {
-      if (now() >= view.pollUntil) return { phase: 'expired' };
-      if (phase === 'connecting') view.completeUntil ??= Math.min(now() + 10000, view.pollUntil);
-      if (view.completeUntil && now() >= view.completeUntil)
-        throw new SourceError('SOURCE_TIMEOUT', '等待手机确认后的登录会话超时，请核验账号或刷新二维码。');
-      const key = await sessionKey();
+      const confirmation = view.confirmation;
+      if (view.issueFailure) return pollFailure(view);
+      if (!confirmation) throw unsupported();
+      if (phase === 'connecting') confirmation.completeUntil ??= Math.min(now() + 10000, confirmation.until);
+      const key = await sessionKey(false);
       view.check();
       if (view.issueFailure) return pollFailure(view);
-      if (view.polled && key && key !== view.initialKey) return { phase: 'connecting', signedIn: true };
+      if (now() >= confirmation.until) return { phase: 'expired' };
+      if (confirmation.completeUntil && now() >= confirmation.completeUntil)
+        throw new SourceError('SOURCE_TIMEOUT', '等待手机确认后的登录会话超时，请核验账号或刷新二维码。');
+      if (confirmation === view.confirmation && confirmation.responded && key &&
+          key !== view.initialKey && key !== confirmation.challengeKey)
+        return { phase: 'connecting', signedIn: true };
       return { phase };
     }
-    function pollFailure(view) {
-      if (view.issueFailure === 'limited') return { phase: 'limited' };
+    function pollFailure(view, reason = view.issueFailure) {
+      view.issueFailure = reason;
+      view.confirmation = null;
+      view.shown = null;
+      if (reason === 'limited') return { phase: 'limited' };
       throw new SourceError('SOURCE_REFUSED', '抖音未接受此次扫码登录，请检查官方登录要求。');
     }
     return {
@@ -566,7 +587,7 @@ export async function openOfficialProvider(
         fixed(
           async () => {
             check();
-            login = { check, opening: true, openUntil: now() + 30000, remaining: 24, initialKey: await sessionKey() };
+            login = { check, opening: true, openUntil: now() + 30000, remaining: 24, initialKey: await sessionKey(false) };
             attempt = login;
             clicked = false;
             await page.goto(home, { waitUntil: 'domcontentloaded', timeout: 15000 });
@@ -602,18 +623,21 @@ export async function openOfficialProvider(
           const view = live();
           if (view.issueFailure) return pollFailure(view);
           const state = await page.evaluate(stateScript);
+          if (state.phase === 'refused') return pollFailure(view, 'refused');
           if (['limited', 'expired'].includes(state.phase)) {
             view.shown = null;
             view.image = null;
             view.issued = false;
             view.manual = null;
-            view.polled = false;
+            view.confirmation = null;
             return { phase: state.phase };
           }
           const panel = await page.evaluate(panelScript, { key, action: 'locate' });
           if (state.phase === 'verification' || panel?.challenge) {
             view.passive = false;
-            view.polled = false;
+            if (!view.challenged && view.confirmation?.kind === 'qr')
+              view.confirmation.challengeKey = await sessionKey(false);
+            view.challenged = true;
             view.shown = null;
             view.image = null;
             const manual = panel?.challenge ? await page.evaluate(smsControls, { key, panel }) : null;
@@ -626,27 +650,33 @@ export async function openOfficialProvider(
             return { phase: 'verification', manual: null };
           }
           manualPanel = null;
-          if (['scanned', 'connecting'].includes(state.phase))
-            return view.pollSent && view.shown ? completion(view, state.phase) : { phase: state.phase };
+          if (['scanned', 'connecting'].includes(state.phase)) {
+            if (view.confirmation) return completion(view, state.phase);
+            if (now() >= (view.pollUntil ?? view.openUntil)) throw expired();
+            return { phase: state.phase };
+          }
           const unread = () => view.issued && !view.pollUntil && now() >= view.observeUntil;
           const unpainted = () => new SourceError('SOURCE_TIMEOUT', '抖音二维码未能显示，请刷新。');
           if (panel?.id && view.issued) {
             if (unread()) throw unpainted();
-            if (view.remaining <= 0 || (view.pollUntil && now() >= view.pollUntil))
-              return { phase: 'expired' };
+            if (view.pollUntil && now() >= view.pollUntil) return { phase: 'expired' };
             const qr = await bitmap();
             if (qr && live() === view) {
               if (view.image !== qr.hash) {
-                view.pollSent = view.polled = false;
-                view.completeUntil = null;
+                view.confirmation = null;
                 view.image = qr.hash;
                 view.shown = null;
                 view.token = randomUUID();
               }
+              if (view.confirmation) {
+                const result = await completion(view, view.remaining ? 'ready' : 'connecting');
+                if (result.phase !== 'ready') return result;
+              }
+              if (!view.remaining) return { phase: 'expired' };
               return { phase: 'ready', image: 'data:image/png;base64,' + qr.png, imageToken: view.token };
             }
           }
-          if (view.pollSent && view.shown && !panel?.id) return completion(view, 'connecting');
+          if (view.confirmation && !panel?.id) return completion(view, 'connecting');
           if (panel?.loginEntry === 'ready' && !clicked) {
             if (live() !== view) throw unsupported();
             clicked = true;
@@ -654,7 +684,7 @@ export async function openOfficialProvider(
             const result = await page.evaluate(panelScript, { key, action: 'open' });
             clicked = result?.loginEntry === 'clicked';
           } else if (
-            !panel?.id &&
+            !view.issueRequest && !view.challenged && !panel?.id &&
             (await context.cookies(origin)).some(
               (c) => ['sessionid', 'sessionid_ss'].includes(c.name) && c.value
             )
@@ -672,10 +702,11 @@ export async function openOfficialProvider(
           if (error.code !== 'MANUAL_UNAVAILABLE' || login || !view) throw error;
           view.check();
           if (view.issueFailure) return pollFailure(view);
-          if (!view.pollSent || !view.shown) throw error;
+          if (!view.confirmation) throw error;
           return fixed(async () => {
             const state = await page.evaluate(stateScript);
             const panel = await page.evaluate(panelScript, { key, action: 'locate' });
+            if (state.phase === 'refused') return pollFailure(view, 'refused');
             if (state.phase === 'verification' || panel?.challenge) return { phase: 'verification', manual: null };
             if (['limited', 'expired'].includes(state.phase)) return { phase: state.phase };
             return completion(view, 'connecting');
@@ -700,6 +731,7 @@ export async function openOfficialProvider(
             throw unsupported();
           view.manual = {
             node: approved.node,
+            submit: command.action === 'submit',
             until: now() + 3000,
             routes:
               command.action === 'send'

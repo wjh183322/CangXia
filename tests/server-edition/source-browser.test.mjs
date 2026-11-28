@@ -826,21 +826,21 @@ test('successful verification detaches the reader from a late login response', a
   assert.equal(reader.uid, '101');
   assert.notEqual(login, reader);
 });
-test(
-  'a delayed native QR status response cannot set credentials in the verified Chromium reader',
-  { timeout: 12000 },
-  async (t) => {
+for (const [mode, title] of [
+  ['revoked','a delayed native QR status response cannot set credentials in the verified Chromium reader'],
+  ['refused','a refused first native poll cannot verify an account'],
+  ['limited','a limited first native poll cannot verify an account'],
+  ['painted','a confirmed session verifies the bound UID while the original QR remains painted'],
+  ['sms','an explicitly submitted SMS challenge verifies the bound UID on the connecting screen']
+]) {
+  test(title, { timeout:12000 }, async t => {
     const { library, root, session } = setup(t);
     const { openOfficialProvider } = await import('../../server/source-provider.mjs');
-    const { delayedStatusDuringVerification } = await import('./source-provider-fixture.mjs');
-    await delayedStatusDuringVerification(
-      t,
-      (openProvider) => createSourceBrowser({ library, root, openProvider }),
-      openOfficialProvider,
-      session
-    );
-  }
-);
+    const { verifyLoginInChromium } = await import('./source-provider-fixture.mjs');
+    await verifyLoginInChromium(t, openProvider => createSourceBrowser({ library, root, openProvider }),
+      openOfficialProvider, session, mode);
+  });
+}
 test(
   'native redirect, history, passive reload completion, cancellation and deadline share only the approved document',
   { timeout: 20000 },

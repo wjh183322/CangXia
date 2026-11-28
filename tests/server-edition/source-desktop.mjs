@@ -77,6 +77,7 @@ app.whenReady().then(async () => {
     await assert.rejects(js(detached,'window.cangxia.state()'),/无使用权/);
     scenario('confirm');
     await waitFor(() => js(win, "document.querySelector('.account-button')?.textContent.includes('样本')"));
+    await waitFor(() => detached.isDestroyed() && js(win, "!document.querySelector('.modal')"));
     assert.equal(await js(win, 'window.cangxia.state().then(s=>s.account.uid)'), '7345612390836712341');
     let opened;
     shell.openExternal = async (url) => {
