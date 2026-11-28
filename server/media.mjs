@@ -163,11 +163,14 @@ export async function refreshAudio({ downloads, session, id }) {
   });
 }
 export function displayCover(media) {
+  const saved = media.filter(row => row.saved);
   return (
-    media.find((row) => row.key === 'cover-hd') ||
+    saved.find((row) => row.key === 'cover-hd') ||
+    saved.find((row) => row.key === 'cover') ||
+    saved.find((row) => row.key === 'image-0') ||
+    saved.find((row) => row.key.startsWith('retained-image-')) ||
+    saved.find((row) => row.key === 'thumbnail') ||
     media.find((row) => row.key === 'cover') ||
-    media.find((row) => row.key === 'image-0' && row.saved) ||
-    media.find((row) => row.key.startsWith('retained-image-')) ||
     media.find((row) => row.key === 'thumbnail') ||
     media.find((row) => row.key === 'image-0') ||
     null

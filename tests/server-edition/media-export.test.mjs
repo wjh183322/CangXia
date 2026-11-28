@@ -12,7 +12,7 @@ import { openLibrary } from '../../server/library.mjs';
 import { createDownloads } from '../../server/downloads.mjs';
 import { createSessionService } from '../../server/session.mjs';
 import { createHttpsService } from '../../server/http.mjs';
-import { parseRange } from '../../server/media.mjs';
+import { displayCover, parseRange } from '../../server/media.mjs';
 import { ServerClient, pinnedMedia } from '../../electron/server-client.mjs';
 import { ServerMedia, mediaURL } from '../../electron/server-media.mjs';
 import { registerCatalogueHandlers } from '../../electron/server-ipc.mjs';
@@ -200,8 +200,22 @@ async function fixture(t, { audioBytes = music, readDetail, removalHook, interce
     }
   };
 }
+test('poster selection preserves typed cover priority and remote thumbnail fallback', () => {
+  const saved = key => ({key, saved:true}), source = key => ({key, saved:false});
+  const hd = saved('cover-hd'), cover = saved('cover'), image = saved('image-0');
+  const retained = saved('retained-image-fixture'), remoteCover = source('cover');
+  const thumbnail = source('thumbnail'), remoteImage = source('image-0');
+  assert.equal(displayCover([retained,image,cover,hd]),hd);
+  assert.equal(displayCover([retained,image,cover]),cover);
+  assert.equal(displayCover([remoteCover,retained,image]),image);
+  assert.equal(displayCover([remoteCover,retained]),retained);
+  assert.equal(displayCover([remoteImage,thumbnail,remoteCover]),remoteCover);
+  assert.equal(displayCover([remoteImage,thumbnail]),thumbnail);
+});
 test('retained media plays offline only through its current registration and verified file', async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, {
+    interceptAsset: async url => url === base+'offline-cover' ? new Response(null,{status:404}) : null
+  });
   const dir = path.join(f.downloads.layout.media, 'retained');
   fs.mkdirSync(dir);
   const file = path.join(dir,'video.mp4');
@@ -251,10 +265,16 @@ test('retained media plays offline only through its current registration and ver
   fs.unlinkSync(path.join(dir,'redirect'));
   fs.unlinkSync(outside);
   fs.writeFileSync(path.join(dir,'photo.png'),png);
-  f.library.write(db => db.prepare("UPDATE media_files SET relative_path='retained/photo.png',size=?,sha256=? WHERE id='retained-video'").run(png.length,hash(png)));
-  const photo = (await detail()).media[0];
-  assert.equal(photo.kind,'image');
-  assert.equal(photo.resourceId,(await detail()).mediaCover.resourceId);
+  f.library.write(db => {
+    db.prepare("UPDATE media_files SET relative_path='retained/photo.png',size=?,sha256=? WHERE id='retained-video'").run(png.length,hash(png));
+    db.prepare("UPDATE works SET body=json_set(body,'$.coverUrls',json_array(?)) WHERE id='99'").run(base+'offline-cover');
+  });
+  const posterDetail = await detail();
+  assert.ok(posterDetail.media.some(m => m.key === 'cover' && !m.saved));
+  const photo = posterDetail.media.find(m => m.kind === 'image' && m.saved);
+  const page = await f.client.query('list-works',{source:'library'});
+  assert.deepEqual(page.items.find(w => w.id === '99').mediaCover,photo);
+  assert.deepEqual(posterDetail.mediaCover,photo);
   const preview = await f.manager.protocol(new Request(mediaURL(f.client.grant.libraryId,photo)),f.client.epoch);
   assert.deepEqual(Buffer.from(await preview.arrayBuffer()),png);
   f.library.write(db => db.prepare("DELETE FROM media_files WHERE id='retained-video'").run());
