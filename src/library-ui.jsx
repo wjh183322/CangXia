@@ -36,12 +36,19 @@ export function CoverAction({local,onBrowse,onDetail,children,...props}) {
   }} onDoubleClick={()=>{clearTimeout(timer.current);onDetail();}}>{children}</button>;
 }
 export function mediaFor(work) {
-  const assets=(work?.localRecord?.assets||[]).filter(a=>a.exists);
+  const assets=[], retained=[];
+  for(const asset of work?.localRecord?.assets||[]) {
+    if(!asset.exists) continue;
+    if(work.serverMedia && asset.saved && asset.key.startsWith('retained-')) retained.push(asset);
+    else assets.push(asset);
+  }
+  const firstKind=work?.type==='video'?'video':'image';
+  retained.sort((a,b)=>Number(b.kind===firstKind)-Number(a.kind===firstKind));
   if(work?.type==='video'){
     const cover=assets.find(a=>a.key===work.localRecord?.hdCover?.key)||assets.filter(a=>a.kind==='image').sort((a,b)=>(b.width||0)*(b.height||0)-(a.width||0)*(a.height||0))[0];
-    return [...(cover?[cover]:[]),...assets.filter(a=>a.kind==='video')];
+    return [...retained,...(cover?[cover]:[]),...assets.filter(a=>a.kind==='video')];
   }
-  return [...assets.filter(a=>a.kind==='image').sort((a,b)=>Number(a.key.replace('image-',''))-Number(b.key.replace('image-',''))),...assets.filter(a=>a.kind==='video')];
+  return [...retained,...assets.filter(a=>a.kind==='image').sort((a,b)=>Number(a.key.replace('image-',''))-Number(b.key.replace('image-',''))),...assets.filter(a=>a.kind==='video')];
 }
 export function Viewer({work,index,total,onWork,onClose,onDetail,suspended,api}) {
   const [mediaIndex,setMediaIndex]=useState(0), [error,setError]=useState(false);

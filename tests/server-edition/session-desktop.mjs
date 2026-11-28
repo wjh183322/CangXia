@@ -185,8 +185,12 @@ assert.ok(await js(gate, 'document.body.innerText.includes("连接 NAS 资料库
     await waitFor(()=>js(win,"document.querySelector('[data-work-id]')?.dataset.workId==='99'"));
     assert.equal(await js(win,`document.querySelector('[data-work-id="99"] .nas-source-badge').textContent`),'已保留文件');
     await capture(win,'nas-library-files');
+    const sourceKeys = id => js(win,`window.cangxia.workDetail(${JSON.stringify(id)}).then(w=>w.media.filter(m=>!m.saved).map(m=>m.key))`);
+    assert.deepEqual(await sourceKeys('99'),['video','cover']);
     await clickWork(0);
+    await waitFor(()=>js(win,"document.querySelector('.viewer header strong')?.textContent==='保留的视频'"));
     await waitFor(()=>js(win,"document.querySelector('.viewer video')?.videoWidth===64"));
+    assert.match(await js(win,"document.querySelector('.viewer video').currentSrc"),/retained-video-/);
     await js(win,"var keptVideo=document.querySelector('.viewer video'); keptVideo.currentTime=1; keptVideo.play()");
     await waitFor(()=>js(win,"keptVideo.currentTime>1.15"));
     await js(win,"document.querySelector('[aria-label=关闭浏览模式]').click()");
@@ -201,6 +205,9 @@ assert.ok(await js(gate, 'document.body.innerText.includes("连接 NAS 资料库
     await waitFor(()=>js(win,"document.querySelector('[data-work-id]')?.dataset.workId==='9007199254740993123'"));
     await clickWork(1);
     await waitFor(()=>js(win,"document.querySelector('.viewer header strong')?.textContent==='目录 1'"));
+    assert.deepEqual(await sourceKeys('9007199254740993124'),['image-0']);
+    await waitFor(()=>js(win,"document.querySelector('.viewer img')?.naturalWidth===1"));
+    assert.match(await js(win,"document.querySelector('.viewer img').src"),/retained-image-/);
     const down=()=>js(win,"document.querySelector('[aria-label=下一个作品]').click()");
     const up=()=>js(win,"document.querySelector('[aria-label=上一个作品]').click()");
     hold={id:'9007199254740993125'};await down();await waitFor(()=>hold.release);

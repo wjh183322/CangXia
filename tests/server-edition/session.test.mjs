@@ -198,7 +198,11 @@ test(
         fs.writeFileSync(file,bytes);
         conn.prepare('INSERT INTO media_files VALUES(?,?,?,?,?)').run(key,id,filename,bytes.length,createHash('sha256').update(bytes).digest('hex'));
       };
-      conn.prepare('INSERT INTO works VALUES (?,?,?)').run('99','保留的视频',JSON.stringify({type:'video',author:{nickname:'春'}}));
+      // Allowed candidates are unavailable in this isolated library without source credentials.
+      const offline = 'https://p3.douyinpic.com/offline-fixture/';
+      conn.prepare('INSERT INTO works VALUES (?,?,?)').run('99','保留的视频',JSON.stringify({
+        type:'video', author:{nickname:'春'}, videoUrls:[offline+'video.mp4'], coverUrls:[offline+'cover.jpg']
+      }));
       conn.exec("INSERT INTO removal_batches VALUES('retained','family','records',0,'done',0,'{}'); INSERT INTO removed_work_records VALUES('99','retained')");
       writeMedia('99','retained-video','retained/video.mp4',fs.readFileSync(new URL('./fixtures/media-preview.mp4',import.meta.url)));
       const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==','base64');
@@ -206,7 +210,7 @@ test(
         ('author:spring','88','春','{"id":"spring","name":"春"}',1,0)`);
       for(let i=0;i<43;i++){
         const id=String(9007199254740993123n+BigInt(i));
-        conn.prepare('INSERT INTO works VALUES(?,?,?)').run(id,'目录 '+i,JSON.stringify({type:'images',author:{uid:'77',nickname:'春'},tags:['春游'],images:[{width:20,height:10}]}));
+        conn.prepare('INSERT INTO works VALUES(?,?,?)').run(id,'目录 '+i,JSON.stringify({type:'images',author:{uid:'77',nickname:'春'},tags:['春游'],images:[{width:20,height:10,urls:i===1?[offline+'image.jpg']:[]}]}));
         if(i<4)writeMedia(id,'f'+i,i+'/image.png',png);
         if(i<3)conn.prepare("INSERT INTO source_members VALUES('folder:77',?,?,0)").run(id,2-i);
         if(i===0||i===2)conn.prepare("INSERT INTO source_members VALUES('author:spring',?,?,0)").run(id,2-i);
