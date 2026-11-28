@@ -105,7 +105,7 @@ app.whenReady().then(async () => {
     // tests a stable confirmed catalogue revision, after the independent audio write settles.
     await wait(()=>js("window.cangxia.downloadPage({tab:'all'}).then(r=>r.jobs.some(j=>j.id==='audio:42'&&j.downloadState==='complete'))"),'audio registration before export');
     await escape();
-    await button('全部作品');
+    await js("[...document.querySelectorAll('.main-nav button, nav button')].find(b=>b.textContent.includes('NAS 媒体库')).click()");
     await visible('[data-work-id="43"]');
     await button('账号收藏');
     await visible('[data-work-id="43"]');

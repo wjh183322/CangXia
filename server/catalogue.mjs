@@ -1,4 +1,4 @@
-import {hasMedia,checking,complete,savedStatus,installDownloadStatus} from './download-resources.mjs';
+import {hasMedia,mediaBytes,checking,complete,savedStatus,installDownloadStatus} from './download-resources.mjs';
 import {mediaList,displayCover} from './media.mjs';
 import { createHmac } from 'node:crypto';
 import {
@@ -31,7 +31,7 @@ function strings(input, max = 100) {
 function scopeOptions(input) {
   const { source = 'total', sort = 'original', filter = {} } = input;
   if (
-    !['total', 'all', 'media', 'empty','maintenance'].includes(source) &&
+    !['total', 'all', 'media', 'empty','maintenance','library','library-collections','library-authors'].includes(source) &&
     !(
       typeof source === 'string' &&
       /^(?:folder:\d{1,40}|author:[A-Za-z0-9_-]{1,240}|media-folder:\d{1,40})$/.test(source)
@@ -53,6 +53,7 @@ function scopeOptions(input) {
       localTags: strings(filter.localTags ?? []),
       localTagMode: option(filter.localTagMode ?? 'any', ['all', 'any']),
       source: option(filter.source ?? 'all', ['all', 'available', 'unavailable', 'unchecked', 'unknown']),
+      content: option(filter.content ?? 'all', ['all', 'records', 'files', 'partial']),
       downloaded: option(filter.downloaded ?? 'all', ['all', 'complete', 'unsaved', 'missing', 'checking'])
     }
   };
@@ -65,7 +66,20 @@ function pageNumber(input) {
 }
 const srcState =
   "CASE WHEN json_extract(w.body,'$.remoteState')='unavailable' THEN 'unavailable' ELSE coalesce(json_extract(w.body,'$.sourceStatus.state'),'unchecked') END";
-const bytes = '(SELECT sum(size) FROM media_files WHERE work_id=w.id)';
+const bytes = mediaBytes;
+export const visibleRecord = "(coalesce(json_extract(w.body,'$.readHidden'),0)=0 AND NOT EXISTS(SELECT 1 FROM removed_work_records r WHERE r.work_id=w.id))";
+const collections = "(s.source_id='total' OR s.source_id LIKE 'folder:%')";
+const authors = "s.source_id LIKE 'author:%'";
+const memberOf = predicate => `EXISTS(SELECT 1 FROM source_members s WHERE s.work_id=w.id AND ${predicate})`;
+export function libraryOverview(db) {
+  const row = db.prepare(`WITH catalogue AS MATERIALIZED (
+    SELECT w.id, ${visibleRecord} AS visible, ${bytes} AS bytes FROM works w
+  ) SELECT count(*) AS total, coalesce(sum(bytes),0) AS bytes, count(bytes) AS mediaCount,
+    count(*) FILTER(WHERE visible AND ${memberOf(collections)}) AS collections,
+    count(*) FILTER(WHERE visible AND ${memberOf(authors)}) AS authors
+    FROM catalogue w WHERE visible OR bytes IS NOT NULL`).get();
+  return {counts:{all:row.total,collection:row.collections,author:row.authors},bytes:row.bytes,mediaCount:row.mediaCount};
+}
 const resolvedPerson = `cx_person(p.person,coalesce(
   (SELECT body FROM source_creator_profiles WHERE id='uid:'||json_extract(p.person,'$.uid')),
   (SELECT body FROM source_creator_profiles WHERE json_extract(body,'$.secUid')=nullif(json_extract(p.person,'$.secUid'),'') LIMIT 1)
@@ -88,13 +102,13 @@ function installFunctions(db) {
 function build({ source, sort, filter: f }) {
   let from = ' FROM works w',
     order = 'w.rowid';
-  const where = ["coalesce(json_extract(w.body,'$.readHidden'),0)=0"],
-    args = [];
-  const visibleRecord='NOT EXISTS(SELECT 1 FROM removed_work_records r WHERE r.work_id=w.id)';
-  if(source==='maintenance')where.push('('+visibleRecord+' OR EXISTS(SELECT 1 FROM media_files WHERE work_id=w.id))');
+  const where = [], args = [];
+  if (source === 'library' || source === 'maintenance') where.push(`(${visibleRecord} OR ${hasMedia})`);
   else if (source !== 'media' && !source.startsWith('media-folder:')) where.push(visibleRecord);
   if (source === 'empty') where.push('0');
-  else if (source === 'all' || source === 'media' || source==='maintenance') {
+  else if (['all','media','maintenance','library','library-collections','library-authors'].includes(source)) {
+    if (source === 'library-collections') where.push(memberOf(collections));
+    if (source === 'library-authors') where.push(memberOf(authors));
     from += " LEFT JOIN source_members m ON m.work_id=w.id AND m.source_id='total'";
     order = 'm.position IS NULL,m.order_generation DESC,m.position,w.rowid';
   } else {
@@ -110,6 +124,9 @@ function build({ source, sort, filter: f }) {
     where.push(sql);
     args.push(arg);
   };
+  if (f.content === 'records') where.push(`NOT ${hasMedia}`);
+  if (f.content === 'files') where.push(hasMedia);
+  if (f.content === 'partial') where.push(`${hasMedia} AND NOT (${checking}) AND NOT (${complete})`);
   if (f.type !== 'all') add("json_extract(w.body,'$.type')=?", f.type);
   if (f.source !== 'all') add(srcState + '=?', f.source);
   if (f.downloaded === 'complete') where.push(complete);
@@ -154,7 +171,7 @@ function summary(db, id) {
   const detail = readWorkDetail(db, { id });
   const media = db
     .prepare(
-      `SELECT ${hasMedia} AS local,${complete} AS downloaded,${bytes} AS size,${savedStatus} AS saved_status FROM works w WHERE id=?`
+      `SELECT ${hasMedia} AS local,${visibleRecord} AS record_visible,${complete} AS downloaded,${bytes} AS size,${savedStatus} AS saved_status FROM works w WHERE id=?`
     )
     .get(id);
   const rows = db
@@ -179,7 +196,8 @@ function summary(db, id) {
     coverFailed:!!coverFailure,coverFailureVersion:coverFailure?.version??null,
     author,
     coAuthors,
-    recordSources,
+    recordSources: media.record_visible ? recordSources : [],
+    recordVisible: !!media.record_visible,
     images: [],
     imageCount: images.length,
     light: true,
@@ -198,7 +216,7 @@ function summary(db, id) {
 }
 import { currentHDCover } from './files.mjs';
 export function catalogueDetail(db, { id }) {
-  if (typeof id==='string' && db.prepare("SELECT 1 FROM removed_work_records WHERE work_id=? AND NOT EXISTS (SELECT 1 FROM media_files WHERE work_id=? AND lower(relative_path) NOT LIKE '%.json')").get(id,id)) return null;
+  if (typeof id === 'string' && db.prepare(`SELECT 1 FROM works w WHERE id=? AND NOT ${visibleRecord} AND NOT ${hasMedia}`).get(id)) return null;
   const detail = readWorkDetail(db, { id });
   if (!detail) return null;
   installFunctions(db);
@@ -242,13 +260,31 @@ export function cataloguePosition(db, input, owner) {
   return { position: row?.position ?? -1, revision };
 }
 export function catalogueChoices(db, input, owner) {
-  const { from, args, order } = context(db, { source: input.source }, owner);
-  const kind = option(input.kind, ['authors', 'tags', 'myTags']);
+  const kind = option(input.kind, ['authors', 'tags', 'myTags', 'library-folders', 'library-authors']);
+  const filter = scopeOptions(input).filter;
+  if (kind === 'authors') filter.author = '';
+  if (kind === 'tags') filter.tags = [];
+  if (kind === 'myTags') filter.localTags = [];
+  const { from, args, order } = context(db, { source: input.source ?? (kind === 'myTags' ? 'library' : 'total'), filter }, owner);
   const q = value(input.query ?? '')
       .trim()
       .toLocaleLowerCase(),
     page = pageNumber(input.page ?? 1),
     offset = (page - 1) * 50;
+  if (kind.startsWith('library-')) {
+    const folders = kind === 'library-folders';
+    const id = "CASE WHEN s.source_id='total' THEN '__all__' ELSE substr(s.source_id,8) END";
+    const name = "CASE WHEN s.source_id='total' THEN '总收藏' ELSE coalesce(nullif(r.name,''),substr(s.source_id,8)) END";
+    const groups = ` FROM source_members s JOIN works w ON w.id=s.work_id
+      LEFT JOIN read_sources r ON r.source_id=s.source_id
+      WHERE ${visibleRecord} AND ${folders ? collections : authors} AND instr(cx_lower((${name})||' '||s.source_id),?)>0
+      GROUP BY s.source_id`;
+    const total = db.prepare('SELECT count(*) n FROM (SELECT 1'+groups+')').get(q).n;
+    const pages = Math.max(1, Math.ceil(total/50)), selectedPage = Math.min(page,pages);
+    const items = db.prepare(`SELECT ${id} id,${name} name, count(*) count, (r.added=0 OR r.missing=1) removed${groups}
+      ORDER BY (s.source_id='total') DESC,r.rowid IS NULL,r.rowid,s.source_id LIMIT 50 OFFSET ?`).all(q,(selectedPage-1)*50);
+    return {items,page:selectedPage,pages};
+  }
   const ordered = `SELECT w.id,w.body,row_number() OVER(ORDER BY ${order}) AS rank${from}`;
   if (kind === 'authors') {
     // Keep the Map insertion order used by the original dropdown. Its latest
@@ -275,11 +311,11 @@ export function catalogueChoices(db, input, owner) {
   const sourceTags = `WITH ordered AS (${ordered}), seen AS (SELECT t.value AS tag,rank,t.key AS ordinal,
       row_number() OVER(PARTITION BY t.value ORDER BY rank,t.key) AS occurrence FROM ordered,json_each(ordered.body,'$.tags') t)
       SELECT tag FROM seen WHERE occurrence=1 AND instr(cx_lower(tag),?)>0 ORDER BY rank,ordinal`;
-  const localTags = `SELECT t.tag FROM work_tags t JOIN works w ON w.id=t.work_id WHERE instr(cx_lower(t.tag),?)>0
-      GROUP BY t.tag ORDER BY min(w.rowid),min(t.rowid)`;
+  const localTags = `WITH ordered AS (${ordered}) SELECT t.tag FROM ordered JOIN work_tags t ON t.work_id=ordered.id
+      WHERE instr(cx_lower(t.tag),?)>0 GROUP BY t.tag ORDER BY min(rank),min(t.rowid)`;
   const rows = db
     .prepare(kind === 'myTags' ? localTags : sourceTags)
-    .all(...(kind === 'myTags' ? [] : args), q);
+    .all(...args, q);
   const collator = new Intl.Collator('zh-CN');
   rows.sort((a, b) => collator.compare(a.tag, b.tag));
   return {

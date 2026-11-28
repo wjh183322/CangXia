@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { catalogueRevision, confirmedSelection } from './catalogue.mjs';
+import { catalogueRevision, confirmedSelection, visibleRecord } from './catalogue.mjs';
 import { removeMembership } from './memberships.mjs';
 import { createTrashAdapter } from './trash.mjs';
 import { registeredAssetProof, withWorkFiles } from './files.mjs';
@@ -223,7 +223,10 @@ export function createRemovalService({ library, files }) {
       } catch (e) {
         reason = e.message;
       }
+    let eligible = 0;
     for (const id of ids) {
+      if (scope === 'records' && !db.prepare(`SELECT 1 FROM works w WHERE w.id=? AND ${visibleRecord}`).get(id)) continue;
+      eligible++;
       const work = db.prepare('SELECT title,body FROM works WHERE id=?').get(id);
       const members = db.prepare('SELECT * FROM source_members WHERE work_id=? ORDER BY source_id').all(id);
       const media = asset==='audio'
@@ -254,8 +257,6 @@ export function createRemovalService({ library, files }) {
           db
             .prepare('SELECT version FROM membership_removals WHERE source_id=? AND work_id=?')
             .get(source, id)?.version || 0;
-        if (scope === 'records' && db.prepare('SELECT 1 FROM removed_work_records WHERE work_id=?').get(id))
-          throw stale();
         putItem(db, token, ordinal++, id, {
           title: work.title,
           work: JSON.parse(work.body),
@@ -266,10 +267,11 @@ export function createRemovalService({ library, files }) {
         });
       }
     }
+    if (!eligible) throw error('所选作品的读取记录均已移除。');
     if (scope === 'files' && !files) reason = '所选作品没有已登记文件。';
     mark(db, token, 'preview', {
       ...previewOwner(owner),
-      count,
+      count: eligible,
       files,
       relations,
       source,

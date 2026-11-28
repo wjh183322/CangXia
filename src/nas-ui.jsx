@@ -3,8 +3,8 @@ import {Archive,Cloud,Folder,Heart,Info,Search,Users,HardDrive} from 'lucide-rea
 import './nas-ui.css';
 const fmt=n=>Number(n||0).toLocaleString('zh-CN');
 const bytes=n=>n>=1073741824?`${(n/1073741824).toFixed(1)} GB`:`${(n/1048576).toFixed(1)} MB`;
-export function NASTabs({tab,library,onChange}){
- return <div className="nas-classification"><div className="nas-tabs" role="tablist" aria-label="NAS 备份分类">{[['all','全部备份',Archive],['collection','收藏备份',Heart],['author','作者备份',Users]].map(([id,label,Icon])=><button type="button" key={id} id={'nas-tab-'+id} role="tab" aria-selected={tab===id} aria-controls="nas-work-panel" onClick={()=>onChange(id)}><Icon size={17}/><span>{label}</span><small>{fmt(library.counts[id])}</small></button>)}</div><p className="nas-count-note"><Info size={13}/>同一作品可出现在多个分类，全部备份只计一次</p></div>;
+export function NASTabs({tab,library,onChange,mediaLibrary=false}){
+ return <div className="nas-classification"><div className="nas-tabs" role="tablist" aria-label={mediaLibrary?'NAS 媒体库分类':'NAS 备份分类'}>{[['all','全部备份',Archive],['collection','收藏备份',Heart],['author','作者备份',Users]].map(([id,label,Icon])=><button type="button" key={id} id={'nas-tab-'+id} role="tab" aria-selected={tab===id} aria-controls="nas-work-panel" onClick={()=>onChange(id)}><Icon size={17}/><span>{mediaLibrary?{all:'全部',collection:'收藏',author:'作者'}[id]:label}</span><small>{fmt(library.counts[id])}</small></button>)}</div><p className="nas-count-note"><Info size={13}/>同一作品可出现在多个分类，{mediaLibrary?'全部作品':'全部备份'}只计一次</p></div>;
 }
 export function NASSidebar({tab,library,collection,author,query,setQuery,onCollection,onAuthor}){
  if(tab==='all')return <section className="nas-context nas-overview" aria-label="备份概况"><h3>备份概况</h3>{[[Archive,'作品总数',fmt(library.counts.all)],[Heart,'收藏关联',fmt(library.counts.collection)],[Users,'作者关联',fmt(library.counts.author)],[HardDrive,'媒体大小',bytes(library.bytes)]].map(([Icon,label,value])=><div key={label}><Icon size={17}/><span>{label}</span><strong>{value}</strong></div>)}</section>;

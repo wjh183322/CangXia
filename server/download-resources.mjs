@@ -149,8 +149,13 @@ export function matchesSavedTarget(asset,target,urls) {
   return !!target.sourceIdentity || asset.observationIdentity===candidateDigest(urls);
 }
 
-export const hasMedia=`EXISTS(SELECT 1 FROM media_files m LEFT JOIN archive_assets a ON a.id=m.id
-  WHERE m.work_id=w.id AND (a.kind IN ('video','image','audio') OR (a.id IS NULL AND lower(m.relative_path) NOT LIKE '%.json')))`;
+// Legacy registrations predate archive_assets. Count recognized media files, alongside typed assets.
+const legacyMediaExtensions = ['mp4','mov','m4v','webm','mkv','jpg','jpeg','png','webp','gif','avif','heic','bmp','m4a','mp3','aac','wav','ogg','flac'];
+const legacyMedia = legacyMediaExtensions.map(ext => "lower(m.relative_path) LIKE '%." + ext + "'").join(' OR ');
+const mediaRows = ` FROM media_files m LEFT JOIN archive_assets a ON a.id=m.id
+  WHERE m.work_id=w.id AND m.size>0 AND ((a.kind IN ('video','image','audio') AND lower(m.relative_path) NOT LIKE '%.json') OR (a.id IS NULL AND (${legacyMedia})))`;
+export const hasMedia = `EXISTS(SELECT 1${mediaRows})`;
+export const mediaBytes = `(SELECT sum(m.size)${mediaRows})`;
 export const savedStatus="coalesce((SELECT status FROM maintenance_file_state WHERE work_id=w.id),json_extract(w.body,'$.localStatus'),'')";
 export const checking=savedStatus+" IN ('checking','unknown')";
 // Only registered typed assets can satisfy a required key. A pre-manifest library may still

@@ -2,6 +2,8 @@ import { abortable } from '../electron/browser-api.mjs';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createReadStore, saveWorks, validatePage } from './read-store.mjs';
+import { visibleRecord } from './catalogue.mjs';
+import { hasMedia } from './download-resources.mjs';
 import { sourceKey } from './memberships.mjs';
 import { authorEntryVersion, boundIdentity, sourceFromKey } from './read-sources.mjs';
 import { stepSummary, jobSummary } from './read-history.mjs';
@@ -770,8 +772,9 @@ export function readState(db, state) {
   for (const row of db.prepare('SELECT * FROM read_sources WHERE uid=? ORDER BY rowid').all(uid ?? '')) {
     if(row.source_id.startsWith('author:')&&!row.added)continue;
     const item = { ...JSON.parse(row.body), added: !!row.added, remoteMissing: !!row.missing };
-    item.savedCount=db.prepare('SELECT count(*) AS n FROM source_members m WHERE source_id=? AND NOT EXISTS(SELECT 1 FROM removed_work_records r WHERE r.work_id=m.work_id)').get(row.source_id).n;
-    item.mediaCount=db.prepare("SELECT count(*) AS n FROM source_members m WHERE source_id=? AND EXISTS (SELECT 1 FROM media_files f WHERE f.work_id=m.work_id AND lower(f.relative_path) NOT LIKE '%.json')").get(row.source_id).n;
+    const counts=db.prepare(`SELECT count(*) FILTER(WHERE ${visibleRecord}) savedCount,
+      count(*) FILTER(WHERE ${hasMedia}) mediaCount FROM source_members m JOIN works w ON w.id=m.work_id WHERE m.source_id=?`).get(row.source_id);
+    Object.assign(item,counts);
     if (row.source_id.startsWith('folder:')) state.collections.push(item);
     else {
       const last = summaryByKey(row.source_id)[0];

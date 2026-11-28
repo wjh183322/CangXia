@@ -48,7 +48,7 @@ export function DeletionPendingPanel({Modal,api,storage,progress,revision,onClos
 
 const removalNames={membership:'移除当前来源归属',records:'移除作品记录',files:'删除 NAS 文件','restore-records':'恢复作品记录','restore-files':'还原 NAS 文件'};
 const removalStates={preview:'等待确认',running:'正在处理',paused:'已暂停',done:'已完成',restoring:'正在还原',restored:'已还原',cancelled:'已结束剩余项目',checking:'正在核对原文件'};
-const sourceName=source=>source==='total'?'总收藏':source?.startsWith('folder:')?'收藏夹 '+source.slice(7):source?.startsWith('author:')?'作者 '+source.slice(7):'全部作品';
+const sourceName=source=>source==='total'?'总收藏':source?.startsWith('folder:')?'收藏夹 '+source.slice(7):source?.startsWith('author:')?'作者 '+source.slice(7):'NAS 媒体库';
 export function ServerRemovalDialog({Modal,api,initial,onClose,onConfirm,onVerify}){
   const [plan,setPlan]=useState(initial),[busy,setBusy]=useState(false),[error,setError]=useState('');
   async function action(fn){setBusy(true);setError('');try{await fn();}catch(e){setError(e.message);}finally{setBusy(false);}}
@@ -58,10 +58,10 @@ export function ServerRemovalDialog({Modal,api,initial,onClose,onConfirm,onVerif
   return <Modal title={removalNames[plan.scope]} onClose={()=>dismiss()} dismissible={!busy}>
     <div className="modal-content"><h3>{plan.count} 个作品</h3>
       {plan.scope==='membership'&&<p>从{sourceName(plan.source)}移除 {plan.relations} 条归属。下次读取该来源且平台返回作品时，归属会自动恢复。其他来源和 {plan.files} 个已登记文件保留。</p>}
-      {plan.scope==='records'&&<p>在全部作品和来源列表中移除记录。回执保存作品、标签和 {plan.relations} 条归属的恢复信息；{plan.files} 个 NAS 文件继续在媒体库可用。</p>}
+      {plan.scope==='records'&&<p>在 NAS 媒体库和来源列表中移除读取记录。回执保存作品、标签和 {plan.relations} 条归属的恢复信息；{plan.files} 个 NAS 文件继续在媒体库可用。</p>}
       {plan.scope==='files'&&<p>将下列 {plan.files} 个登记文件移入已验证的 NAS 回收位置。所有来源共用这些文件。作品记录、{plan.relations} 条来源归属和本机缓存保留。</p>}
       {plan.scope==='restore-files'&&<p>将 {plan.files} 个文件还原至下列原路径。每个文件核对身份和 SHA-256；原路径已被占用时暂停。</p>}
-      {plan.scope==='restore-records'&&<p>恢复作品在原来源和全部作品中的显示，保留已登记的标签、文件和次序。</p>}
+      {plan.scope==='restore-records'&&<p>恢复作品在原来源和 NAS 媒体库中的显示，保留已登记的标签、文件和次序。</p>}
       {plan.manualReconcile&&<p>旧回执未记录持久卷标识。若无法重新绑定，请在绿联回收站逐项执行「还原」，然后核对下列对应文件。藏匣核对原位置的文件身份和 SHA-256 后更新登记。</p>}
       {plan.items.map((i,n)=><p key={n}>{i.title} · {i.workId}{i.path&&<><br/>{i.path} · {i.size} 字节<br/>原路径：{i.original||'待核对'}<br/>回收位置：{i.recycled||'待核对'}<br/>SHA-256：{i.sha256}{readOnly&&<><br/>处理结果：{({ready:'待处理',done:'已完成',cancelled:'已取消',restored:'已还原'})[i.state]}</>}{plan.manualReconcile&&(i.state==='ready'||(plan.scope==='files'&&i.state==='done'))&&<button className="button secondary" disabled={busy} onClick={()=>action(async()=>{await api.controlRemoval({token:plan.token,action:'manual',ordinal:i.ordinal,restored:true});onClose();})}>此文件已手动还原，核对并登记</button>}</>}</p>)}
       <div><button className="text-button" disabled={busy||!plan.offset} onClick={()=>action(async()=>setPlan(await api.removalStatus({token:plan.token,offset:plan.offset-20})))}>上一页</button>

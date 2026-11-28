@@ -56,15 +56,15 @@ export function useCatalogue(api, enabled, options, page, revision, onError, rel
   };
 }
 
-export function CatalogueChoices({ api, source, kind, value, onChange, mode, onMode, onError }) {
+export function CatalogueChoices({ api, source, filter, kind, value, onChange, mode, onMode, onError }) {
   const [query, setQuery] = useState(''),
     [page, setPage] = useState(1),
     [loaded, setLoaded] = useState(null);
-  const key = JSON.stringify([source, kind, query, page]);
+  const key = JSON.stringify([source, filter, kind, query, page]);
   useEffect(() => {
     let current = true;
     api
-      .catalogueChoices({ source, kind, query, page })
+      .catalogueChoices({ source, filter, kind, query, page })
       .then((report) => {
         if (current) setLoaded({ key, report });
       })
@@ -116,4 +116,13 @@ export function CatalogueChoices({ api, source, kind, value, onChange, mode, onM
       )}
     </>
   );
+}
+
+export function LibrarySourceBadge({work}) {
+  const sources = work.recordSources ?? [];
+  const categories = [];
+  if (sources.some(key => !key.startsWith('author:'))) categories.push('收藏');
+  if (sources.some(key => key.startsWith('author:'))) categories.push('作者');
+  const label = categories.join(' · ') || (work.recordVisible ? '无来源归属' : '已保留文件');
+  return <span className="nas-source-badge">{label}</span>;
 }

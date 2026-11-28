@@ -1,6 +1,6 @@
 import {createRemovalService} from './removal.mjs';
 import {createMaintenance} from './maintenance.mjs';
-import {catalogueRevision,listWorks,catalogueChoices,cataloguePosition,catalogueDetail,confirmedSelection,confirmedPage} from './catalogue.mjs';
+import {libraryOverview,visibleRecord,catalogueRevision,listWorks,catalogueChoices,cataloguePosition,catalogueDetail,confirmedSelection,confirmedPage} from './catalogue.mjs';
 import {admissionThreshold,controlBatches} from './download-batches.mjs';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { contentHash } from '../shared/backup-protocol.mjs';
@@ -58,15 +58,16 @@ function setTags(db, { payload, entityVersion }) {
   db.prepare('INSERT OR REPLACE INTO entity_versions VALUES (?,?)').run(entity, version + 1);
   return { id, entityVersion: version + 1 };
 }
-function initialState(db) {
-  const count = db.prepare("SELECT count(*) AS n FROM source_members m WHERE source_id='total' AND NOT EXISTS(SELECT 1 FROM removed_work_records r WHERE r.work_id=m.work_id)").get().n;
+function initialState(db, overview) {
+  const count = db.prepare(`SELECT count(*) AS n FROM source_members m JOIN works w ON w.id=m.work_id WHERE source_id='total' AND ${visibleRecord}`).get().n;
   return {
     version: serverIdentity.version,
     works: [],
     libraryRevision: catalogueRevision(db),
     contentRevision: catalogueRevision(db),
-    mediaCount:db.prepare("SELECT count(DISTINCT work_id) AS n FROM media_files WHERE lower(relative_path) NOT LIKE '%.json'").get().n,
-    collections: [{ id: '__all__', name: '收藏', added: true, count }],
+    libraryOverview: overview,
+    mediaCount:overview.mediaCount,
+    collections: [{ id: '__all__', name: '总收藏', added: true, count }],
     members: { __all__: [] },
     queue: { jobs: [], paused: false },
     collector: { phase: 'idle', message: '已连接 NAS' },
@@ -106,6 +107,7 @@ export function createSessionService({
     exportsByGrant.set(token,{generation:grant.generation,query});
     return {token,count:query.count,revision:query.revision};
   }
+  let overviewCache;
   const customActions=catalogueActions;
   const batchScopes=new Map([['download','unsaved'],['download-missing','missing'],['repair','repair'],['repair-cover','repair-cover'],['audio','audio']]);
   if(downloads) catalogueActions={download:(db,ids)=>downloads.enqueue(db,ids,'unsaved'),
@@ -195,7 +197,9 @@ export function createSessionService({
       'history-runs': historyRuns,
       'history-items': historyItems,
       state: (db) => {
-        const state = initialState(db);
+        const revision = catalogueRevision(db);
+        if (overviewCache?.revision !== revision) overviewCache = {revision, value: libraryOverview(db)};
+        const state = initialState(db, overviewCache.value);
         if(downloads){state.queue=downloads.state(db);state.audioQueue=downloads.audioState(db);state.storage.sharedAudio=true;}
         const identity = source?.account();
         if (identity) {

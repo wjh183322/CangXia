@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { randomUUID, X509Certificate } from 'node:crypto';
+import { createHash, randomUUID, X509Certificate } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import selfsigned from 'selfsigned';
-import { openLibrary } from '../../server/library.mjs';
+import { inspectLayout, openLibrary } from '../../server/library.mjs';
 
 const token = 'test-only-device-A-credential-47c8302e451d835c';
 const credentials = { A: { accountId: 'family', token }, B: { accountId: 'family', token: 'b'.repeat(48) } };
@@ -190,12 +190,26 @@ test(
     const volume = path.join(root, 'volume');
     fs.mkdirSync(volume);
     const db = openLibrary({ mode: 'init', root: volume });
+    const mediaRoot = path.join(inspectLayout(volume, db.libraryId).dir, 'media');
     db.write(conn=>{
-      conn.prepare('INSERT INTO works VALUES (?,?,?)').run('99','fixture','{}');
+      const writeMedia = (id, key, filename, bytes) => {
+        const file = path.join(mediaRoot,filename);
+        fs.mkdirSync(path.dirname(file),{recursive:true});
+        fs.writeFileSync(file,bytes);
+        conn.prepare('INSERT INTO media_files VALUES(?,?,?,?,?)').run(key,id,filename,bytes.length,createHash('sha256').update(bytes).digest('hex'));
+      };
+      conn.prepare('INSERT INTO works VALUES (?,?,?)').run('99','保留的视频',JSON.stringify({type:'video',author:{nickname:'春'}}));
+      conn.exec("INSERT INTO removal_batches VALUES('retained','family','records',0,'done',0,'{}'); INSERT INTO removed_work_records VALUES('99','retained')");
+      writeMedia('99','retained-video','retained/video.mp4',fs.readFileSync(new URL('./fixtures/media-preview.mp4',import.meta.url)));
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==','base64');
+      conn.exec(`INSERT INTO read_sources VALUES('folder:77','88','春游','{"id":"77","name":"春游"}',1,0),
+        ('author:spring','88','春','{"id":"spring","name":"春"}',1,0)`);
       for(let i=0;i<43;i++){
         const id=String(9007199254740993123n+BigInt(i));
         conn.prepare('INSERT INTO works VALUES(?,?,?)').run(id,'目录 '+i,JSON.stringify({type:'images',author:{uid:'77',nickname:'春'},tags:['春游'],images:[{width:20,height:10}]}));
-        if(i<4)conn.prepare('INSERT INTO media_files VALUES(?,?,?,?,?)').run('f'+i,id,i+'/image.jpg',20,'a'.repeat(64));
+        if(i<4)writeMedia(id,'f'+i,i+'/image.png',png);
+        if(i<3)conn.prepare("INSERT INTO source_members VALUES('folder:77',?,?,0)").run(id,2-i);
+        if(i===0||i===2)conn.prepare("INSERT INTO source_members VALUES('author:spring',?,?,0)").run(id,2-i);
         if(i<42)conn.prepare("INSERT INTO source_members VALUES('total',?,?,0)").run(id,i);
       }
     });

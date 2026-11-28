@@ -462,3 +462,45 @@ test('UID-only retained creators use verified shared secUid on detail failure an
     assert.equal(p.nickname, '实测名称');
   });
 });
+
+test('NAS catalogue includes records and retained media once and only attributes active source relationships', (t) => {
+  const {query, library, works} = fixture(t, 27);
+  const ids = works.map(w => w.id);
+  library.write(db => {
+    const file = db.prepare('INSERT INTO media_files VALUES(?,?,?,?,?)');
+    db.exec("INSERT INTO removal_batches VALUES('previous','a','records',0,'done',0,'{}')");
+    file.run('video', ids[0], '0/video.mp4', 30, 'a'.repeat(64));
+    file.run('image', ids[2], '2/image.jpg', 90, 'a'.repeat(64));
+    file.run('temporary', ids[1], '1/video.mp4.part', 500, 'b'.repeat(64));
+    file.run('empty-file', ids[1], '1/empty.mp4', 0, 'c'.repeat(64));
+    file.run('metadata', ids[1], '1/info.json', 150, 'a'.repeat(64));
+    db.prepare("INSERT INTO removed_work_records VALUES(?, 'previous')").run(ids[0]);
+    db.prepare("INSERT INTO removed_work_records VALUES(?, 'previous')").run(ids[1]);
+    db.prepare("DELETE FROM source_members WHERE work_id=?").run(ids[2]);
+    db.prepare("UPDATE works SET body=json_set(body,'$.readHidden',1) WHERE id=?").run(ids[3]);
+  });
+  const list = (source, content='all', sort='original') => query('list-works', {source,filter:{content},sort});
+  const report = list('library');
+  assert.equal(report.total, 25);
+  assert.equal(report.pages, 2);
+  const state=query('state', {});
+  assert.equal(state.collections[0].count,22);
+  const overview=state.libraryOverview;
+  assert.deepEqual(overview.counts,{all:25, collection:22, author:7});
+  assert.equal(overview.bytes,120);
+  assert.deepEqual(list('library', 'files', 'size-desc').ids,[ids[2],ids[0]]);
+  assert.deepEqual(list('library', 'partial', 'size-desc').ids,[ids[2],ids[0]]);
+  assert.equal(list('library', 'records').total,23);
+  assert.equal(list('library-collections').total,22);
+  assert.equal(list('library-authors').total,7);
+  assert.deepEqual(list('folder:77').ids,ids.slice(6,26).reverse());
+  assert.deepEqual(query('catalogue-choices',{kind:'tags',source:'library',filter:{content:'files',tags:['B']}}).items,[['A','A']]);
+  assert.deepEqual(query('catalogue-choices',{kind:'authors',source:'library',filter:{content:'files',type:'images'}}).items,[]);
+  const kept=query('work-detail',{id:ids[0]});
+  assert.deepEqual(kept.recordSources,[]);
+  assert.equal(kept.recordVisible,false);
+  assert.equal(query('work-detail',{id:ids[1]}),null);
+  assert.deepEqual(query('catalogue-choices',{kind:'library-folders'}).items.map(r=>[r.id,r.count]),[['__all__',22],['77',22]]);
+  const selection = {source:'library',filter:{content:'records'},scope:list('library','records').scope,revision:report.revision,all:true,ids:[]};
+  assert.equal(query('resolve-selection',selection).count,23);
+});

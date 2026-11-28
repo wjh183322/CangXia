@@ -118,6 +118,23 @@ test('work record receipt restores tags and independently ordered memberships; e
   assert.equal(f.query('work-detail', { id: '11' }).localTags[0], 'saved');
 });
 
+test('library record removal previews only remaining records and retained files stay outside source lists', t => {
+  const f=fixture(t);
+  const removed=f.preview('records');
+  f.cmd('confirm-removal',{token:removed.token});
+  f.library.write(db=>db.exec(`INSERT INTO works VALUES('12','other','{"type":"images"}');
+    INSERT INTO source_members VALUES('folder:12','12',0,1)`));
+  const view=f.query('list-works',{source:'library'});
+  const plan=f.cmd('preview-removal',{scope:'records',selection:{source:'library',revision:view.revision,scope:view.scope,all:true,ids:[]}});
+  assert.equal(view.total,2);
+  assert.deepEqual(plan.items.map(i=>i.workId),['12']);
+  assert.equal(plan.count,1);
+  f.cmd('confirm-removal',{token:plan.token});
+  assert.deepEqual(f.query('list-works',{source:'library',filter:{content:'files'}}).ids,['11']);
+  assert.equal(f.query('list-works',{source:'library-collections'}).total,0);
+  assert.ok(fs.existsSync(f.original));
+});
+
 test('unverified bin preserves the registered file; native adapter restores without overwriting', async (t) => {
   const f = fixture(t),
     p = f.preview('files');
