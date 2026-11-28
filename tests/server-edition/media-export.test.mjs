@@ -200,6 +200,67 @@ async function fixture(t, { audioBytes = music, readDetail, removalHook, interce
     }
   };
 }
+test('retained media plays offline only through its current registration and verified file', async t => {
+  const f = await fixture(t);
+  const dir = path.join(f.downloads.layout.media, 'retained');
+  fs.mkdirSync(dir);
+  const file = path.join(dir,'video.mp4');
+  fs.writeFileSync(file, mp4);
+  const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+  f.library.write(db => {
+    db.prepare('INSERT INTO works VALUES(?,?,?)').run('99','保留视频','{"type":"video"}');
+    db.exec("INSERT INTO removal_batches VALUES('kept','test','records',0,'done',0,'{}'); INSERT INTO removed_work_records VALUES('99','kept')");
+    db.prepare('INSERT INTO media_files VALUES(?,?,?,?,?)').run('retained-video','99','retained/video.mp4',mp4.length,hash(mp4));
+  });
+  await f.connect();
+  const detail = () => f.client.query('work-detail',{id:'99'});
+  const proto = (item, method='GET') => f.manager.protocol(new Request(mediaURL(f.client.grant.libraryId,item),
+    {method,headers:{range:'bytes=31-75'}}), f.client.epoch);
+  const work = await detail();
+  assert.deepEqual(work.recordSources, []);
+  assert.equal(work.downloaded, false);
+  assert.equal(work.media.length, 1);
+  const video = work.media[0];
+  assert.equal(video.kind,'video');
+  const checks = f.full();
+  const response = await proto(video);
+  assert.equal(response.status,206);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()),mp4.subarray(31,76));
+  assert.equal((await proto(video,'HEAD')).status,206);
+  assert.equal(f.full(),checks+1);
+  fs.renameSync(file,file+'.original');
+  fs.writeFileSync(file,mp4);
+  assert.equal((await proto(video,'HEAD')).status,409);
+  f.library.write(db => db.prepare("UPDATE media_files SET relative_path='retained/other.mp4' WHERE id='retained-video'").run());
+  assert.equal((await proto(video)).status,409);
+  const other = path.join(dir,'other.mp4');
+  fs.writeFileSync(other,Buffer.alloc(mp4.length));
+  const changed = (await detail()).media[0];
+  assert.equal((await proto(changed)).status,409);
+  f.library.write(db => db.prepare("UPDATE media_files SET sha256=? WHERE id='retained-video'").run(hash(Buffer.alloc(mp4.length))));
+  assert.equal((await proto((await detail()).media[0])).status,409);
+  const outside = path.join(f.directory,'video.mp4');
+  fs.writeFileSync(outside,mp4);
+  fs.symlinkSync(f.directory,path.join(dir,'redirect'),'junction');
+  fs.linkSync(file,path.join(dir,'linked.mp4'));
+  for (const relative of ['../../../export/video.mp4','retained/redirect/video.mp4','retained/linked.mp4']) {
+    f.library.write(db => db.prepare("UPDATE media_files SET relative_path=?,sha256=? WHERE id='retained-video'").run(relative,hash(mp4)));
+    assert.equal((await proto((await detail()).media[0])).status,409,relative);
+  }
+  fs.unlinkSync(path.join(dir,'linked.mp4'));
+  fs.unlinkSync(path.join(dir,'redirect'));
+  fs.unlinkSync(outside);
+  fs.writeFileSync(path.join(dir,'photo.png'),png);
+  f.library.write(db => db.prepare("UPDATE media_files SET relative_path='retained/photo.png',size=?,sha256=? WHERE id='retained-video'").run(png.length,hash(png)));
+  const photo = (await detail()).media[0];
+  assert.equal(photo.kind,'image');
+  assert.equal(photo.resourceId,(await detail()).mediaCover.resourceId);
+  const preview = await f.manager.protocol(new Request(mediaURL(f.client.grant.libraryId,photo)),f.client.epoch);
+  assert.deepEqual(Buffer.from(await preview.arrayBuffer()),png);
+  f.library.write(db => db.prepare("DELETE FROM media_files WHERE id='retained-video'").run());
+  assert.deepEqual((await detail()),null);
+  assert.equal((await proto(video)).status,409);
+});
 test('pinned ranges, cache versions, foreign files, release, and selection export through real handlers', async (t) => {
   const f = await fixture(t);
   await f.connect();

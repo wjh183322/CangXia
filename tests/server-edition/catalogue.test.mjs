@@ -463,6 +463,24 @@ test('UID-only retained creators use verified shared secUid on detail failure an
   });
 });
 
+test('folder media and its count require a visible record even with stale membership', t => {
+  const {query, library, works} = fixture(t, 4);
+  library.write(db => {
+    db.exec(`INSERT INTO source_account VALUES(1,'88','用户','fixture');
+      INSERT INTO read_sources VALUES('folder:77','88','收藏夹','{"id":"77","name":"收藏夹"}',1,0);
+      INSERT INTO removal_batches VALUES('removed','a','records',0,'done',0,'{}')`);
+    db.prepare("UPDATE works SET body=json_set(body,'$.readHidden',1) WHERE id=?").run(works[0].id);
+    db.prepare("INSERT INTO removed_work_records VALUES(?, 'removed')").run(works[1].id);
+    for (const work of works.slice(0,3)) {
+      db.prepare('INSERT INTO media_files VALUES(?,?,?,?,?)').run(work.id,work.id,work.id+'.mp4',30,'a'.repeat(64));
+    }
+  });
+  const ids = source => query('list-works',{source}).ids;
+  assert.deepEqual(ids('folder:77'), [works[2].id]);
+  assert.deepEqual(ids('media-folder:77'), [works[2].id]);
+  assert.equal(query('state',{}).collections.find(folder => folder.id === '77').mediaCount, 1);
+  assert.deepEqual(ids('media'), works.slice(0,3).map(w=>w.id));
+});
 test('NAS catalogue includes records and retained media once and only attributes active source relationships', (t) => {
   const {query, library, works} = fixture(t, 27);
   const ids = works.map(w => w.id);

@@ -185,6 +185,12 @@ assert.ok(await js(gate, 'document.body.innerText.includes("连接 NAS 资料库
     await waitFor(()=>js(win,"document.querySelector('[data-work-id]')?.dataset.workId==='99'"));
     assert.equal(await js(win,`document.querySelector('[data-work-id="99"] .nas-source-badge').textContent`),'已保留文件');
     await capture(win,'nas-library-files');
+    await clickWork(0);
+    await waitFor(()=>js(win,"document.querySelector('.viewer video')?.videoWidth===64"));
+    await js(win,"var keptVideo=document.querySelector('.viewer video'); keptVideo.currentTime=1; keptVideo.play()");
+    await waitFor(()=>js(win,"keptVideo.currentTime>1.15"));
+    await js(win,"document.querySelector('[aria-label=关闭浏览模式]').click()");
+    await waitFor(()=>js(win,"!document.querySelector('.viewer')"));
     await js(win,`document.querySelector('[data-work-id="99"] .card-checkbox').click()`);
     await buttonText('删除 NAS 文件');
     await waitFor(()=>js(win,"document.querySelector('[role=dialog]')?.textContent.includes('retained/video.mp4')"));

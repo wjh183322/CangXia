@@ -1,13 +1,15 @@
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
+import path from 'node:path';
 import { once } from 'node:events';
 import { addAbortListener } from 'node:events';
 import { contentHash } from '../shared/backup-protocol.mjs';
 import { recordedWork } from './download-store.mjs';
-import { candidateDigest, wantedResources } from './downloads.mjs';
+import { candidateDigest, verifyFormat, wantedResources } from './downloads.mjs';
 import {
   assertResourceCurrent,
   currentHDCover,
+  openRetainedPlayback,
   playbackChangeStamp,
   registeredAssetProof,
   resolveResource
@@ -56,6 +58,11 @@ function sources(work) {
 function sourceVersion(target) {
   return 'source-' + contentHash([target.sourceIdentity, candidateDigest(target.candidates)]);
 }
+const retainedFormats = new Map([
+  ['.mp4', 'video/mp4'], ['.m4v', 'video/mp4'],
+  ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'], ['.png', 'image/png'],
+  ['.webp', 'image/webp'], ['.avif', 'image/avif']
+]);
 function describe(db, work) {
   const media = new Map();
   for (const target of sources(work)) {
@@ -105,13 +112,25 @@ function describe(db, work) {
       ...(row.key === hd?.key ? { width: hd.width, height: hd.height } : {})
     });
   }
+  const retained = db.prepare(`SELECT m.* FROM media_files m WHERE work_id=? AND size>0
+    AND NOT EXISTS(SELECT 1 FROM archive_assets a WHERE a.id=m.id) ORDER BY relative_path,id`).all(work.id);
+  for (const row of retained) {
+    const mime = retainedFormats.get(path.posix.extname(row.relative_path).toLowerCase());
+    if (!mime) continue;
+    const kind = mime.split('/')[0];
+    const key = 'retained-' + kind + '-' + contentHash([row.id, row.relative_path, row.size]);
+    media.set(key, {
+      key, kind, resourceId: work.id + ':' + key, version: 'retained-' + row.sha256,
+      size: row.size, mime, saved: true, retainedRow: row
+    });
+  }
   return media;
 }
 export function mediaList(db, id) {
   const work = recordedWork(db, id);
   if (!work) return [];
   const index = (item) => (/^image-\d+$/.test(item.key) ? Number(item.key.slice(6)) : Infinity);
-  return [...describe(db, work).values()].sort((a, b) => index(a) - index(b));
+  return [...describe(db, work).values()].map(({retainedRow, ...item}) => item).sort((a, b) => index(a) - index(b));
 }
 export async function refreshAudio({ downloads, session, id }) {
   if (typeof id !== 'string' || !/^\d{1,40}$/.test(id)) throw unavailable();
@@ -148,6 +167,7 @@ export function displayCover(media) {
     media.find((row) => row.key === 'cover-hd') ||
     media.find((row) => row.key === 'cover') ||
     media.find((row) => row.key === 'image-0' && row.saved) ||
+    media.find((row) => row.key.startsWith('retained-image-')) ||
     media.find((row) => row.key === 'thumbnail') ||
     media.find((row) => row.key === 'image-0') ||
     null
@@ -639,7 +659,7 @@ async function sourceMime({ result, item, range, head, fetchRange, proofs }) {
 }
 export async function serveMedia(req, res, { downloads, session, body }) {
   const { resourceId, version, head = false } = body;
-  const match = /^(\d{1,40}):(image-\d+|video|cover|cover-hd|audio|thumbnail)$/.exec(resourceId);
+  const match = /^(\d{1,40}):(image-\d+|video|cover|cover-hd|audio|thumbnail|retained-(?:video|image)-[a-f0-9]{64})$/.exec(resourceId);
   if (!match || typeof version !== 'string' || typeof head !== 'boolean') throw unavailable();
   const [, workId, key] = match,
     { store, layout } = downloads;
@@ -683,43 +703,51 @@ export async function serveMedia(req, res, { downloads, session, body }) {
     const { work, item } = readCurrent();
     let guard;
     if (item.saved) {
-      let resource;
+      let resource, checkRetained, changeNs;
       try {
-        resource = await resolveResource({ store, layout, workId, key, signal });
-        if (!resource || resource.revision + '-' + resource.sha256 !== version) throw stale();
-        handle = await fs.open(resource.file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+        if (item.retainedRow) {
+          resource = item.retainedRow;
+          const opened = await openRetainedPlayback({
+            store, layout, row: resource, version: resourceId + '/' + version, signal,
+            verifyFormat: handle => verifyFormat(resource, item.mime, signal, {measureVideo: item.kind === 'video', handle})
+          });
+          handle = opened.handle;
+          checkRetained = opened.guard;
+        } else {
+          resource = await resolveResource({ store, layout, workId, key, signal });
+          if (!resource || resource.revision + '-' + resource.sha256 !== version) throw stale();
+          handle = await fs.open(resource.file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+          changeNs = await playbackChangeStamp(store, resource, signal);
+        }
       } catch {
         throw stale();
       }
-      const changeNs = await playbackChangeStamp(store, resource, signal);
       const dbStamp = store.db.prepare(
         'SELECT (SELECT data_version FROM pragma_data_version) AS v,total_changes() AS changes'
       );
       let stamp;
       guard = async () => {
         signal.throwIfAborted();
+        try {
+          if (checkRetained) await checkRetained();
+          else {
+            const [opened, named] = await Promise.all([
+              handle.stat({ bigint: true }),
+              fs.lstat(resource.file, { bigint: true })
+            ]);
+            assertResourceCurrent({ store, resource, stat: opened });
+            if (!named.isFile() || named.dev !== opened.dev || named.ino !== opened.ino ||
+                changeNs !== String(opened.ctimeNs)) throw stale();
+          }
+        } catch {
+          throw stale();
+        }
         session.guard(store.db);
         const state = dbStamp.get(),
           current = state.v + ':' + state.changes;
         if (current !== stamp) {
           readCurrent();
           stamp = current;
-        }
-        const [opened, named] = await Promise.all([
-          handle.stat({ bigint: true }),
-          fs.lstat(resource.file, { bigint: true })
-        ]);
-        try {
-          assertResourceCurrent({ store, resource, stat: opened });
-          if (
-            !named.isFile() ||
-            named.dev !== opened.dev ||
-            named.ino !== opened.ino ||
-            changeNs !== String(opened.ctimeNs)
-          )
-            throw stale();
-        } catch {
-          throw stale();
         }
       };
       await guard();

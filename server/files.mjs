@@ -1201,6 +1201,60 @@ export async function resolveResource({
   return asset;
 }
 
+// Untyped registrations have a path, length and digest, but no persisted inode.
+const retainedProofs = new WeakMap();
+export async function openRetainedPlayback({store, layout, row, version, signal, verifyFormat}) {
+  const {media} = await roots(layout);
+  if (components(row.relative_path).some(part => part.startsWith('.'))) throw unsafe();
+  const locate = () => fileAt(media.file, row.relative_path);
+  const located = await locate();
+  if (!located.stat || located.stat.nlink !== 1n || located.stat.size !== BigInt(row.size)) throw review();
+  const identity = idOf(located.stat);
+  const changeNs = located.stat.ctimeNs;
+  const handle = await fs.open(located.file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  const guard = async () => {
+    signal.throwIfAborted();
+    layout.assertCurrent();
+    const [opened, named] = await Promise.all([handle.stat({bigint:true}), locate()]);
+    for (const stat of [opened, named.stat]) {
+      if (!same(stat, identity) || stat.nlink !== 1n || stat.ctimeNs !== changeNs || stat.size !== BigInt(row.size))
+        throw review();
+    }
+  };
+  try {
+    await guard();
+    let proofs = retainedProofs.get(store);
+    if (!proofs) {
+      proofs = new Map();
+      retainedProofs.set(store, proofs);
+    }
+    const prior = proofs.get(row.id);
+    if (prior?.version === version) {
+      if (!same(located.stat, prior.identity) || prior.changeNs !== changeNs) throw review();
+      await prior.verified;
+    } else {
+      const verified = (async () => {
+        store.fileHook('beforeResourceVerify', row);
+        await assertDigest(located, {...row, identity}, 1, signal);
+        await verifyFormat(handle);
+        await guard();
+      })();
+      const proof = {version, identity, changeNs, verified};
+      proofs.set(row.id, proof);
+      try {
+        await verified;
+      } catch (error) {
+        if (proofs.get(row.id) === proof) proofs.delete(row.id);
+        throw error;
+      }
+    }
+    return {handle, guard};
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
 // Version 10-12 registration records predate the change-time stamp. Before serving one,
 // verify its registered digest once and bind that result to this immutable resource version.
 const verifiedLegacy = new WeakMap();

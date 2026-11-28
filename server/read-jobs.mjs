@@ -772,8 +772,8 @@ export function readState(db, state) {
   for (const row of db.prepare('SELECT * FROM read_sources WHERE uid=? ORDER BY rowid').all(uid ?? '')) {
     if(row.source_id.startsWith('author:')&&!row.added)continue;
     const item = { ...JSON.parse(row.body), added: !!row.added, remoteMissing: !!row.missing };
-    const counts=db.prepare(`SELECT count(*) FILTER(WHERE ${visibleRecord}) savedCount,
-      count(*) FILTER(WHERE ${hasMedia}) mediaCount FROM source_members m JOIN works w ON w.id=m.work_id WHERE m.source_id=?`).get(row.source_id);
+    const counts=db.prepare(`SELECT count(*) savedCount,
+      count(*) FILTER(WHERE ${hasMedia}) mediaCount FROM source_members m JOIN works w ON w.id=m.work_id WHERE m.source_id=? AND ${visibleRecord}`).get(row.source_id);
     Object.assign(item,counts);
     if (row.source_id.startsWith('folder:')) state.collections.push(item);
     else {

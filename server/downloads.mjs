@@ -235,11 +235,11 @@ async function verifyPng(file, size, signal) {
   throw formatError();
 }
 
-export async function verifyFormat(asset, mime, signal, {measureVideo=false}={}) {
+export async function verifyFormat(asset, mime, signal, {measureVideo=false,handle:opened}={}) {
   signal.throwIfAborted();
   const { file, size } = asset;
   if (size < 16) throw formatError();
-  const handle = await open(file, 'r');
+  const handle = opened ?? await open(file, 'r');
   try {
     const bytes = await headAt(handle, Math.min(size, 64 * 1024), 0);
     if (mime === 'video/mp4' || mime === 'image/avif') {
@@ -299,7 +299,7 @@ export async function verifyFormat(asset, mime, signal, {measureVideo=false}={})
       return { width, height };
     throw formatError();
   } finally {
-    await handle.close();
+    if (!opened) await handle.close();
   }
 }
 

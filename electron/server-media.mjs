@@ -16,7 +16,7 @@ const ext = {
   'video/mp4': '.mp4',
   'video/x-m4v': '.mp4'
 };
-const matchId = /^(\d{1,40}):(video|cover|cover-hd|image-\d+|audio|thumbnail)$/;
+const matchId = /^(\d{1,40}):(video|cover|cover-hd|image-\d+|audio|thumbnail|retained-(?:image|video)-[a-f0-9]{64})$/;
 export function mediaURL(library, item) {
   return item
     ? 'app-media://resource/' +
@@ -42,7 +42,7 @@ export function attachMedia(work, library) {
             ? '视频封面'
             : m.key.startsWith('image-')
               ? '图片 ' + (Number(m.key.slice(6)) + 1)
-              : '视频'
+              : m.kind === 'image' ? '保留的图片' : '视频'
     }));
   return {
     ...work,
@@ -220,7 +220,7 @@ export class ServerMedia {
         parts.length !== 3 ||
         library !== c.grant.libraryId ||
         !match ||
-        !/^(source|\d+)-[a-f0-9]{64}$/.test(version)
+        !/^(source|retained|\d+)-[a-f0-9]{64}$/.test(version)
       )
         return new Response(null, { status: 404 });
       const audio = match[2] === 'audio' ? this.audio : null;
@@ -241,7 +241,7 @@ export class ServerMedia {
           signal,
           range: request.headers.get('range'),
           head: request.method === 'HEAD',
-          scope: audio ? 'audio' : match[2] === 'video' ? null : 'cover'
+          scope: audio ? 'audio' : match[2] === 'video' || match[2].startsWith('retained-video-') ? null : 'cover'
         }
       );
     } catch (e) {

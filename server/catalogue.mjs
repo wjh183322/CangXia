@@ -104,7 +104,7 @@ function build({ source, sort, filter: f }) {
     order = 'w.rowid';
   const where = [], args = [];
   if (source === 'library' || source === 'maintenance') where.push(`(${visibleRecord} OR ${hasMedia})`);
-  else if (source !== 'media' && !source.startsWith('media-folder:')) where.push(visibleRecord);
+  else if (source !== 'media') where.push(visibleRecord);
   if (source === 'empty') where.push('0');
   else if (['all','media','maintenance','library','library-collections','library-authors'].includes(source)) {
     if (source === 'library-collections') where.push(memberOf(collections));
