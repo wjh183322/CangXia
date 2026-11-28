@@ -44,7 +44,7 @@ function setup(t) {
         ...(this.phase === 'ready'
           ? {
               image:
-                'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ZkAAAAASUVORK5CYII=',
+                'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB0AAAAdAQAAAAB+6FqiAAAAgElEQVR4nGP8z8Dwk4mBgYEBQbB81F+4g4l9/XwGpr/1nxiYGHgbGJgY/jMwsDC3MTAw/dRPZGBina/NwPA76toPpj/3fzQwgk35db6EgfHrjn28YAmGD5LnKhi+3///g+GLX/EPJob/PxoYvkRd+8H4/dHXVQwf5P//gGhDtRwAVUkz5RgsuKAAAAAASUVORK5CYII=',
               imageToken: 'fixture-render-token'
             }
           : {})
@@ -311,7 +311,14 @@ test(
     const live = createSessionService({ library, source,downloads });
     t.after(() => live.close());
     const { config } = await httpsFixture(t, live, source);
-    provider.phase = 'ready';
+    const qrView = provider.loginView.bind(provider);
+    provider.loginView = () => {
+      const step = fs.existsSync(path.join(root, 'scenario')) ? fs.readFileSync(path.join(root, 'scenario'), 'utf8') : '';
+      if (step === 'confirm') return {phase:'connecting', signedIn:true};
+      if (step === 'qr-error') throw Object.assign(Error('二维码未能显示，请刷新。'), {status:409,code:'SOURCE_TIMEOUT'});
+      provider.phase = step === 'ready' ? 'ready' : 'loading';
+      return qrView();
+    };
     provider.read = async ({ url }, signal) => {
       const route = new URL(url).pathname;
       const scenarioFile = path.join(root, 'scenario');
@@ -332,6 +339,8 @@ test(
           else signal.addEventListener('abort', stop, { once: true });
         });
       }
+      if (scenario === 'failed-directory' && route.endsWith('/collects/list/'))
+        throw Object.assign(Error('读取收藏夹目录时，浏览器未收到完整响应。'), {status:409,code:'SOURCE_READ_FAILED'});
       if (scenario === 'stop-folders' && route.endsWith('/collects/list/'))
         return {
           status: 200,

@@ -40,3 +40,9 @@
 .nas-record-preview{display:grid;gap:12px;place-items:center;padding:16px;background:#f4f6f9;border-radius:12px;color:#8793a6}
 .nas-record-preview img{max-width:100%;max-height:380px;object-fit:contain}
 .nas-record-preview p{font-size:12px;line-height:1.6}
+
+.server-login .qr-image-box{max-width:100%;color:#8997a9;align-content:center;gap:12px;overflow:auto}
+.server-login .qr-image-box form{display:grid;gap:10px;padding:0 12px}
+.server-login .qr-image-box form input{width:100%}
+.server-login .qr-login-status{min-height:3.6em;margin:12px 0 6px;display:grid;align-items:center}
+.server-login-actions{display:grid;grid-template-columns:auto auto;align-items:center;justify-content:center;gap:8px 12px}

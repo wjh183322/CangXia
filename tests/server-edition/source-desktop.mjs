@@ -45,17 +45,37 @@ app.whenReady().then(async () => {
     const win = await waitFor(() => BrowserWindow.getAllWindows().find((w) => w !== gate && w.isVisible()));
     await waitFor(() => js(win, '!!document.querySelector(".account-button")'));
     await js(win, 'document.querySelector(".account-button").click()');
+    const scenario = (name) => fs.writeFileSync(path.join(root, 'scenario'), name);
+    const rect = () => js(win, `['.modal','.qr-image-box','.server-login-actions'].map(selector=>{
+      const b=document.querySelector(selector)?.getBoundingClientRect();
+      return b && [b.x,b.y,b.width,b.height];
+    })`);
+    async function capture(stage) {
+      if (process.env.CANGXIA_QR_SCREENSHOTS)
+        fs.writeFileSync(path.join(process.env.CANGXIA_QR_SCREENSHOTS,stage+'.png'), (await win.webContents.capturePage()).toPNG());
+      return rect();
+    }
+    await waitFor(()=>js(win,"document.querySelector('.modal [role=status]')?.textContent.includes('等待')"));
+    const initial = await capture('loading');
+    assert.ok(initial.every(Boolean));
+    scenario('ready');
+    await waitFor(() => js(win, '!!document.querySelector(\'img[alt="抖音官方登录二维码"]\')'));
+    assert.deepEqual(await capture('ready'), initial);
+    scenario('qr-error');
+    await waitFor(()=>js(win,"document.querySelector('.modal [role=status]')?.textContent.includes('未能显示')"));
+    assert.deepEqual(await capture('error'), initial);
+    scenario('loading');
+    await js(win,"[...document.querySelectorAll('button')].find(b=>b.textContent==='刷新二维码').click()");
+    await waitFor(()=>js(win,"document.querySelector('.modal [role=status]')?.textContent.includes('等待')"));
+    assert.deepEqual(await capture('refresh'), initial);
+    scenario('ready');
     await waitFor(() => js(win, '!!document.querySelector(\'img[alt="抖音官方登录二维码"]\')'));
     assert.ok(await js(win,"[...document.querySelectorAll('button')].some(b=>b.textContent==='在独立窗口查看验证')"));
     await js(win,"[...document.querySelectorAll('button')].find(b=>b.textContent==='在独立窗口查看验证').click()");
     const detached=await waitFor(()=>BrowserWindow.getAllWindows().find(w=>w!==win&&w!==gate&&w.isVisible()));
     await waitFor(()=>js(detached,"!!document.querySelector('img[alt=抖音官方登录二维码]')"));
     await assert.rejects(js(detached,'window.cangxia.state()'),/无使用权/);
-    detached.close();
-    await js(
-      win,
-      `[...document.querySelectorAll('button')].find(b=>b.textContent.includes('核验账号')).click()`
-    );
+    scenario('confirm');
     await waitFor(() => js(win, "document.querySelector('.account-button')?.textContent.includes('样本')"));
     assert.equal(await js(win, 'window.cangxia.state().then(s=>s.account.uid)'), '7345612390836712341');
     let opened;
@@ -69,13 +89,17 @@ app.whenReady().then(async () => {
           `(()=>{const b=[...document.querySelectorAll('button')].find(x=>!x.disabled&&(x.textContent.trim()===${JSON.stringify(label)}||x.getAttribute('aria-label')===${JSON.stringify(label)}));if(!b)return false;b.click();return true;})()`
         )
       ).catch(e=>{throw Error(label+'\n'+e.message);});
-    const scenario = (name) => fs.writeFileSync(path.join(root, 'scenario'), name);
     const hits = (name, route) =>
       fs
         .readFileSync(path.join(root, 'requests'), 'utf8')
         .split('\n')
         .filter((line) => line.startsWith(name + ' ') && line.includes(route));
     await click('添加收藏夹');
+    assert.doesNotMatch(await js(win,"document.querySelector('.picker-empty').textContent"),/先登录/);
+    scenario('failed-directory');
+    await click('读取账号里的收藏夹');
+    await waitFor(()=>js(win,"document.querySelector('.modal .collection-picker')?.parentElement.textContent.includes('未收到完整响应')"));
+    assert.doesNotMatch(await js(win,"document.querySelector('.modal').textContent"),/先登录/);
     scenario('stop-folders');
     await click('读取账号里的收藏夹');
     await waitFor(

@@ -191,6 +191,7 @@ export function createSourceBrowser({ library, root, openProvider = openOfficial
   }
   async function verify(current) {
     const previous = current.identity;
+    current.completedView = null;
     current.identity = null;
     let sessionKey = await current.provider.sessionKey();
     if (!sessionKey) throw loginRequired();
@@ -260,7 +261,10 @@ export function createSourceBrowser({ library, root, openProvider = openOfficial
       const current = action === 'open' ? await browser(session, { forLogin: true }) : slot;
       if (!current || current.session.signal !== session.signal) throw stale();
       if (Date.now() < resumeAt && action !== 'close') throw limited();
+      if (action === 'view' && id && current.completedView === id && current.identity)
+        return { phase: 'success', account: { ...current.identity } };
       if (action === 'open') {
+        current.completedView = null;
         current.identity = null;
         current.view = randomUUID();
       } else if (!id || !current.view || current.view !== id) throw stale();
@@ -282,7 +286,9 @@ export function createSourceBrowser({ library, root, openProvider = openOfficial
       guard(session);
       if (result.phase === 'limited') pause(60);
       if (result.signedIn) {
+        const completedView = current.view;
         const account = await verify(current);
+        current.completedView = completedView;
         return { phase: 'success', account };
       }
       const { signedIn, ...view } = result;

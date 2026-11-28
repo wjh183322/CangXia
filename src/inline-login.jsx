@@ -1,4 +1,5 @@
 import React,{useEffect,useRef} from 'react';
+import { CircleAlert, LoaderCircle, Smartphone } from 'lucide-react';
 
 export function InlineLogin({api,pageId,revision,panelFound}){
   const slot=useRef(null);
@@ -55,7 +56,7 @@ export function ServerInlineLogin({ api, onSuccess }) {
       } catch (e) {
         if (current.active) {
           setError(e.message);
-          setView({ phase: 'error' });
+          setView({ phase: 'error', viewId: current.id });
         }
       } finally {
         current.running = false;
@@ -77,9 +78,9 @@ export function ServerInlineLogin({ api, onSuccess }) {
   const manual = (input) =>
     act(() => api.sourceManualLogin(id(), { ...input, panelId: view.manual.panelId }));
   return (
-    <div className="login-panel qr-login-body">
-      {view.image && (
-        <div className="qr-image-box">
+    <div className="login-panel qr-login-body server-login">
+      <div className="qr-image-box">
+        {view.image ? (
           <img
             key={view.imageToken}
             src={view.image}
@@ -88,58 +89,63 @@ export function ServerInlineLogin({ api, onSuccess }) {
               if (view.imageToken) void api.sourceQrShown(view.viewId, view.imageToken).catch(() => {});
             }}
           />
-        </div>
-      )}
-      <p role="status">{error || loginMessages[view.phase]}</p>
-      {view.viewId&&<button className="text-button" onClick={()=>api.showQrExternalPage(view.viewId).catch(e=>setError(e.message))}>在独立窗口查看验证</button>}
-      {view.phase === 'verification' && (
-        <>
-          {view.manual?.send && (
-            <button className="button secondary" disabled={busy} onClick={() => manual({ action: 'send' })}>
-              请求抖音发送验证码
-            </button>
-          )}
-          {view.manual?.code && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                const entered = code;
-                setCode('');
-                manual({ action: 'submit', code: entered });
-              }}
-            >
-              <label>
-                抖音短信验证码
-                <input
-                  inputMode="numeric"
-                  autoComplete="off"
-                  pattern="[0-9]{4,8}"
-                  maxLength={8}
-                  required
-                  value={code}
-                  onChange={(e) => setCode(e.target.value)}
-                />
-              </label>
-              <button className="button primary" disabled={busy}>
-                提交给抖音验证
+        ) : view.phase === 'loading' || view.phase === 'connecting' ? (
+          <LoaderCircle className="spin" size={28} aria-hidden="true" />
+        ) : view.phase === 'scanned' ? (
+          <Smartphone size={32} aria-hidden="true" />
+        ) : view.phase !== 'verification' && <CircleAlert size={28} aria-hidden="true" />}
+        {view.phase === 'verification' && (
+          <>
+            {view.manual?.send && (
+              <button className="button secondary" disabled={busy} onClick={() => manual({ action: 'send' })}>
+                请求抖音发送验证码
               </button>
-            </form>
-          )}
-          {!view.manual?.code && !view.manual?.send && (
-            <p>请查看手机抖音的验证提示。此验证形式目前无法在藏匣中操作。</p>
-          )}
-        </>
-      )}
-      <button className="button secondary" disabled={busy} onClick={verify}>
-        已在抖音确认，核验账号
-      </button>
-      <button className="text-button" disabled={busy} onClick={refresh}>
-        刷新二维码
-      </button>
-      {error && (
+            )}
+            {view.manual?.code && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const entered = code;
+                  setCode('');
+                  manual({ action: 'submit', code: entered });
+                }}
+              >
+                <label>
+                  抖音短信验证码
+                  <input
+                    inputMode="numeric"
+                    autoComplete="off"
+                    pattern="[0-9]{4,8}"
+                    maxLength={8}
+                    required
+                    value={code}
+                    onChange={(e) => setCode(e.target.value)}
+                  />
+                </label>
+                <button className="button primary" disabled={busy}>
+                  提交给抖音验证
+                </button>
+              </form>
+            )}
+            {!view.manual?.code && !view.manual?.send && (
+              <p>请查看手机抖音的验证提示。此验证形式目前无法在藏匣中操作。</p>
+            )}
+          </>
+        )}
+      </div>
+      <p className="qr-login-status" role="status">{error || loginMessages[view.phase]}</p>
+      <div className="server-login-actions">
+        <button className="text-button" disabled={!view.viewId} onClick={()=>api.showQrExternalPage(view.viewId).catch(e=>setError(e.message))}>在独立窗口查看验证</button>
+        <button className="button secondary" disabled={busy} onClick={verify}>
+          已在抖音确认，核验账号
+        </button>
+        <button className="text-button" disabled={busy} onClick={refresh}>
+          刷新二维码
+        </button>
         <button
           className="text-button"
-          disabled={busy}
+          style={{visibility: error ? 'visible' : 'hidden'}}
+          disabled={!error || busy}
           onClick={() =>
             act(async () => {
               await api.logout();
@@ -149,7 +155,7 @@ export function ServerInlineLogin({ api, onSuccess }) {
         >
           退出当前抖音登录，重新扫码
         </button>
-      )}
+      </div>
     </div>
   );
 }

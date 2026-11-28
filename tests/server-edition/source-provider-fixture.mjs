@@ -69,6 +69,7 @@ export async function exerciseProvider(t, openOfficialProvider) {
       forbiddenCalls++;
       return r.fulfill({ body: '{}' });
     }
+    if (path === '/aweme/v1/web/collects/list/') return r.abort();
     if (path === '/aweme/v1/web/user/profile/self/') {
       return r.fulfill({
         status: selfStatus,
@@ -94,6 +95,16 @@ export async function exerciseProvider(t, openOfficialProvider) {
   page.on('console', (e) => {
     if (e.text() === 'clicked') clicks++;
   });
+  const { apiRequest } = await import('../../electron/browser-api.mjs');
+  const folder = apiRequest('/aweme/v1/web/collects/list/', {params:{cursor:'0',count:30}});
+  await assert.rejects(provider.read(folder), e =>
+    e.code === 'SOURCE_READ_FAILED' && e.message.includes('读取收藏夹目录') && e.message.includes('未收到完整响应'));
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = (url, options) => original(String(url) + '&fixtureChanged=1', options);
+  });
+  await assert.rejects(provider.read(folder), e =>
+    e.code === 'SOURCE_REQUEST_CHANGED' && e.message.includes('收藏夹目录') && !e.message.includes('fixtureChanged'));
   assert.equal(await native(page, qrPath), false, 'pre-login account check cannot issue a QR');
   assert.equal(await native(page, pollPath, 'POST'), false);
   assert.equal(await native(page, '/passport/web/send_code/', 'POST'), false);
@@ -160,7 +171,18 @@ export async function exerciseProvider(t, openOfficialProvider) {
   assert.equal(await native(page, pollPath, 'POST'), true);
   assert.ok(await provider.sessionKey(), 'normal official Set-Cookie establishes the synthetic session');
   assert.equal(await native(page, '/passport/web/sms_login/', 'POST'), false);
+  await context.clearCookies();
   await page.evaluate(() => {
+    const note = document.createElement('h2');
+    note.id = 'confirming';
+    note.textContent = '已确认，正在登录';
+    document.querySelector('[role="dialog"]').append(note);
+  });
+  assert.deepEqual(await provider.loginView(), {phase:'connecting'});
+  clock += 10001;
+  await assert.rejects(provider.loginView(), {code:'SOURCE_TIMEOUT'});
+  await page.evaluate(() => {
+    document.querySelector('#confirming').remove();
     document.querySelector('canvas').getContext('2d').fillRect(8, 8, 30, 30);
   });
   const repainted = await provider.loginView();
@@ -301,6 +323,8 @@ export async function delayedStatusDuringVerification(t, makeSource, openOfficia
           }
         });
       }
+      if (path === '/aweme/v1/web/collects/list/')
+        return route.fulfill({ json: { collects_list: [{collects_id:'77',collects_name:'离线夹'}], has_more:0 } });
       if (path === '/aweme/v1/web/aweme/listcollection/')
         return route.fulfill({ json: { aweme_list: [], has_more: false } });
       return route.abort();
@@ -332,7 +356,27 @@ export async function delayedStatusDuringVerification(t, makeSource, openOfficia
   await entered.promise;
   let verified;
   try {
-    verified = await source.verifyAccount(session);
+    // Confirmation invalidates the old QR document. Its routes stay closed while
+    // the already-issued official reply finishes applying the session cookie.
+    await contexts[0].clearCookies();
+    await page.evaluate(() => { document.body.innerHTML = '<h2>已确认，正在登录</h2>'; });
+    await page.reload().catch(() => {});
+    await page.evaluate(() => { document.body.innerHTML = '<h2>安全验证</h2><p>拖动滑块</p>'; });
+    const challenge = await source.loginView(session, login.viewId);
+    assert.equal(challenge.phase, 'verification');
+    assert.equal(challenge.manual, null);
+    assert.equal(source.account(), null);
+    await page.evaluate(() => { document.body.innerHTML = '<h2>已确认，正在登录</h2>'; });
+    const waiting = await source.loginView(session, login.viewId);
+    assert.equal(waiting.phase, 'connecting');
+    assert.equal(source.account(), null);
+    assert.equal(await poll(true), 0, 'revoked document cannot start another passport poll');
+    assert.equal(polls, 2);
+    await contexts[0].addCookies([{name:'sessionid',value:'first',url:'https://www.douyin.com'}]);
+    const success = await source.loginView(session, login.viewId);
+    assert.equal(success.phase, 'success');
+    verified = success.account;
+    assert.deepEqual(await source.loginView(session, login.viewId), success);
   } finally {
     release.resolve();
   }
@@ -347,5 +391,7 @@ export async function delayedStatusDuringVerification(t, makeSource, openOfficia
     signal: session.signal
   });
   assert.equal(result.terminal, true);
+  assert.deepEqual(await source.discoverFolders({authEpoch:verified.authEpoch,signal:session.signal}),
+    [{id:'77',name:'离线夹',count:0}]);
   assert.equal(source.account().uid, '101');
 }
