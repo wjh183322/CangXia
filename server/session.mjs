@@ -195,7 +195,10 @@ export function createSessionService({
       'catalogue-position': cataloguePosition,
       'catalogue-choices': catalogueChoices,
       'resolve-selection': confirmedSelection,
-      'read-job': (db, { jobId }) => ({ ...jobSummary(db, jobId), libraryRevision: catalogueRevision(db) }),
+      'read-job': (db, { jobId }) => {
+        const job = jobSummary(db, jobId);
+        return { ...job, organizing: job.status === 'finalizing' && jobs.working(jobId), libraryRevision: catalogueRevision(db) };
+      },
       'history-runs': historyRuns,
       'history-items': historyItems,
       state: (db) => {

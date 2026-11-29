@@ -36,7 +36,8 @@ export function registerReadHandlers({ ipc, client, notify, openExternal }) {
         job.steps.find((s) => s.token === job.selectedStep) ??
         job.steps.find((s) => ['running', 'waiting', 'paused', 'finalizing', 'review'].includes(s.status)) ??
         job.steps.at(-1);
-      if (!job.running) {
+      const organizingSample = step.mode==='sample' && (job.organizing || (job.running && ['sample-limit','sample-end'].includes(step.outcome)));
+      if (!job.running && !organizingSample) {
         const snapshot = await client.query('state');
         snapshot.readSummary = { ...step, message: step.reason || job.message };
         snapshot.collector.message = job.message || step.reason;
@@ -70,7 +71,7 @@ export function registerReadHandlers({ ipc, client, notify, openExternal }) {
             checked: step.checked,
             added: step.added,
             restored: step.restored,
-            stage: 'reading',
+            stage: organizingSample ? 'organizing' : 'reading',
             startedAt: Date.parse(step.startedAt)
           }
         }

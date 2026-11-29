@@ -735,6 +735,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
     start,
     control,
     stopExpired,
+    working: id => live?.id === id && !live.controller.signal.aborted,
     wake(session, grant, id) {
       const job = session.read((db) => jobRow(db, id));
       if (live?.id === id && live.generation === grant.generation && job?.status === 'running') return;
