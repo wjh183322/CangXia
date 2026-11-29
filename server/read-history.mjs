@@ -9,6 +9,11 @@ function pagination(page = 1) {
 function paged(items, total, page) {
   return { items, total, page, pages: Math.max(1, Math.ceil(total / 50)) };
 }
+// Samples store the original source's non-empty flag with their first committed page.
+export function sampleHadHistory(db, id) {
+  return db.prepare(`SELECT json_extract(result,'$.sampleHadHistory') AS value FROM source_page_operations
+    WHERE job_id=? AND input_cursor='0' AND abandoned=0`).get(id)?.value;
+}
 export function stepSummary(db, step, started) {
   const run = db.prepare('SELECT received,cursor,active FROM source_read_runs WHERE job_id=?').get(step.id);
   const counts = db
@@ -68,7 +73,7 @@ export function stepSummary(db, step, started) {
     frontAdded: front,
     filled: fill,
     initialAdded: added - front - fill,
-    hasPrevious: counts.old > 0,
+    hasPrevious: step.mode === 'sample' ? !!(sampleHadHistory(db, step.id) ?? counts.old) : counts.old > 0,
     notReturned: ['end', 'end-warning'].includes(step.outcome) ? counts.missing : null,
     baselineKnown: !!step.baseline_known,
     historyCount: step.history_count,

@@ -670,6 +670,48 @@ test('failed total and required archive finalization never dispatch a linked fol
   assert.equal(f.calls.filter((c) => c.source.kind === 'collection').length, 0);
 });
 
+test('a sample persists only returned IDs while retaining front, fill and existing classifications',async t=>{
+  const f=await fixture(t);
+  f.library.write(db=>{
+    const work=db.prepare('INSERT INTO works VALUES(?,?,?)');
+    const member=db.prepare("INSERT INTO source_members VALUES('total',?,?,0)");
+    for(let i=0;i<500;i++){
+      const id=String(10000+i);
+      work.run(id,id,JSON.stringify({id,name:id}));
+      member.run(id,i);
+    }
+  });
+  const stored=id=>f.library.read(db=>db.prepare('SELECT count(*) rows,count(baseline) prior FROM source_read_items WHERE job_id=?').get(id));
+  f.rows(()=>({ids:['21000','10000','21001']}));
+  const first=(await f.done((await f.start(total,{mode:'sample'})).jobId)).steps[0];
+  assert.deepEqual({...stored(first.token)},{rows:3,prior:1});
+  assert.deepEqual([first.frontAdded,first.filled,first.existing,first.initialAdded],[1,1,1,0]);
+  f.rows(()=>({ids:['21002','21003']}));
+  const next=(await f.done((await f.start(total,{mode:'sample'})).jobId)).steps[0];
+  assert.deepEqual({...stored(next.token)},{rows:2,prior:0});
+  assert.deepEqual([next.hasPrevious,next.frontAdded,next.initialAdded],[true,2,0]);
+});
+
+test('stopping after the terminal sample page leaves a completed batch',async t=>{
+  const f=await fixture(t,{readDelay:30000});
+  const {jobId}=await f.start(total,{mode:'sample'});
+  let job;
+  for(let i=0;i<100;i++){
+    job=await f.client.query('read-job',{jobId});
+    if(job.steps[0].status==='complete')break;
+    await delay(10);
+  }
+  assert.equal(job.steps[0].status,'complete');
+  assert.equal(job.status,'complete');
+  // Also exercise Stop against a persisted terminal step from the old delay window.
+  f.library.write(db=>db.prepare("UPDATE read_batches SET status='running' WHERE id=?").run(jobId));
+  await f.cmd('control-read',{jobId,action:'stop'});
+  const final=await f.client.query('read-job',{jobId});
+  assert.equal(final.status,'complete');
+  assert.equal(final.steps[0].status,'complete');
+  assert.equal(f.calls.length,1);
+});
+
 test('total sample reads at most 100 distinct works and preserves an unrelated full checkpoint', async t => {
   const f = await fixture(t);
   await f.discover();

@@ -6,7 +6,7 @@ import { visibleRecord } from './catalogue.mjs';
 import { hasMedia } from './download-resources.mjs';
 import { sourceKey } from './memberships.mjs';
 import { authorEntryVersion, boundIdentity, sourceFromKey } from './read-sources.mjs';
-import { stepSummary, jobSummary } from './read-history.mjs';
+import { stepSummary, jobSummary, sampleHadHistory } from './read-history.mjs';
 import { collectProfiles } from './source-parser.mjs';
 import { sameCreator, workCreators } from '../shared/creators.mjs';
 import { failure } from './service-error.mjs';
@@ -226,11 +226,18 @@ function adoptFolderCheckpoint(db, job, step, account, store) {
   stepStatus(db, old.id, 'running');
   return findStep(db, old.id);
 }
+function settleBatch(db, job) {
+  const unfinished = db.prepare("SELECT status FROM read_steps WHERE batch_id=? AND status IN ('waiting','paused','review','finalizing','failed') ORDER BY ordinal LIMIT 1").get(job.id);
+  if (!unfinished) batchStatus(db, job.id, 'complete', '读取已完成。');
+  else if (unfinished.status === 'failed') batchStatus(db, job.id, 'partial', '部分收藏夹读取失败。');
+  else batchStatus(db, job.id, 'paused', '所选来源已结束，其他来源进度保留。');
+}
 function pauseRead(db, job, message) {
   const step = currentStep(db, job.id);
-  const status = step?.mode === 'sample' ? 'stopped' : 'paused';
+  if (!step) return settleBatch(db, job);
+  const status = step.mode === 'sample' ? 'stopped' : 'paused';
   batchStatus(db, job.id, status, message);
-  if (step) stepStatus(db, step.id, status, message);
+  stepStatus(db, step.id, status, message);
 }
 function stopExpired(db, grant) {
   const job = running(db);
@@ -441,22 +448,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
   function prepare(db, job) {
     let step = currentStep(db, job.id);
     if (!step) {
-      const unfinished = db
-        .prepare(
-          "SELECT status FROM read_steps WHERE batch_id=? AND status IN ('waiting','paused','review','finalizing','failed') ORDER BY ordinal LIMIT 1"
-        )
-        .get(job.id);
-      const failed = unfinished?.status === 'failed';
-      if (unfinished && !failed) {
-        batchStatus(db, job.id, 'paused', '所选来源已结束，其他来源进度保留。');
-        return null;
-      }
-      batchStatus(
-        db,
-        job.id,
-        failed ? 'partial' : 'complete',
-        failed ? '部分收藏夹读取失败。' : '读取已完成。'
-      );
+      settleBatch(db, job);
       return null;
     }
     const { uid, authEpoch } = boundIdentity(db, source);
@@ -512,6 +504,17 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
   function commit(db, ticket, page) {
     const step = findStep(db, ticket.jobId),
       run = runRow(db, step.id);
+    const sample = step.mode === 'sample';
+    let hadHistory;
+    if (sample) {
+      // Classify only this page's existing members before publishing its observations.
+      // The first ticket's history count was captured before the source request.
+      hadHistory = !!(sampleHadHistory(db, step.id) ?? step.history_count);
+      db.prepare(`INSERT OR IGNORE INTO source_read_items(job_id,work_id,baseline)
+        SELECT ?,m.work_id,m.position FROM json_each(?) ids CROSS JOIN source_members m
+        WHERE m.source_id=? AND m.work_id=ids.value AND m.order_generation<?`)
+        .run(step.id, JSON.stringify(page.refs.map(ref => ref.workId)), step.source_id, run.generation);
+    }
     const old = db.prepare('SELECT 1 FROM works WHERE id=?'),
       duplicate = db.prepare('SELECT observed,baseline FROM source_read_items WHERE job_id=? AND work_id=?');
     const ref = db.prepare('SELECT position FROM read_anchors WHERE run_id=? AND work_id=?');
@@ -554,13 +557,13 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
     }
     const empty = unique ? 0 : step.empty_pages + 1;
     if (empty >= 3 && !page.terminal) throw failure(409, 'SOURCE_PAGE_INVALID', '连续三页没有新的有效作品。');
-    localStore(db, source, step.mode === 'sample' ? step.id : undefined).commitSourcePage({ ...ticket, page });
+    localStore(db, source, sample ? step.id : undefined).commitSourcePage({ ...ticket, page, sampleHadHistory: hadHistory });
     const added = db.prepare('INSERT INTO read_differences VALUES(?,?,?,?,?,?)'),
       title = db.prepare('SELECT title FROM works WHERE id=?');
     const historical = db
       .prepare('SELECT min(observed) first FROM source_read_items WHERE job_id=? AND baseline IS NOT NULL')
       .get(step.id).first;
-    const oldCount = db
+    const oldCount = sample ? Number(hadHistory) : db
       .prepare('SELECT count(*) n FROM source_read_items WHERE job_id=? AND baseline IS NOT NULL')
       .get(step.id).n;
     for (const r of events) {
@@ -708,7 +711,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
           commit(db, ticket, scopePage);
         });
         // Even a zero-delay reader must yield between commits so views and stop requests can run.
-        if (session.read((db) => jobRow(db, id).status) === 'running')
+        if (session.read(db => jobRow(db, id).status === 'running' && !!currentStep(db,id)))
           await delay(readDelay, undefined, { signal: stop });
       } catch (e) {
         if (stop.aborted) return;

@@ -165,7 +165,7 @@ export function createReadStore({ session, browser, sampleJobId }) {
           `INSERT INTO source_read_runs(job_id,job_epoch,auth_epoch,uid,source_id,active,cursor)
           VALUES(?,?,?,?,?,?,'0')`
         ).run(jobId, jobEpoch, authEpoch, uid, key, resumable ? 1 : 0);
-        db.prepare(
+        if (resumable) db.prepare(
           `INSERT INTO source_read_items(job_id,work_id,baseline)
           SELECT ?,work_id,row_number() OVER(ORDER BY order_generation DESC,position,work_id)-1
           FROM source_members WHERE source_id=?`
@@ -295,6 +295,7 @@ export function createReadStore({ session, browser, sampleJobId }) {
           .get(run.job_id)?.superseded;
         const restoredIds = publishMemberships(db, run, input, page, titles, preserveNewerOrder || run.job_id === sampleJobId);
         const result = { savedCursor: page.nextCursor, restoredIds };
+        if (run.job_id === sampleJobId && input.inputCursor === '0') result.sampleHadHistory = input.sampleHadHistory;
         db.prepare('UPDATE source_read_runs SET cursor=?,received=received+? WHERE job_id=?').run(
           page.nextCursor,
           page.receivedCount,
