@@ -106,7 +106,10 @@ app.whenReady().then(async () => {
     await wait(()=>js("window.cangxia.downloadPage({tab:'all'}).then(r=>r.jobs.some(j=>j.id==='audio:42'&&j.downloadState==='complete'))"),'audio registration before export');
     await escape();
     await js("[...document.querySelectorAll('.main-nav button, nav button')].find(b=>b.textContent.includes('NAS 媒体库')).click()");
-    await visible('[data-work-id="43"]');
+    await visible('[data-work-id="44"] .local-size-label');
+    assert.equal(await js("document.querySelector('[data-work-id=\"44\"] .local-size-label').textContent"),'15.7 KB 已登记文件');
+    assert.equal(await js("document.querySelector('[data-work-id=\"44\"] .download-badge').textContent"),'仅配乐');
+    assert.doesNotMatch(await js("document.querySelector('[data-work-id=\"42\"] .local-size-label').textContent"),/共享|另计/);
     await button('账号收藏');
     await visible('[data-work-id="43"]');
     await click('[data-work-id="43"] .card-checkbox');

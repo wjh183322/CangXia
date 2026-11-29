@@ -381,6 +381,11 @@ test(
   async (t) => {
     const f = await fixture(t),
       prior = f.count();
+    fs.writeFileSync(path.join(f.downloads.layout.media,'sample.wav'),music);
+    f.library.write(db=>{
+      db.prepare('INSERT INTO works VALUES(?,?,?)').run('44','仅配乐',JSON.stringify({id:'44',name:'仅配乐',type:'images'}));
+      db.prepare('INSERT INTO media_files VALUES(?,?,?,?,?)').run('audio-44','44','sample.wav',music.length,createHash('sha256').update(music).digest('hex'));
+    });
     fs.writeFileSync(path.join(f.root, 'connection.json'), JSON.stringify(f.config));
     const { default: electron } = await import('electron'),
       env = { ...process.env, CANGXIA_MEDIA_FIXTURE: f.root };
