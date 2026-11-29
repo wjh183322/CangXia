@@ -7,6 +7,7 @@ import {discoveryReads} from '../../server/read-sources.mjs';
 
 const {chromium} = createRequire(new URL('../../server/package.json', import.meta.url))('playwright-core');
 const folders = '/aweme/v1/web/collects/list/';
+const folderWorks = '/aweme/v1/web/collects/video/list/';
 const total = '/aweme/v1/web/aweme/listcollection/';
 
 test('Chromium sends the reserved collection read with page metadata and rejects business-field changes', async t => {
@@ -42,6 +43,7 @@ test('Chromium sends the reserved collection read with page metadata and rejects
       if (window.change === 'unknown') url.searchParams.set('collects_id','99');
       if (window.change === 'oversized') url.searchParams.set('fp','x'.repeat(9000));
       if (window.change === 'body') init = {...init,body:'cursor=999&count=30'};
+      if (window.change === 'folder') url.searchParams.set('collects_id','another-folder');
       if (window.change === 'method') init = {...init,method:'POST'};
       return original(url, init);
     };
@@ -61,4 +63,14 @@ test('Chromium sends the reserved collection read with page metadata and rejects
     await assert.rejects(provider.read(change === 'body' ? post : get, signal), {code:'SOURCE_REQUEST_CHANGED'});
   }
   assert.equal(sent.length,3);
+  await page.evaluate(() => {window.change=null;});
+  const folderPage = cursor => apiRequest(folderWorks, {params:{collects_id:'111',cursor,count:30}});
+  for (const cursor of ['0','30']) assert.equal((await provider.read(folderPage(cursor),signal)).status,200);
+  assert.deepEqual(sent.slice(3).map(x => [x.url.pathname,x.url.searchParams.get('collects_id'),x.url.searchParams.get('cursor')]),
+    [[folderWorks,'111','0'],[folderWorks,'111','30']]);
+  for (const change of ['folder','cursor','count','duplicate','unknown','method']) {
+    await page.evaluate(value => {window.change=value;}, change);
+    await assert.rejects(provider.read(folderPage('30'),signal), {code:'SOURCE_REQUEST_CHANGED'});
+  }
+  assert.equal(sent.length,5);
 });

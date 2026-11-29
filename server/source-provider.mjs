@@ -47,10 +47,14 @@ const unsupported = () => new SourceError('MANUAL_UNAVAILABLE', '当前验证控
 const collectionTransportFields = new Set([
   'verifyFp', 'fp', 'a_bogus', 'uifid', 'timestamp', 'x-secsdk-web-signature'
 ]);
+const collectionReads = new Map([
+  ['/aweme/v1/web/collects/list/', '读取收藏夹目录'],
+  ['/aweme/v1/web/collects/video/list/', '读取收藏夹内作品'],
+  ['/aweme/v1/web/aweme/listcollection/', '读取总收藏']
+]);
 function readUrlDifference(reserved, actual) {
   if (actual.href === reserved) return null;
-  if (actual.pathname !== '/aweme/v1/web/collects/list/' &&
-      actual.pathname !== '/aweme/v1/web/aweme/listcollection/') return '请求地址不同';
+  if (!collectionReads.has(actual.pathname)) return '请求地址不同';
   const expected = new URL(reserved);
   if (actual.origin !== expected.origin || actual.pathname !== expected.pathname ||
       actual.hash || actual.username || actual.password) return '请求地址不同';
@@ -522,7 +526,7 @@ export async function openOfficialProvider(
       stop.throwIfAborted();
       const observed = { ...request, stop };
       const route = new URL(request.url).pathname;
-      const stage = route === selfRoute ? '核验抖音账号' : route === '/aweme/v1/web/collects/list/' ? '读取收藏夹目录' : '读取抖音来源';
+      const stage = route === selfRoute ? '核验抖音账号' : collectionReads.get(route) ?? '读取抖音来源';
       pendingRead = observed;
       stop.addEventListener('abort', cancel, { once: true });
       try {
