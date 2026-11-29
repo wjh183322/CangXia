@@ -7,14 +7,20 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 source = Path(__file__).resolve().parent
 repo = source.parents[1]
 parser = argparse.ArgumentParser()
-parser.add_argument("address", type=IPv4Address)
+parser.add_argument("address", type=IPv4Address, nargs="?", help="preset the NAS address for a private install kit")
 parser.add_argument("output", type=Path)
 args = parser.parse_args()
 project = "cangxia-server"
-files = {
-    name: (source / name).read_text(encoding="utf-8").replace("NAS_HOST", str(args.address)).encode()
-    for name in ["compose.yaml", "安装说明.txt"]
-}
+compose = (source / "compose.yaml").read_text(encoding="utf-8")
+guide = (source / "安装说明.txt").read_text(encoding="utf-8")
+if args.address:
+    compose = compose.replace("NAS_HOST", str(args.address))
+    guide = guide.replace("NAS_HOST", str(args.address))
+else:
+    compose = compose.replace("NAS_HOST", "${CANGXIA_HOST:?Set CANGXIA_HOST to your NAS hostname or LAN IP}")
+    guide = guide.replace("https://NAS_HOST:24448", "https://你的NAS地址:24448").replace(
+        "环境变量和额外挂载留空", "在项目环境变量中填写 CANGXIA_HOST 为你的 NAS 主机名或局域网 IP，额外挂载留空")
+files = {"compose.yaml": compose.encode(), "安装说明.txt": guide.encode()}
 files["prepare.mjs"] = (source / "prepare.mjs").read_text(encoding="utf-8").encode()
 files["install/first-install"] = (project + "\n").encode()
 for name in ["chromium-seccomp.json", "chromium-seccomp.LICENSE"]:

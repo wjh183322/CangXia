@@ -16,7 +16,7 @@ test -f install/first-install
 rm library/sentinel
 # Exercise the supported update from the preceding public candidate with its own
 # database, certificate and device identity already on disk.
-previous='ghcr.io/wjh183322/cangxia-server@sha256:cdcb11681ecee1f08c18e5a6d2de95995eee99918d1791b1d2e19593e1533d92'
+previous='ghcr.io/wjh183322/cangxia-server@sha256:8cb6b4380431acf8ba47bfd8e63bf4316fdb80209e7109a8b305e749b350ea92'
 printf 'services:\n  prepare:\n    image: %s\n  server:\n    image: %s\n' "$previous" "$previous" > previous.yaml
 docker compose -f compose.yaml -f previous.yaml up -d --wait --wait-timeout 180
 test "$(docker inspect --format '{{.Config.Image}}' "$(docker compose ps -q server)")" = "$previous"
@@ -32,6 +32,7 @@ if docker compose exec -T server touch /approved/unapproved; then exit 1; fi
 before=$(sudo sha256sum config/identity/library-id config/identity/server.crt config/identity/windows-1.json)
 docker compose down
 docker compose up -d --wait --wait-timeout 180
+test "$(docker compose exec -T server node -p 'require("/opt/cangxia/build-info.json").version')" = '0.4.2'
 test "$(docker inspect --format '{{.Config.Image}}' "$(docker compose ps -q server)")" = "$(docker compose config --images | head -n1)"
 test "$before" = "$(sudo sha256sum config/identity/library-id config/identity/server.crt config/identity/windows-1.json)"
 docker compose exec -T server node /opt/cangxia/server/health.mjs
