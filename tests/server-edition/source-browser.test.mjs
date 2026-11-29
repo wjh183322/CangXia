@@ -103,6 +103,34 @@ test('restored NAS state is verified against self, and another UID makes no chan
   assert.deepEqual(dump(), before);
   assert.equal(next.account(), null);
 });
+for (const during of ['before-page','after-page']) {
+  test('stopping a read keeps the verified account during the ' + during + ' identity check', async t => {
+    const {source,provider,session} = setup(t);
+    const account = await source.verifyAccount(session);
+    const stop = new AbortController();
+    const entered = Promise.withResolvers();
+    const self = provider.self.bind(provider);
+    let checks = 0;
+    provider.self = async signal => {
+      checks++;
+      if (checks !== (during === 'before-page' ? 1 : 2)) return self();
+      entered.resolve();
+      return new Promise((_,reject) => signal.addEventListener('abort', () => reject(signal.reason), {once:true}));
+    };
+    const options = {source:{kind:'total',id:'__all__'},cursor:'0',authEpoch:account.authEpoch};
+    const reading = source.readSourcePage({...options,signal:stop.signal});
+    await entered.promise;
+    stop.abort();
+    await assert.rejects(reading,{name:'AbortError'});
+    assert.deepEqual(source.account(),account);
+    provider.self = self;
+    await source.readSourcePage({...options,signal:session.signal});
+    provider.uid = '123';
+    await assert.rejects(source.readSourcePage({...options,signal:session.signal}),{code:'ACCOUNT_MISMATCH'});
+    assert.equal(source.account(),null);
+  });
+}
+
 test('three scoped page requests preserve decimal identities, cursors and source attribution', async (t) => {
   const { source, provider, session, sessions, who, grant } = setup(t);
   const { authEpoch } = await source.verifyAccount(session);

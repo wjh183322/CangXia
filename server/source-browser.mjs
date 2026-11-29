@@ -309,7 +309,10 @@ export function createSourceBrowser({ library, root, openProvider = openOfficial
           await identify(current, stop);
           if ((await current.provider.sessionKey()) !== current.sessionKey) throw stale();
         } catch (e) {
-          if (e.code !== 'SOURCE_RATE_LIMITED') current.identity = null;
+          // A cancelled page check says nothing about the last verified account.
+          // An actual key/UID mismatch still invalidates it, even if stop races it.
+          const cancelled = stop.aborted && e === stop.reason;
+          if (!cancelled && e.code !== 'SOURCE_RATE_LIMITED') current.identity = null;
           throw e;
         }
         stop.throwIfAborted();
