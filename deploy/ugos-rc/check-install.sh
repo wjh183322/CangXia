@@ -14,9 +14,9 @@ if docker compose run --rm --no-deps prepare; then exit 1; fi
 test "$(cat library/sentinel)" = untouched
 test -f install/first-install
 rm library/sentinel
-# Exercise the supported update from the first public candidate with its own
+# Exercise the supported update from the preceding public candidate with its own
 # database, certificate and device identity already on disk.
-previous='ghcr.io/wjh183322/cangxia-server@sha256:aedc12ea59861c7d36b10686719cff2c0fe05df8ca5b595814469bd43642e4a4'
+previous='ghcr.io/wjh183322/cangxia-server@sha256:cdcb11681ecee1f08c18e5a6d2de95995eee99918d1791b1d2e19593e1533d92'
 printf 'services:\n  prepare:\n    image: %s\n  server:\n    image: %s\n' "$previous" "$previous" > previous.yaml
 docker compose -f compose.yaml -f previous.yaml up -d --wait --wait-timeout 180
 test "$(docker inspect --format '{{.Config.Image}}' "$(docker compose ps -q server)")" = "$previous"

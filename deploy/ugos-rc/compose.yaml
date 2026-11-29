@@ -1,5 +1,5 @@
 name: cangxia-server
-x-image: &image ghcr.io/wjh183322/cangxia-server@sha256:cdcb11681ecee1f08c18e5a6d2de95995eee99918d1791b1d2e19593e1533d92
+x-image: &image ghcr.io/wjh183322/cangxia-server@sha256:8cb6b4380431acf8ba47bfd8e63bf4316fdb80209e7109a8b305e749b350ea92
 
 services:
   prepare:
