@@ -57,6 +57,7 @@ export function registerReadHandlers({ ipc, client, notify, openExternal }) {
       }
       notify({
         delta: true,
+        ...(job.libraryRevision != null && { libraryRevision: job.libraryRevision }),
         collector: {
           connected: true,
           busy: true,

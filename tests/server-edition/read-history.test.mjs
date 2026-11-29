@@ -669,3 +669,73 @@ test('failed total and required archive finalization never dispatch a linked fol
     await assert.rejects(f.cmd('control-read', { ...child, action, confirmed: true }), /总收藏/);
   assert.equal(f.calls.filter((c) => c.source.kind === 'collection').length, 0);
 });
+
+test('total sample reads at most 100 distinct works and preserves an unrelated full checkpoint', async t => {
+  const f = await fixture(t);
+  await f.discover();
+  f.rows(()=>({ids:['1000','900001']}));
+  await f.done((await f.start(total)).jobId);
+  f.rows((_source,cursor) => {
+    if (cursor === '0') return { ids:['900001'], next:'47' };
+    throw Error('fixture interruption');
+  });
+  const prior = await f.start(total);
+  assert.equal((await f.done(prior.jobId)).status, 'paused');
+  const priorRun = () => f.library.read(db => db.prepare('SELECT r.* FROM source_read_runs r JOIN read_steps s ON s.id=r.job_id WHERE s.batch_id=?').get(prior.jobId));
+  const checkpoint = priorRun();
+  const calls = f.calls.length;
+  f.rows((_source,cursor) => {
+    const offset = Number(cursor);
+    // A duplicate across pages and a provider that ignores the smaller final request.
+    return {ids:Array.from({length:30}, (_,i)=>String(1000+offset+i)), next:String(offset+29)};
+  });
+  for (const spec of [{source:folder}, {followFolders:true}, {allAdded:true}])
+    await assert.rejects(f.start(total,{mode:'sample', ...spec}));
+  const sample = await f.start(total,{mode:'sample'});
+  let job = await f.done(sample.jobId);
+  assert.equal(job.status,'complete', JSON.stringify(job));
+  assert.equal(job.steps.length,1);
+  assert.equal(job.steps[0].checked,100);
+  assert.equal(job.steps[0].notReturned,null);
+  assert.equal(job.steps[0].canResume,false);
+  assert.deepEqual(f.calls.slice(calls).map(c=>[c.source.kind,c.count]),[['total',30],['total',30],['total',30],['total',12]]);
+  assert.deepEqual(priorRun(),checkpoint);
+  let state = await f.client.query('state');
+  assert.equal(state.collectionReadInfo.__all__.full.canResume,true);
+  assert.equal(state.collectionReadInfo.__all__.baselineKnown,true);
+  assert.equal(state.collections[0].count,101);
+  const first = await f.client.query('list-works',{source:'total'});
+  assert.deepEqual(first.ids.slice(0,3),['1000','1001','1002']);
+  f.rows(()=>({ids:['1000']}));
+  job = await f.done((await f.start(total,{mode:'sample'})).jobId);
+  assert.equal(job.status,'complete');
+  assert.equal(job.steps[0].checked,1);
+  assert.equal(job.steps[0].notReturned,null);
+  state = await f.client.query('state');
+  assert.equal(state.collectionReadInfo.__all__.baselineKnown,true);
+  assert.equal(state.collections[0].count,101);
+  assert.deepEqual(priorRun(),checkpoint);
+
+  let dispatched;
+  const inFlight = new Promise(resolve => { dispatched = resolve; });
+  f.rows(async (_source,cursor,signal) => {
+    if (cursor === '0') return {ids:['1700'],next:'1'};
+    dispatched();
+    await new Promise(resolve => signal.addEventListener('abort',resolve,{once:true}));
+    return {ids:['1701']};
+  });
+  const interrupted = await f.start(total,{mode:'sample'});
+  await inFlight;
+  await assert.rejects(f.start(total,{mode:'sample'}),/已有读取/);
+  await f.cmd('control-read',{jobId:interrupted.jobId,action:'stop'});
+  assert.equal((await f.done(interrupted.jobId)).status,'stopped');
+  await assert.rejects(f.cmd('control-read',{jobId:interrupted.jobId,action:'resume'}));
+  assert.equal((await f.client.query('list-works',{source:'total',filter:{query:'1701'}})).total,0);
+  assert.deepEqual(priorRun(),checkpoint);
+  f.rows(()=>({ids:[A]}));
+  await f.cmd('control-read',{jobId:prior.jobId,action:'resume'});
+  await f.done(prior.jobId);
+  assert.equal(f.calls.at(-1).cursor,'47');
+  const resumedList=await f.client.query('list-works',{source:'total'});
+  assert.deepEqual(resumedList.ids.slice(0,3),['1700','1000','1001']);
+});

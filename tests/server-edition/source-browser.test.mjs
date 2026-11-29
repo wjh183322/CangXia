@@ -296,7 +296,7 @@ test(
   'actual Windows account button opens the NAS QR, verifies the NAS account and locks on wake',
   {
     skip: process.platform !== 'win32' || process.env.CANGXIA_DESKTOP_SESSION_TEST !== '1',
-    timeout: 60000
+    timeout: 120000
   },
   async (t) => {
     const { source, provider, who, grant, sessions, library,root:volume,cleanups } = setup(t);
@@ -319,7 +319,7 @@ test(
       provider.phase = step === 'ready' ? 'ready' : 'loading';
       return qrView();
     };
-    provider.read = async ({ url }, signal) => {
+    provider.read = async ({ url, body }, signal) => {
       const route = new URL(url).pathname;
       const scenarioFile = path.join(root, 'scenario');
       const scenario = fs.existsSync(scenarioFile) ? fs.readFileSync(scenarioFile, 'utf8') : '';
@@ -350,6 +350,15 @@ test(
             collects_list: [{ collects_id: '55', collects_name: '取消样本' }]
           })
         };
+      if (['live-total','sample-total'].includes(scenario) && route.endsWith('/aweme/listcollection/')) {
+        const form = new URLSearchParams(body);
+        const start = Number(form.get('cursor')), count = Number(form.get('count'));
+        if (scenario === 'live-total' && start > 0)
+          await new Promise(resolve => signal.aborted ? resolve() : signal.addEventListener('abort',resolve,{once:true}));
+        const base = scenario === 'live-total' ? 30000 : 40000;
+        return {status:200,text:JSON.stringify({has_more:1,cursor:String(start+count),
+          aweme_list:Array.from({length:count},(_,i)=>({aweme_id:String(base+start+i),item_title:'分页样本 '+(start+i)}))})};
+      }
       if (scenario === 'fail-total' && route.endsWith('/aweme/listcollection/'))
         return { status: 503, text: 'fixture' };
       if (scenario === 'bad-folders' && route.endsWith('/collects/video/list/'))

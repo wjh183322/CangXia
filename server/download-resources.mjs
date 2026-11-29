@@ -150,11 +150,16 @@ export function matchesSavedTarget(asset,target,urls) {
 }
 
 // Legacy registrations predate archive_assets. Count recognized media files, alongside typed assets.
-const legacyMediaExtensions = ['mp4','mov','m4v','webm','mkv','jpg','jpeg','png','webp','gif','avif','heic','bmp','m4a','mp3','aac','wav','ogg','flac'];
-const legacyMedia = legacyMediaExtensions.map(ext => "lower(m.relative_path) LIKE '%." + ext + "'").join(' OR ');
+const legacyAudioExtensions = ['m4a','mp3','aac','wav','ogg','flac'];
+const legacyMediaExtensions = ['mp4','mov','m4v','webm','mkv','jpg','jpeg','png','webp','gif','avif','heic','bmp',...legacyAudioExtensions];
+const matchesExtension = extensions => extensions.map(ext => "lower(m.relative_path) LIKE '%." + ext + "'").join(' OR ');
+const audioRow = `CASE WHEN a.id IS NULL THEN (${matchesExtension(legacyAudioExtensions)}) ELSE a.kind='audio' END`;
+const legacyMedia = matchesExtension(legacyMediaExtensions);
 const mediaRows = ` FROM media_files m LEFT JOIN archive_assets a ON a.id=m.id
   WHERE m.work_id=w.id AND m.size>0 AND ((a.kind IN ('video','image','audio') AND lower(m.relative_path) NOT LIKE '%.json') OR (a.id IS NULL AND (${legacyMedia})))`;
 export const hasMedia = `EXISTS(SELECT 1${mediaRows})`;
+export const hasAudio = `EXISTS(SELECT 1${mediaRows} AND ${audioRow})`;
+export const hasVisualMedia = `EXISTS(SELECT 1${mediaRows} AND NOT (${audioRow}))`;
 export const mediaBytes = `(SELECT sum(m.size)${mediaRows})`;
 export const savedStatus="coalesce((SELECT status FROM maintenance_file_state WHERE work_id=w.id),json_extract(w.body,'$.localStatus'),'')";
 export const checking=savedStatus+" IN ('checking','unknown')";

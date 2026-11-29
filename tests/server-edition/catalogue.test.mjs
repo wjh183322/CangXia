@@ -196,6 +196,25 @@ test('facets search beyond the first page, media only ordering, and detail expos
   assert(!JSON.stringify(detail).includes('synthetic-secret'));
   assert.equal(detail.author.nickname, '夜');
 });
+test('account card file flags distinguish saved audio, mixed media and plain read records', t => {
+  const {query,library,works}=fixture(t,6);
+  library.write(db=>{
+    const media=db.prepare('INSERT INTO media_files VALUES(?,?,?,?,?)');
+    const typed=db.prepare('INSERT INTO archive_assets VALUES(?,?,?,?,1)');
+    media.run('audio',works[0].id,'0/soundtrack.m4a',30,'a'.repeat(64));
+    typed.run('audio','audio','audio','audio/mp4');
+    media.run('legacy-audio',works[1].id,'1/配乐.MP3',20,'a'.repeat(64));
+    media.run('mixed-audio',works[2].id,'2/audio.wav',10,'a'.repeat(64));
+    media.run('mixed-image',works[2].id,'2/image.jpg',10,'a'.repeat(64));
+    media.run('metadata',works[3].id,'3/info.json',10,'a'.repeat(64));
+  });
+  const cards=query('list-works',{source:'total'}).items;
+  assert.deepEqual(cards.map(w=>[w.local,w.downloaded,w.localAudio,w.audioOnly]),[
+    [true,false,true,true],[true,false,true,true],[true,false,true,false],
+    [false,false,false,false],[false,false,false,false]
+  ]);
+});
+
 test('thousands of synthetic rows stay paged on the server', (t) => {
   const { query, library, works } = fixture(t, 3001);
   const start = performance.now();

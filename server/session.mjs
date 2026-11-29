@@ -195,7 +195,7 @@ export function createSessionService({
       'catalogue-position': cataloguePosition,
       'catalogue-choices': catalogueChoices,
       'resolve-selection': confirmedSelection,
-      'read-job': (db, { jobId }) => jobSummary(db, jobId),
+      'read-job': (db, { jobId }) => ({ ...jobSummary(db, jobId), libraryRevision: catalogueRevision(db) }),
       'history-runs': historyRuns,
       'history-items': historyItems,
       state: (db) => {

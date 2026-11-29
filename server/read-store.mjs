@@ -109,7 +109,7 @@ export function saveWorks(db, page) {
   return titles;
 }
 
-export function createReadStore({ session, browser }) {
+export function createReadStore({ session, browser, sampleJobId }) {
   function account(db, authEpoch) {
     const current = browser.account();
     const bound = db.prepare('SELECT uid,profile_id FROM source_account WHERE singleton=1').get();
@@ -126,7 +126,7 @@ export function createReadStore({ session, browser }) {
     const uid = account(db, input.authEpoch);
     const run = getRun(db, input.jobId);
     if (
-      !run?.active ||
+      !run || (!run.active && run.job_id !== sampleJobId) ||
       run.uid !== uid ||
       run.source_id !== sourceKey(input.source) ||
       run.auth_epoch !== input.authEpoch ||
@@ -158,11 +158,13 @@ export function createReadStore({ session, browser }) {
           checked(db, input);
           return { savedCursor: prior.cursor };
         }
-        db.prepare('UPDATE source_read_runs SET active=0 WHERE source_id=? AND active=1').run(key);
+        // A bounded test has its own receipts and never takes the resumable checkpoint.
+        const resumable = jobId !== sampleJobId;
+        if (resumable) db.prepare('UPDATE source_read_runs SET active=0 WHERE source_id=? AND active=1').run(key);
         db.prepare(
           `INSERT INTO source_read_runs(job_id,job_epoch,auth_epoch,uid,source_id,active,cursor)
-          VALUES(?,?,?,?,?,1,'0')`
-        ).run(jobId, jobEpoch, authEpoch, uid, key);
+          VALUES(?,?,?,?,?,?,'0')`
+        ).run(jobId, jobEpoch, authEpoch, uid, key, resumable ? 1 : 0);
         db.prepare(
           `INSERT INTO source_read_items(job_id,work_id,baseline)
           SELECT ?,work_id,row_number() OVER(ORDER BY order_generation DESC,position,work_id)-1
@@ -291,7 +293,7 @@ export function createReadStore({ session, browser }) {
         const preserveNewerOrder = !!db
           .prepare('SELECT superseded FROM read_steps WHERE id=?')
           .get(run.job_id)?.superseded;
-        const restoredIds = publishMemberships(db, run, input, page, titles, preserveNewerOrder);
+        const restoredIds = publishMemberships(db, run, input, page, titles, preserveNewerOrder || run.job_id === sampleJobId);
         const result = { savedCursor: page.nextCursor, restoredIds };
         db.prepare('UPDATE source_read_runs SET cursor=?,received=received+? WHERE job_id=?').run(
           page.nextCursor,

@@ -30,8 +30,8 @@ const currentStep = (db, id) =>
       "SELECT s.* FROM read_steps s JOIN read_batches b ON b.id=s.batch_id WHERE b.id=? AND (b.selected_step IS NULL OR b.selected_step=s.id) AND s.status IN ('waiting','running','paused','review','finalizing') ORDER BY ordinal LIMIT 1"
     )
     .get(id);
-const localStore = (db, browser) =>
-  createReadStore({ browser, session: { read: (fn) => fn(db), write: (fn) => fn(db) } });
+const localStore = (db, browser, sampleJobId) =>
+  createReadStore({ browser, sampleJobId, session: { read: (fn) => fn(db), write: (fn) => fn(db) } });
 function anchor(db, key, uid) {
   return db
     .prepare(
@@ -58,14 +58,12 @@ function adoptable(db, source, uid) {
 function observedCount(db, id) {
   return db.prepare('SELECT count(observed) n FROM source_read_items WHERE job_id=?').get(id).n;
 }
-function authorPage(db, step, ticket, page, budget) {
-  const person = JSON.parse(adoptable(db, step.source_id, runRow(db, step.id).uid).body);
-  if (
-    page.works.some(
-      (work) => !workCreators(work).some((a) => sameCreator(a, { uid: person.uid, secUid: person.id }))
-    )
-  )
-    throw failure(409, 'AUTHOR_MISMATCH', '此页含无法核实作者身份的作品，已保留断点。');
+function boundedPage(db, step, ticket, page, budget) {
+  if (ticket.source.kind === 'author') {
+    const person = JSON.parse(adoptable(db, step.source_id, runRow(db, step.id).uid).body);
+    if (page.works.some(work => !workCreators(work).some(a => sameCreator(a, { uid: person.uid, secUid: person.id }))))
+      throw failure(409, 'AUTHOR_MISMATCH', '此页含无法核实作者身份的作品，已保留断点。');
+  }
   const saved = db.prepare('SELECT * FROM read_page_buffers WHERE run_id=?').get(step.id);
   const cursor = page.inputCursor,
     offset = saved?.offset ?? 0;
@@ -88,7 +86,8 @@ function authorPage(db, step, ticket, page, budget) {
     .map((r) => ({ ...r, rank: r.rank - offset }));
   const ids = new Set(refs.map((r) => r.workId)),
     works = page.works.filter((w) => ids.has(w.id));
-  if (more)
+  const bufferRemainder = more && step.mode !== 'sample';
+  if (bufferRemainder)
     db.prepare(
       `INSERT INTO read_page_buffers VALUES(?,?,?,?,?)
     ON CONFLICT(run_id) DO UPDATE SET offset=excluded.offset`
@@ -97,8 +96,8 @@ function authorPage(db, step, ticket, page, budget) {
   return {
     ...page,
     inputCursor: ticket.inputCursor,
-    nextCursor: more ? cursor + '@' + end : page.nextCursor,
-    terminal: !more && page.terminal,
+    nextCursor: bufferRemainder ? cursor + '@' + end : more ? null : page.nextCursor,
+    terminal: !bufferRemainder && (more || page.terminal),
     receivedCount: end - offset,
     uniqueCount: works.length,
     refs,
@@ -155,7 +154,7 @@ function finishStep(db, step) {
     db,
     step.id,
     'complete',
-    step.outcome === 'end-warning'
+    step.outcome === 'sample-limit' ? '已读满 100 条，测试读取完成。' : step.outcome === 'end-warning'
       ? '作者主页返回明显减少，保留已有记录及历史对照。'
       : step.outcome === 'matched'
         ? '连续匹配历史顺序，检查完成。'
@@ -227,12 +226,16 @@ function adoptFolderCheckpoint(db, job, step, account, store) {
   stepStatus(db, old.id, 'running');
   return findStep(db, old.id);
 }
+function pauseRead(db, job, message) {
+  const step = currentStep(db, job.id);
+  const status = step?.mode === 'sample' ? 'stopped' : 'paused';
+  batchStatus(db, job.id, status, message);
+  if (step) stepStatus(db, step.id, status, message);
+}
 function stopExpired(db, grant) {
   const job = running(db);
   if (job && (job.owner_boot !== grant.bootId || job.owner_generation !== grant.generation)) {
-    batchStatus(db, job.id, 'paused', '控制端已离线，已保留 NAS 断点。');
-    const step = currentStep(db, job.id);
-    if (step) stepStatus(db, step.id, 'paused', '控制端已离线。');
+    pauseRead(db, job, '控制端已离线，已提交的读取记录保存在 NAS。');
   }
 }
 export function createReadJobs({ source, readDelay = 1100, archive }) {
@@ -241,9 +244,10 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
     const { uid, authEpoch } = boundIdentity(db, source);
     stopExpired(db, grant);
     if (running(db)) throw reject('已有读取任务正在进行。');
-    if (!['quick', 'full', 'partial'].includes(p.mode)) throw reject();
+    if (!['quick', 'full', 'partial', 'sample'].includes(p.mode)) throw reject();
     const key = jobSourceKey(p.source),
       isAuthor = key.startsWith('author:');
+    if (p.mode === 'sample' && (key !== 'total' || p.allAdded || p.followFolders || p.limit !== undefined)) throw reject();
     if ((p.mode === 'partial' && !isAuthor) || (isAuthor && p.mode === 'quick')) throw reject();
     if (p.mode === 'partial' && (!Number.isSafeInteger(p.limit) || p.limit < 1 || p.limit > 100000))
       throw reject();
@@ -287,7 +291,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
         cat.name,
         p.mode,
         cat.missing ? 'skipped' : 'waiting',
-        p.mode === 'partial' ? p.limit : null,
+        p.mode === 'sample' ? 100 : p.mode === 'partial' ? p.limit : null,
         prior ? 1 : 0,
         prior ?? null
       );
@@ -299,11 +303,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
     const job = jobRow(db, p.jobId);
     if (!job) throw reject();
     if (p.action === 'stop') {
-      if (job.status === 'running') {
-        batchStatus(db, job.id, 'paused', '已停止，进度保存在 NAS。');
-        const step = currentStep(db, job.id);
-        if (step) stepStatus(db, step.id, 'paused', '已停止读取。');
-      }
+      if (job.status === 'running') pauseRead(db, job, '已停止，已提交的读取记录保存在 NAS。');
       return { jobId: job.id };
     }
     if (
@@ -334,6 +334,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
         .prepare("SELECT * FROM read_steps WHERE batch_id=? AND status='failed' ORDER BY ordinal LIMIT 1")
         .get(job.id);
     if (!step) throw reject();
+    if (step.mode === 'sample' && (step.status !== 'finalizing' || p.action !== 'resume' || p.followFolders)) throw reject();
     if (
       step.ordinal > 0 &&
       db
@@ -395,7 +396,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
       throw reject('本轮返回数量明显减少，请确认采用此次对照。');
     if (p.action === 'confirm' && step.status !== 'review') throw reject();
     if (!archive && step.status === 'finalizing' && unfinishedArchive(db, step)) throw reject('NAS 必要整理仍未完成。');
-    if (run) {
+    if (run && step.mode !== 'sample') {
       if (!run.active) {
         const latest = db
           .prepare('SELECT id FROM read_steps WHERE source_id=? AND mode=? ORDER BY rowid DESC LIMIT 1')
@@ -468,7 +469,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
       stepStatus(db, step.id, 'running');
       return { workId: step.source_id.slice(5), stepId: step.id, authEpoch };
     }
-    const store = localStore(db, source),
+    const store = localStore(db, source, step.mode === 'sample' ? step.id : undefined),
       scope = sourceFromKey(step.source_id);
     if (step.resume_folder && step.status === 'waiting') {
       step = adoptFolderCheckpoint(db, job, step, { uid, authEpoch }, store);
@@ -479,7 +480,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
       store.startRead({ source: scope, authEpoch, jobEpoch: 1, jobId: step.id });
       run = runRow(db, step.id);
     }
-    if (['end', 'end-warning', 'matched'].includes(step.outcome)) {
+    if (['end', 'end-warning', 'matched', 'sample-limit', 'sample-end'].includes(step.outcome)) {
       finishStep(db, step);
       return null;
     }
@@ -553,7 +554,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
     }
     const empty = unique ? 0 : step.empty_pages + 1;
     if (empty >= 3 && !page.terminal) throw failure(409, 'SOURCE_PAGE_INVALID', '连续三页没有新的有效作品。');
-    localStore(db, source).commitSourcePage({ ...ticket, page });
+    localStore(db, source, step.mode === 'sample' ? step.id : undefined).commitSourcePage({ ...ticket, page });
     const added = db.prepare('INSERT INTO read_differences VALUES(?,?,?,?,?,?)'),
       title = db.prepare('SELECT title FROM works WHERE id=?');
     const historical = db
@@ -580,7 +581,10 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
       );
     }
     for (const r of page.refs) queueArchiveFinalizer(db, step.id, r.workId, ticket.operationId);
-    let outcome = page.terminal
+    const count = observedCount(db, step.id);
+    const outcome = step.mode === 'sample'
+      ? (count >= step.goal ? 'sample-limit' : page.terminal ? 'sample-end' : null)
+      : page.terminal
       ? 'end'
       : step.mode === 'quick' && step.baseline_known && streak >= 60 && pages >= 2
         ? 'matched'
@@ -588,7 +592,6 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
     db.prepare(
       'UPDATE read_steps SET streak=?,streak_pages=?,last_anchor=?,empty_pages=?,outcome=? WHERE id=?'
     ).run(streak, pages, last, empty, outcome, step.id);
-    const count = db.prepare('SELECT count(observed) n FROM source_read_items WHERE job_id=?').get(step.id).n;
     if (
       !step.superseded &&
       outcome === 'end' &&
@@ -697,25 +700,27 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
         stop.throwIfAborted();
         session.write((db) => {
           owned(db);
+          const step = findStep(db, ticket.jobId);
           const scopePage =
-            ticket.source.kind === 'author'
-              ? authorPage(db, findStep(db, ticket.jobId), ticket, page, work.budget)
+            ticket.source.kind === 'author' || step.mode === 'sample'
+              ? boundedPage(db, step, ticket, page, work.budget)
               : page;
           commit(db, ticket, scopePage);
         });
-        if (readDelay && session.read((db) => jobRow(db, id).status) === 'running')
+        // Even a zero-delay reader must yield between commits so views and stop requests can run.
+        if (session.read((db) => jobRow(db, id).status) === 'running')
           await delay(readDelay, undefined, { signal: stop });
       } catch (e) {
         if (stop.aborted) return;
         try {
           const continuing = session.write((db) => {
-            owned(db);
+            const job = owned(db);
             const step = currentStep(db, id);
             if (!step) return false;
             const ordinary = step.source_id.startsWith('folder:') && e.code === 'SOURCE_PAGE_INVALID';
             const message = e.status ? e.message : '读取或保存失败，已提交的进度保留。';
-            stepStatus(db, step.id, ordinary ? 'failed' : 'paused', message);
-            if (!ordinary) batchStatus(db, id, 'paused', message);
+            if (ordinary) stepStatus(db, step.id, 'failed', message);
+            else pauseRead(db, job, message);
             return ordinary;
           });
           if (continuing) continue;

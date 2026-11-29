@@ -209,6 +209,43 @@ app.whenReady().then(async () => {
     const retried = hits('retry-second', 'collects/video/list/');
     assert.equal(retried.length, 1);
     assert.match(retried[0], /collects_id=78/);
+    await click('同步收藏');
+    assert.equal(await js(win,"document.querySelector('.collection-read-setup').textContent.includes('从头读取 100 条（测试）')"),false);
+    await click('关闭弹窗');
+    await js(win,"[...document.querySelectorAll('.collection-nav')].find(b=>b.querySelector('span')?.textContent==='总收藏').click()");
+    scenario('live-total');
+    await click('同步收藏');
+    await js(win, "document.querySelector('.collection-read-full').open=true");
+    await click('从头完整核对');
+    const firstCardVisible = id => js(win,`(()=>{
+      const card=document.querySelector('[data-work-id="'+${id}+'"]');
+      const bar=document.querySelector('.collection-live-progress'), list=document.querySelector('.work-scroll');
+      if(!card||!bar||!list||document.querySelector('.modal'))return false;
+      const box=card.getBoundingClientRect(), scroll=list.getBoundingClientRect();
+      return Math.min(box.bottom,scroll.bottom,innerHeight)>Math.max(box.top,scroll.top,bar.getBoundingClientRect().bottom)
+        && !card.querySelector('.download-badge') && bar.textContent.includes('30');
+    })()`);
+    await waitFor(()=>firstCardVisible('30000'));
+    assert.ok(await js(win,"document.querySelector('.sidebar').inert && document.querySelector('.workspace').inert"));
+    await click('停止读取');
+    await waitFor(()=>js(win,"!!document.querySelector('.read-result')"));
+    await click('完成');
+    const beforeSample=await js(win,"window.cangxia.state().then(s=>s.collections[0].count)");
+    scenario('sample-total');
+    await click('同步收藏');
+    await js(win, "document.querySelector('[aria-label=同步自建收藏夹]').click()");
+    await click('从头读取 100 条（测试）');
+    await waitFor(()=>firstCardVisible('40000'));
+    await waitFor(()=>js(win,`!!document.querySelector('.collection-live-progress') &&
+      Number(document.querySelector('.summary-values b')?.textContent)===${beforeSample+60}`));
+    await waitFor(()=>js(win,"document.querySelector('.read-result')?.textContent.includes('从头读取 100 条（测试）')"));
+    await click('完成');
+    const tested=await js(win,"window.cangxia.state().then(s=>s.collectionReadInfo.__all__)");
+    assert.equal(tested.sample.checked,100);
+    assert.equal(tested.full.canResume,true);
+    assert.equal(hits('sample-total','aweme/listcollection/').length,4);
+    assert.equal(hits('sample-total','collects/video/list/').length,0);
+    scenario('normal');
     await click('作者作品');
     await click('添加作者');
     await fill('#author-link', 'https://www.douyin.com/user/MS4wLjABsynthetic001');

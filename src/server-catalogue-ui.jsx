@@ -3,6 +3,7 @@ import { ChoiceList, TagChoices } from './library-ui.jsx';
 
 export function useCatalogue(api, enabled, options, page, revision, onError, reload) {
   const selectionKey = JSON.stringify([enabled, options, revision]);
+  const viewKey = JSON.stringify([enabled, options, page, reload]);
   const key = JSON.stringify([selectionKey, page, reload]);
   const [result, setResult] = useState(null),
     [choice, setChoice] = useState(null);
@@ -13,7 +14,7 @@ export function useCatalogue(api, enabled, options, page, revision, onError, rel
     api
       .listWorks({ ...options, page })
       .then((report) => {
-        if (current) setResult({ key, report });
+        if (current) setResult({ key, viewKey, report });
       })
       .catch((error) => {
         if (current) {
@@ -40,6 +41,7 @@ export function useCatalogue(api, enabled, options, page, revision, onError, rel
   }
   return {
     report,
+    previousPage: result?.viewKey === viewKey ? result.report : null,
     pending: enabled && result?.key !== key,
     has: (id) => active && (all ? !ids.has(id) : ids.has(id)),
     count: active ? (all ? report.total - ids.size : ids.size) : 0,

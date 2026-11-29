@@ -1,4 +1,4 @@
-import {hasMedia,mediaBytes,checking,complete,savedStatus,installDownloadStatus} from './download-resources.mjs';
+import {hasMedia,hasAudio,hasVisualMedia,mediaBytes,checking,complete,savedStatus,installDownloadStatus} from './download-resources.mjs';
 import {mediaList,displayCover} from './media.mjs';
 import { createHmac } from 'node:crypto';
 import {
@@ -171,7 +171,7 @@ function summary(db, id) {
   const detail = readWorkDetail(db, { id });
   const media = db
     .prepare(
-      `SELECT ${hasMedia} AS local,${visibleRecord} AS record_visible,${complete} AS downloaded,${bytes} AS size,${savedStatus} AS saved_status FROM works w WHERE id=?`
+      `SELECT ${hasAudio} AS audio,${hasVisualMedia} AS visual,${visibleRecord} AS record_visible,${complete} AS downloaded,${bytes} AS size,${savedStatus} AS saved_status FROM works w WHERE id=?`
     )
     .get(id);
   const rows = db
@@ -201,13 +201,15 @@ function summary(db, id) {
     images: [],
     imageCount: images.length,
     light: true,
-    local: !!media.local,
+    local: !!(media.audio || media.visual),
+    localAudio: !!media.audio,
+    audioOnly: !!media.audio && !media.visual,
     downloaded: !!media.downloaded,
     localStatus: ['unknown', 'checking'].includes(media.saved_status)
       ? media.saved_status
       : media.downloaded
         ? 'complete'
-        : media.local
+        : media.audio || media.visual
           ? 'partial'
           : 'none',
     localBytes: media.size ?? 0,

@@ -74,14 +74,15 @@ export function publishMemberships(db, run, ticket, page, titles, preserveNewerO
     publish.run(run.source_id, workId, position, run.generation);
   }
   if (page.terminal && !preserveNewerOrder) {
+    // A test read can publish a newer prefix while an ordinary checkpoint is paused.
     // Full reads place previously known, unreturned works beside their original
     // anchors. Use the pre-read ordering, even after several published prefixes.
     const baseline = db
       .prepare(
         `SELECT i.work_id FROM source_read_items i JOIN source_members m
-      ON m.source_id=? AND m.work_id=i.work_id WHERE i.job_id=? AND i.baseline IS NOT NULL ORDER BY i.baseline`
+      ON m.source_id=? AND m.work_id=i.work_id WHERE i.job_id=? AND i.baseline IS NOT NULL AND m.order_generation<=? ORDER BY i.baseline`
       )
-      .all(run.source_id, run.job_id);
+      .all(run.source_id, run.job_id, run.generation);
     // A suppressed stale observation is evidence of the response, but only a later
     // accepted response can establish the restored member's display position.
     const returned = db
