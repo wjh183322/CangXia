@@ -41,6 +41,32 @@ const sourceFailure = () =>
   new SourceError('SOURCE_BROWSER', 'NAS 无法打开抖音官方页面，请检查浏览器和网络。');
 const unsupported = () => new SourceError('MANUAL_UNAVAILABLE', '当前验证控件已变化，请重新查看抖音的提示。');
 
+// The official page attaches these transport fields to its own collection
+// fetches. Compare the reserved business parameters; send the original
+// browser request unchanged. All other routes retain exact URL matching.
+const collectionTransportFields = new Set([
+  'verifyFp', 'fp', 'a_bogus', 'uifid', 'timestamp', 'x-secsdk-web-signature'
+]);
+function readUrlDifference(reserved, actual) {
+  if (actual.href === reserved) return null;
+  if (actual.pathname !== '/aweme/v1/web/collects/list/' &&
+      actual.pathname !== '/aweme/v1/web/aweme/listcollection/') return '请求地址不同';
+  const expected = new URL(reserved);
+  if (actual.origin !== expected.origin || actual.pathname !== expected.pathname ||
+      actual.hash || actual.username || actual.password) return '请求地址不同';
+  if (actual.href.length > expected.href.length + 8192) return '附加参数过长';
+  const seen = new Set();
+  for (const [key, value] of actual.searchParams) {
+    if (seen.has(key)) return '参数重复';
+    seen.add(key);
+    if (expected.searchParams.has(key)) {
+      if (value !== expected.searchParams.get(key)) return '读取参数已改变';
+    } else if (!collectionTransportFields.has(key)) return '含未识别的附加参数';
+  }
+  for (const key of expected.searchParams.keys()) if (!seen.has(key)) return '缺少读取参数';
+  return null;
+}
+
 async function allowRequest(request, page, authorize, authorizeNavigation) {
   const url = new URL(request.url());
   const frame = request.frame();
@@ -329,12 +355,11 @@ export async function openOfficialProvider(
     }
     async function authorize(request, url, method) {
       if (!url.pathname.startsWith('/passport/')) {
-        if (
-          pendingRead?.method !== method ||
-          pendingRead.url !== url.href ||
-          pendingRead.body !== request.postData()
-        ) {
-          if (pendingRead && new URL(pendingRead.url).pathname === url.pathname) pendingRead.changed = true;
+        if (!pendingRead) return false;
+        const difference = pendingRead.method !== method ? '请求方法不同'
+          : pendingRead.body !== request.postData() ? '请求内容不同' : readUrlDifference(pendingRead.url, url);
+        if (difference) {
+          if (new URL(pendingRead.url).pathname === url.pathname) pendingRead.changed = difference;
           return false;
         }
         pendingRead.stop.throwIfAborted();
@@ -507,7 +532,7 @@ export async function openOfficialProvider(
         );
         if (result.error) {
           if (observed.changed && !observed.dispatched && result.error === 'network')
-            throw new SourceError('SOURCE_REQUEST_CHANGED', stage + '时，网页发出的请求与授权的请求不符，NAS 已停止此次读取。');
+            throw new SourceError('SOURCE_REQUEST_CHANGED', stage + '时，' + observed.changed + '，NAS 已停止此次读取。');
           const reasons = {
             timeout: '等待抖音响应超时，请稍后重试。',
             cancelled: '请求已取消。',
