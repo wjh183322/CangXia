@@ -49,6 +49,8 @@ Windows 用户选 `CangXia-Server-0.4.1-Setup-x64.exe` 安装，或直接运行 
 
 ## 编号候选与正式发布
 
+单独发布 NAS 修复时，使用 `server-candidate-nas-<private或public>-<成功分支构建运行编号>-<40位提交>`。该流程以 NAS 自身版本标记镜像、校验注册表回执，并跳过 Windows 二进制分发。在 GitHub Pre-release 标题中写明 NAS 版本，在说明中链接已验证兼容的 Windows 版本。项目名称、存储路径及 Compose 端口独立于产品版本。
+
 
 普通开发分支推送只构建、实测并在 runner 本地封存镜像。公开仓库的 Actions 只保留两个小型构建记录（源码、版本、协议与内容摘要）。Windows EXE、部署 ZIP、完整 OCI 镜像和用户文件均不会随普通 CI 上传。
 

@@ -4,9 +4,9 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows') { throw 'Re
 . (Join-Path $PSScriptRoot 'windows-shortcut.ps1')
 
 $product = '藏匣服务版'
-$version = '0.4.1'
-$setup = (Resolve-Path -LiteralPath 'release/server/CangXia-Server-0.4.1-Setup-x64.exe').Path
-$portable = (Resolve-Path -LiteralPath 'release/server/CangXia-Server-0.4.1-Windows-x64.exe').Path
+$version = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).version
+$setup = (Resolve-Path -LiteralPath "release/server/CangXia-Server-$version-Setup-x64.exe").Path
+$portable = (Resolve-Path -LiteralPath "release/server/CangXia-Server-$version-Windows-x64.exe").Path
 $unpacked = (Resolve-Path -LiteralPath "release/server/win-unpacked/$product.exe").Path
 $expectedExeHash = (Get-FileHash -LiteralPath $unpacked).Hash
 $expectedAsarHash = (Get-FileHash -LiteralPath 'release/server/win-unpacked/resources/app.asar').Hash

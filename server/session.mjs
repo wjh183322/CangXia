@@ -4,6 +4,7 @@ import {libraryOverview,visibleRecord,catalogueRevision,listWorks,catalogueChoic
 import {admissionThreshold,controlBatches} from './download-batches.mjs';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { contentHash } from '../shared/backup-protocol.mjs';
+import { nasVersion } from './build-info.mjs';
 import { serverIdentity } from '../shared/server-identity.mjs';
 import { createReadJobs, readState } from './read-jobs.mjs';
 import { historyRuns, historyItems, jobSummary } from './read-history.mjs';
@@ -61,7 +62,8 @@ function setTags(db, { payload, entityVersion }) {
 function initialState(db, overview) {
   const count = db.prepare(`SELECT count(*) AS n FROM source_members m JOIN works w ON w.id=m.work_id WHERE source_id='total' AND ${visibleRecord}`).get().n;
   return {
-    version: serverIdentity.version,
+    version: serverIdentity.version, // Used as the desktop label by protocol-1 clients.
+    nasVersion,
     works: [],
     libraryRevision: catalogueRevision(db),
     contentRevision: catalogueRevision(db),

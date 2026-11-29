@@ -3,9 +3,10 @@ FROM node:24.21.0-bookworm-slim@sha256:51b1100cc2a83d370c6a60952e3f2989c8a43159d
 FROM mcr.microsoft.com/playwright:v1.65.1-noble@sha256:766137e2d9caad4744187e53cdc89320ba6f2eb57cff097374020944b44dd0a9
 ARG TARGETARCH
 ARG SOURCE_REVISION
+ARG NAS_VERSION
 LABEL org.opencontainers.image.source="https://github.com/wjh183322/CangXia" \
       org.opencontainers.image.revision="$SOURCE_REVISION" \
-      org.opencontainers.image.version="0.4.1" \
+      org.opencontainers.image.version="$NAS_VERSION" \
       org.opencontainers.image.base.digest="sha256:766137e2d9caad4744187e53cdc89320ba6f2eb57cff097374020944b44dd0a9"
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
 ENV PATH="/opt/cover-runtime/bin:/usr/local/bin:$PATH" PLAYWRIGHT_BROWSERS_PATH="/ms-playwright" PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 HOME=/tmp
@@ -33,7 +34,9 @@ import {validateBuild} from './server/build-info.mjs';
 const require=createRequire(new URL('./server/package.json',import.meta.url));
 accessSync(require('playwright-core').chromium.executablePath(),constants.X_OK);
 new DatabaseSync(':memory:').close();
-writeFileSync('build-info.json',JSON.stringify(validateBuild(process.env.SOURCE_REVISION))+'\n',{flag:'wx',mode:0o444});
+const info=validateBuild(process.env.SOURCE_REVISION);
+if(info.version!==process.env.NAS_VERSION) throw Error('NAS package and image versions differ.');
+writeFileSync('build-info.json',JSON.stringify(info)+'\n',{flag:'wx',mode:0o444});
 JS
 USER 1000:1000
 RUN --mount=type=bind,source=tests/cover-frame-test.py,target=/opt/cangxia/tests/cover-frame-test.py --network=none \

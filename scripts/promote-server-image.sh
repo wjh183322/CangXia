@@ -5,8 +5,10 @@ registry=ghcr.io/wjh183322/cangxia-server
 pkg=users/wjh183322/packages/container/cangxia-server
 [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag && "$GITHUB_REPOSITORY" == "$repo" &&
    "$GITHUB_ACTOR" == wjh183322 && "$GITHUB_TRIGGERING_ACTOR" == wjh183322 ]]
-if [[ "$GITHUB_REF_NAME" =~ ^server-candidate-(private|public)-([0-9]+)-([0-9a-f]{40})$ ]]; then
-  action=candidate visibility=${BASH_REMATCH[1]} run=${BASH_REMATCH[2]} revision=${BASH_REMATCH[3]}
+component=both
+if [[ "$GITHUB_REF_NAME" =~ ^server-candidate-(nas-)?(private|public)-([0-9]+)-([0-9a-f]{40})$ ]]; then
+  action=candidate visibility=${BASH_REMATCH[2]} run=${BASH_REMATCH[3]} revision=${BASH_REMATCH[4]}
+  if [[ -n "${BASH_REMATCH[1]}" ]]; then component=nas; fi
 elif [[ "$GITHUB_REF_NAME" =~ ^server-stable-(private|public)-([0-9]+)-([0-9]+)-([0-9a-f]{64})-([0-9a-f]{40})$ ]]; then
   action=stable visibility=${BASH_REMATCH[1]} run=${BASH_REMATCH[2]} attempt=${BASH_REMATCH[3]} approved="sha256:${BASH_REMATCH[4]}" revision=${BASH_REMATCH[5]}
 else echo 'Approval ref has an invalid scope, run, manifest or source.' >&2; exit 1; fi
@@ -26,7 +28,7 @@ else
      .state=="success" and .description==$d and .target_url==$url and .creator.login=="github-actions[bot]"' >/dev/null
 fi
 if [[ "$1" == authorize ]]; then
-  printf 'action=%s\nvisibility=%s\n' "$action" "$visibility" >> "$GITHUB_OUTPUT"; exit
+  printf 'action=%s\nvisibility=%s\ncomponent=%s\n' "$action" "$visibility" "$component" >> "$GITHUB_OUTPUT"; exit
 fi
 [[ "$1" == publish ]]
 if ! command -v skopeo >/dev/null; then
@@ -35,7 +37,8 @@ if ! command -v skopeo >/dev/null; then
   sudo apt-get "${apt_sources[@]}" install -y skopeo
 fi
 echo "$GH_TOKEN" | skopeo login -u wjh183322 --password-stdin ghcr.io >/dev/null
-version=0.4.1
+version=$(jq -er '.version' server/package.json)
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 root=release/server-linux
 mkdir -p "$root"
 raw_digest() { skopeo inspect --raw "$1" | sha256sum | awk '{print "sha256:"$1}'; }
@@ -52,8 +55,8 @@ check_visibility() {
 }
 if [[ "$action" == candidate ]]; then
   metadata="$root/candidate.json"
-  jq -e --arg s "$revision" --arg r "$GITHUB_RUN_ID" --arg a "$GITHUB_RUN_ATTEMPT" '
-   .version=="0.4.1" and .protocolVersion==1 and .sourceRevision==$s and .run==$r and .attempt==$a' "$metadata" >/dev/null
+  jq -e --arg v "$version" --arg s "$revision" --arg r "$GITHUB_RUN_ID" --arg a "$GITHUB_RUN_ATTEMPT" '
+   .version==$v and .protocolVersion==1 and .sourceRevision==$s and .run==$r and .attempt==$a' "$metadata" >/dev/null
   tag="$version-rc.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
   digest=$(jq -er '.digest|select(test("^sha256:[0-9a-f]{64}$"))' "$metadata")
   config=$(jq -er '.configDigest|select(test("^sha256:[0-9a-f]{64}$"))' "$metadata")
@@ -77,6 +80,14 @@ if [[ "$action" == candidate ]]; then
   else [[ "$code" == 200 ]]; fi
   check_visibility || { echo "Cannot verify $registry has the approved visibility ($visibility). Check the package settings before retrying." >&2; exit 1; }
   tags=$(skopeo list-tags "docker://$registry")
+  # Each new candidate run releases a new NAS version. Retries of the same
+  # approved run keep their version and use a new attempt suffix.
+  jq -e --arg v "$version" --arg run "$GITHUB_RUN_ID" '
+    def parts: split(".") | map(tonumber);
+    [ (.Tags // [])[] | capture("^(?<v>[0-9]+\\.[0-9]+\\.[0-9]+)(?:-rc\\.(?<run>[0-9]+)\\.[0-9]+)?$")
+      | select(.run != $run) | .v | parts ] | all(. < ($v | parts))' <<< "$tags" >/dev/null || {
+    echo "Increment the NAS package version before publishing another update." >&2; exit 1;
+  }
   if jq -e --arg t "$tag" '(.Tags // [])|index($t)!=null' <<< "$tags" >/dev/null; then
     check "docker://$registry:$tag"
   else skopeo copy --preserve-digests "$archive" "docker://$registry:$tag"; fi
@@ -95,7 +106,7 @@ else
   check "docker://$registry:latest"
 fi
 check_visibility
-jq -n --arg s "$revision" --arg v "$visibility" --arg d "$digest" --arg c "$config" --arg t "$tag" --arg action "$action" \
- --arg r "$GITHUB_RUN_ID" --arg a "$GITHUB_RUN_ATTEMPT" '{version:"0.4.1",protocolVersion:1,sourceRevision:$s,visibility:$v,digest:$d,configDigest:$c,tag:$t,action:$action,run:$r,attempt:$a}' > "$root/receipt.json"
+jq -n --arg version "$version" --arg component "$component" --arg s "$revision" --arg v "$visibility" --arg d "$digest" --arg c "$config" --arg t "$tag" --arg action "$action" \
+ --arg r "$GITHUB_RUN_ID" --arg a "$GITHUB_RUN_ATTEMPT" '{version:$version,component:$component,protocolVersion:1,sourceRevision:$s,visibility:$v,digest:$d,configDigest:$c,tag:$t,action:$action,run:$r,attempt:$a}' > "$root/receipt.json"
 
 printf 'receipt=%s\n' "$(jq -c . "$root/receipt.json")" >> "$GITHUB_OUTPUT"

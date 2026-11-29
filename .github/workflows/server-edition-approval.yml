@@ -16,6 +16,7 @@ jobs:
     permissions: {contents: read, actions: read, statuses: read}
     outputs:
       action: ${{ steps.authorize.outputs.action }}
+      component: ${{ steps.authorize.outputs.component }}
       visibility: ${{ steps.authorize.outputs.visibility }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -53,7 +54,7 @@ jobs:
           if-no-files-found: error
           retention-days: 90
   public-windows:
-    if: needs.approval.outputs.action == 'candidate' && needs.approval.outputs.visibility == 'public'
+    if: needs.approval.outputs.action == 'candidate' && needs.approval.outputs.visibility == 'public' && needs.approval.outputs.component == 'both'
     needs: [approval, registry]
     runs-on: windows-2025
     permissions: {contents: read}

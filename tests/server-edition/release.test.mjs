@@ -6,7 +6,12 @@ import {deploymentImage, validateBuild} from '../../server/build-info.mjs';
 
 test('candidate records complete source identity and preserves the daily deployment reference', () => {
   const revision = 'a'.repeat(40);
-  assert.deepEqual(validateBuild(revision), {sourceRevision:revision,version:'0.4.1',protocolVersion:serverIdentity.protocolVersion});
+  const pkg = JSON.parse(readFileSync(new URL('../../server/package.json',import.meta.url)));
+  const lock = JSON.parse(readFileSync(new URL('../../server/package-lock.json',import.meta.url)));
+  assert.equal(lock.version,pkg.version);
+  assert.equal(lock.packages[''].version,pkg.version);
+  assert.deepEqual(validateBuild(revision), {sourceRevision:revision,version:pkg.version,protocolVersion:serverIdentity.protocolVersion});
+  assert.equal(validateBuild(revision,serverIdentity.version).version,JSON.parse(readFileSync(new URL('../../package.json',import.meta.url))).version);
   assert.throws(() => validateBuild('main'));
   assert.equal(deploymentImage,'ghcr.io/wjh183322/cangxia-server:latest');
   const compose = readFileSync(new URL('../../server/compose.yaml',import.meta.url),'utf8');
@@ -65,10 +70,10 @@ test('ordinary verification only uploads exact JSON records and owner approval s
 import {completedCandidate} from '../../scripts/server-distribution-ready.mjs';
 test('promotable status requires the completed public Windows delivery and the matching registered attempt',()=>{
   const revision='a'.repeat(40), run='9';
-  function needs(visibility,windows){
-    const receipt=JSON.stringify({sourceRevision:revision,run,attempt:'1',version:'0.4.1',protocolVersion:1,
-      action:'candidate',visibility,tag:'0.4.1-rc.9.1',digest:'sha256:'+'e'.repeat(64),configDigest:'sha256:'+'b'.repeat(64)});
-    return {approval:{result:'success',outputs:{action:'candidate',visibility}},registry:{result:'success',outputs:{receipt}},
+  function needs(visibility,windows,component='both'){
+    const receipt=JSON.stringify({sourceRevision:revision,run,attempt:'1',version:'0.4.2',protocolVersion:1,
+      action:'candidate',component,visibility,tag:'0.4.2-rc.9.1',digest:'sha256:'+'e'.repeat(64),configDigest:'sha256:'+'b'.repeat(64)});
+    return {approval:{result:'success',outputs:{action:'candidate',visibility,component}},registry:{result:'success',outputs:{receipt}},
       'public-windows':{result:windows}};
   }
   const check=n=>completedCandidate(n,{revision,run});
@@ -76,5 +81,7 @@ test('promotable status requires the completed public Windows delivery and the m
   assert.throws(()=>check(needs('private','success')));
   assert.equal(check(needs('private','skipped')).attempt,'1');
   assert.equal(check(needs('public','success')).digest,'sha256:'+'e'.repeat(64));
+  assert.equal(check(needs('public','skipped','nas')).component,'nas');
+  assert.throws(()=>check(needs('public','success','nas')));
   const failed=needs('private','skipped');failed.registry.result='failure';assert.throws(()=>check(failed));
 });

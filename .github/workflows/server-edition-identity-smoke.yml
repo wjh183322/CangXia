@@ -59,6 +59,7 @@ jobs:
           $startMenuPrograms = [Environment]::GetFolderPath('Programs')
           $desktop = [Environment]::GetFolderPath('DesktopDirectory')
           $appData = [Environment]::GetFolderPath('ApplicationData')
+          $desktopVersion = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).version
           $editions = @(
             @{
               file = 'baseline-identity/release/backup/CangXia-Backup-0.3.46-Setup-x64.exe'
@@ -68,9 +69,9 @@ jobs:
               guid = 'eab8374a-6cc8-5910-b02a-ce05e8b98fcd'
             },
             @{
-              file = 'release/server/CangXia-Server-0.4.1-Setup-x64.exe'
+              file = "release/server/CangXia-Server-$desktopVersion-Setup-x64.exe"
               name = '藏匣服务版'
-              version = '0.4.1'
+              version = $desktopVersion
               folder = 'cangxia-server'
               guid = '7be33a5c-bbe2-5006-b016-10aaff13bb57'
             }
