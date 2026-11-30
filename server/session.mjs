@@ -8,7 +8,7 @@ import { nasVersion } from './build-info.mjs';
 import { serverIdentity } from '../shared/server-identity.mjs';
 import { createReadJobs, readState } from './read-jobs.mjs';
 import { historyRuns, historyItems, jobSummary } from './read-history.mjs';
-import { archiveAuthor, boundIdentity, createSourceOperations } from './read-sources.mjs';
+import { archiveAuthor, boundIdentity, connectedIdentity, createSourceOperations } from './read-sources.mjs';
 import { createReadStore } from './read-store.mjs';
 import { failure } from './service-error.mjs';
 import { isUuid } from './library.mjs';
@@ -96,6 +96,10 @@ export function createSessionService({
   const discovery = createSourceOperations();
   const jobs = createReadJobs({ source, readDelay, archive: downloads?.archive });
   const exportsByGrant = new Map();
+  function sourceAccount(db) {
+    const identity = connectedIdentity(db, source);
+    return identity ? { uid: identity.uid, nickname: identity.nickname } : null;
+  }
   function exportWork(db,id){
     const work=catalogueDetail(db,{id});
     if(!work)throw invalid();
@@ -197,7 +201,7 @@ export function createSessionService({
       'resolve-selection': confirmedSelection,
       'read-job': (db, { jobId }) => {
         const job = jobSummary(db, jobId);
-        return { ...job, organizing: job.status === 'finalizing' && jobs.working(jobId), libraryRevision: catalogueRevision(db) };
+        return { ...job, organizing: job.status === 'finalizing' && jobs.working(jobId), libraryRevision: catalogueRevision(db), sourceAccount: sourceAccount(db) };
       },
       'history-runs': historyRuns,
       'history-items': historyItems,
@@ -206,11 +210,8 @@ export function createSessionService({
         if (overviewCache?.revision !== revision) overviewCache = {revision, value: libraryOverview(db)};
         const state = initialState(db, overviewCache.value);
         if(downloads){state.queue=downloads.state(db);state.audioQueue=downloads.audioState(db);state.storage.sharedAudio=true;}
-        const identity = source?.account();
-        if (identity) {
-          state.account = { uid: identity.uid, nickname: identity.nickname };
-          state.collector.connected = true;
-        }
+        state.account = sourceAccount(db);
+        state.collector.connected = !!state.account;
         return readState(db, state);
       },
       ...removal.queries,

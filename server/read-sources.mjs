@@ -91,10 +91,15 @@ export const sourceFromKey = (key) =>
         kind: key.startsWith('link:') ? 'link' : key.startsWith('folder:') ? 'collection' : 'author',
         id: key.slice(key.indexOf(':') + 1)
       };
+export function connectedIdentity(db, source) {
+  const identity = source?.account();
+  if (!identity?.authEpoch) return null;
+  const bound = db.prepare('SELECT uid,profile_id FROM source_account WHERE singleton=1').get();
+  return bound?.profile_id && bound.uid === identity.uid ? identity : null;
+}
 export function boundIdentity(db, source) {
-  const identity = source?.account(),
-    bound = db.prepare('SELECT uid,profile_id FROM source_account WHERE singleton=1').get();
-  if (!identity?.authEpoch || !bound?.profile_id || bound.uid !== identity.uid)
+  const identity = connectedIdentity(db, source);
+  if (!identity)
     throw failure(409, 'LOGIN_REQUIRED', '请先连接资料库绑定的抖音账号。');
   return identity;
 }

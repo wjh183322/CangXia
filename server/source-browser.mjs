@@ -295,6 +295,23 @@ export function createSourceBrowser({ library, root, openProvider = openOfficial
       return { ...view, viewId: current.view };
     });
   }
+  async function checkLive(current, stop) {
+    if (Date.now() < resumeAt) throw limited();
+    try {
+      if ((await current.provider.sessionKey()) !== current.sessionKey) throw stale();
+      const identity = await identify(current, stop);
+      if (identity.uid !== current.identity.uid) throw wrong();
+      if ((await current.provider.sessionKey()) !== current.sessionKey) throw stale();
+    } catch (e) {
+      // A failed transport never authorizes this read. The next explicit read
+      // checks both the session key and UID again before requesting any data.
+      const cancelled = stop.aborted && e === stop.reason;
+      if (!cancelled && !['SOURCE_RATE_LIMITED', 'SOURCE_READ_FAILED', 'SOURCE_TIMEOUT'].includes(e.code))
+        current.identity = null;
+      throw e;
+    }
+    stop.throwIfAborted();
+  }
   async function read({ authEpoch, signal }, request, parse) {
     return serial(async () => {
       const current = slot;
@@ -302,22 +319,7 @@ export function createSourceBrowser({ library, root, openProvider = openOfficial
       const stop = signal ? AbortSignal.any([signal, current.end.signal]) : current.end.signal;
       stop.throwIfAborted();
       guard(current.session);
-      const check = async () => {
-        if (Date.now() < resumeAt) throw limited();
-        try {
-          if ((await current.provider.sessionKey()) !== current.sessionKey) throw stale();
-          await identify(current, stop);
-          if ((await current.provider.sessionKey()) !== current.sessionKey) throw stale();
-        } catch (e) {
-          // A cancelled page check says nothing about the last verified account.
-          // An actual key/UID mismatch still invalidates it, even if stop races it.
-          const cancelled = stop.aborted && e === stop.reason;
-          if (!cancelled && e.code !== 'SOURCE_RATE_LIMITED') current.identity = null;
-          throw e;
-        }
-        stop.throwIfAborted();
-      };
-      await check();
+      await checkLive(current, stop);
       const raw = await current.provider.read(request, stop);
       stop.throwIfAborted();
       const issue = inspectSourceResponse(raw);
@@ -326,7 +328,7 @@ export function createSourceBrowser({ library, root, openProvider = openOfficial
         current.identity = null;
         throw new SourceError(issue.code, '抖音拒绝了此次来源读取，请检查登录或验证要求。');
       }
-      await check();
+      await checkLive(current, stop);
       return parse({ ...raw, observedAt: new Date().toISOString() });
     });
   }
@@ -340,7 +342,10 @@ export function createSourceBrowser({ library, root, openProvider = openOfficial
     recover: (session) =>
       serial(async () => {
         const current = await browser(session, { recoveryOnly: true });
-        return current ? verify(current) : null;
+        if (!current || current.view) return null;
+        if (!current.identity) return verify(current);
+        await checkLive(current, current.end.signal);
+        return { ...current.identity };
       }),
     verifyAccount: (session) => serial(async () => verify(await browser(session))),
     openLogin: (session) => login(session, null, 'open'),
