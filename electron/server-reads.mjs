@@ -28,23 +28,31 @@ export function registerReadHandlers({ ipc, client, notify, openExternal }) {
     notify(snapshot);
     return snapshot;
   };
-  async function waitRead({ jobId }) {
+  async function waitRead({ jobId }, batchRequested = false) {
     const signal = client.signal();
     for (;;) {
       const job = await client.query('read-job', { jobId });
       const step =
         job.steps.find((s) => s.token === job.selectedStep) ??
-        job.steps.find((s) => ['running', 'waiting', 'paused', 'finalizing', 'review'].includes(s.status)) ??
+        job.steps.find((s) => s.status === 'running' || s.status === 'finalizing') ??
+        job.steps.find((s) => ['waiting', 'paused', 'review'].includes(s.status)) ??
         job.steps.at(-1);
+      const isBatch = batchRequested || (job.steps.length > 1 && !job.selectedStep);
+      const batch = isBatch ? {
+        ...job,
+        total: job.steps.length,
+        processed: job.succeeded + job.failed + job.skipped,
+        currentName: step.name,
+        includeTotal: job.steps[0].scope === '__all__'
+      } : null;
       const organizingSample = step.mode==='sample' && (job.organizing || (job.running && ['sample-limit','sample-end'].includes(step.outcome)));
       if (!job.running && !organizingSample) {
         const snapshot = await client.query('state');
         snapshot.readSummary = { ...step, message: step.reason || job.message };
         snapshot.collector.message = job.message || step.reason;
-        if (job.steps.length > 1)
+        if (batch)
           snapshot.collector.collectionBatch = {
-            ...job,
-            includeTotal: job.steps[0].scope === '__all__',
+            ...batch,
             items: job.steps.map((s) => ({
               id: s.scope,
               name: s.name,
@@ -56,12 +64,15 @@ export function registerReadHandlers({ ipc, client, notify, openExternal }) {
         notify(snapshot);
         return snapshot;
       }
+      const hasAccount = 'sourceAccount' in job;
       notify({
         delta: true,
         ...(job.libraryRevision != null && { libraryRevision: job.libraryRevision }),
+        ...(hasAccount && {account:job.sourceAccount}),
         collector: {
-          connected: true,
+          ...(hasAccount && {connected:!!job.sourceAccount}),
           busy: true,
+          collectionBatch: batch,
           phase: 'syncing',
           jobId,
           message: '正在读取' + step.name,
@@ -102,7 +113,7 @@ export function registerReadHandlers({ ipc, client, notify, openExternal }) {
           followFolders: options.syncCollections === true,
           confirmed: options.reset === true,
           allowFullScan: options.allowFullScan === true
-        })
+        }), options.syncCollections === true
       );
     }
     return waitRead(
@@ -112,7 +123,7 @@ export function registerReadHandlers({ ipc, client, notify, openExternal }) {
         ...(options.syncCollections ? { followFolders: true } : {}),
         allAdded: options.allAdded === true,
         allowFullScan: options.allowFullScan === true
-      })
+      }), options.allAdded === true || options.syncCollections === true
     );
   });
   handle('confirmCollectionRead', async ({ collectionId, mode, token }) => {
