@@ -197,8 +197,16 @@ export function registerReadHandlers({ ipc, client, notify, openExternal }) {
     return true;
   });
   handle('workDetail', (id) => client.query('work-detail', { id }));
-  handle('openOriginal', async (id) => {
+  handle('openOriginal', async (id, report) => {
     if (typeof id !== 'string' || !/^\d{1,40}$/.test(id) || !/[1-9]/.test(id)) throw Error('作品 ID 无效。');
+    if (report !== undefined) {
+      const row = await client.call('rehearsal', {
+        input: { action: 'backfill-original', id: report?.reportId, workId: id }
+      });
+      if (row.workId !== id || !['images', 'video'].includes(row.type)) throw Error('报告中的作品身份无效。');
+      await openExternal('https://www.douyin.com/' + (row.type === 'images' ? 'note' : 'video') + '/' + id);
+      return true;
+    }
     const stored = await client.query('work-detail', { id });
     if(stored?.invalidOriginal)throw Error('原作品链接与所选 ID 不符。');
     let target = 'https://www.douyin.com/'+(stored?.type==='images'?'note':'video')+'/'+id;

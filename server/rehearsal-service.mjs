@@ -4,9 +4,12 @@ import { randomUUID } from 'node:crypto';
 import { Worker, isMainThread, workerData, parentPort } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { child, directory, disjoint, digest, segment, separatePaths } from './rehearsal-files.mjs';
+import { collectEvidence, sourceFailure } from './backfill-evidence.mjs';
+import { classifyBackfill } from './backfill-preview.mjs';
+import { saveBackfillReport, readBackfillReport } from './backfill-report.mjs';
 import { previewImport, importApproved } from './migration.mjs';
 import { preserveBeforeRollback, verifyRestore, restoreApproved } from './recovery.mjs';
-import { connect, inspectLayout, isUuid, writeDurably, syncDirectory } from './library.mjs';
+import { connect, CURRENT_SCHEMA, inspectLayout, isUuid, verifyIdentity, writeDurably, syncDirectory } from './library.mjs';
 
 const nameOf = (value) => {
   if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value))
@@ -66,18 +69,89 @@ function filesFor(root, config, names) {
   // All configured current/deletion sources are one protection set. Omitting one could resurrect deleted data.
   if (Object.keys(config.sources).sort().join() !== [...names].sort().join())
     throw Error('必须核对整组已配置来源及删除范围。');
-  return [...names].sort().map((n) => {
-    nameOf(n);
-    const file = child(root, 'manifests/' + n + '.json'),
-      st = fs.lstatSync(file);
-    if (!st.isFile() || st.nlink !== 1) throw Error('来源清单无效。');
-    const bytes = fs.readFileSync(file);
-    if (digest(bytes) !== config.sources[n]) throw Error('来源清单与管理员记录的摘要不符。');
-    return { ...JSON.parse(bytes), directory: directory(child(root, 'sources/' + n)) };
+  return [...names].sort().map((n) => registeredSource(root, config, n));
+}
+function registeredSource(root, config, name) {
+  const n = nameOf(name);
+  if (!Object.hasOwn(config.sources, n)) throw Error('请选择已登记的封存来源。');
+  const file = child(root, 'manifests/' + n + '.json');
+  const st = fs.lstatSync(file);
+  if (!st.isFile() || st.nlink !== 1) throw Error('来源清单无效。');
+  const bytes = fs.readFileSync(file);
+  if (digest(bytes) !== config.sources[n]) throw Error('来源清单与管理员记录的摘要不符。');
+  return { ...JSON.parse(bytes), directory: directory(child(root, 'sources/' + n)) };
+}
+function boundLibrary(session, uid) {
+  return session.read((db) => {
+    if (db.prepare('SELECT uid FROM source_account WHERE singleton=1').get()?.uid !== uid)
+      throw Error('当前服务库账号与封存来源不符。');
+    return db.prepare('SELECT library_id FROM library_identity WHERE singleton=1').get().library_id;
   });
 }
-async function run({ root, inputsRoot, liveRoot, input, config }, guard, signal) {
+async function backfill({ inputsRoot, liveRoot, input, config, libraryId, dir }, signal) {
+  const layout = inspectLayout(liveRoot, libraryId);
+  if (!layout) throw Error('运行库身份不符。');
+  const db = connect(layout);
+  const identity = {
+    reportId: path.basename(dir),
+    uid: config.uid,
+    libraryId,
+    source: input.source,
+    manifestSha256: config.sources[input.source]
+  };
+  let source;
+  try {
+    if (verifyIdentity(db, libraryId) !== CURRENT_SCHEMA) throw Error('运行库身份或版本不符。');
+    if (db.prepare('SELECT uid FROM source_account WHERE singleton=1').get()?.uid !== config.uid)
+      throw Error('当前服务库账号与封存来源不符。');
+    function readSource() {
+      try {
+        return registeredSource(inputsRoot, config, input.source);
+      } catch (error) {
+        // A readable input that fails integrity must never become an availability-only report.
+        if (error.code === 'ENOENT')
+          throw Object.assign(Error('登记的封存来源或清单当前缺失。'), {
+            code: 'BACKFILL_SOURCE_UNAVAILABLE'
+          });
+        sourceFailure(error);
+      }
+    }
+    source = readSource();
+    const evidence = await collectEvidence({
+      source,
+      db,
+      uid: config.uid,
+      sourceIds: input.sourceIds,
+      signal
+    });
+    if (evidence.libraryId !== libraryId) throw Error('报告比对期间运行库身份变化。');
+    readSource();
+    const report = classifyBackfill(evidence);
+    Object.assign(report.summary, identity);
+    return report;
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error.code !== 'BACKFILL_SOURCE_UNAVAILABLE') throw error;
+    return {
+      summary: {
+        ...identity,
+        seal: source?.seal ?? null,
+        unavailable: error.message,
+        counts: null,
+        historyCoverage: null
+      },
+      rows: [],
+      sourceOrders: [],
+      historySummaries: []
+    };
+  } finally {
+    db.close();
+  }
+}
+async function run(data, guard, signal) {
+  const { root, inputsRoot, liveRoot, input, config } = data;
   const action = input.action;
+  if (action === 'backfill-preview') return backfill(data, signal);
   if (['verify', 'restore'].includes(action)) {
     const restore = nameOf(input.restore),
       expected = config.restores?.[restore];
@@ -233,11 +307,25 @@ if (!isMainThread && workerData?.rehearsalWorker) {
     const result = await run(workerData, guard,cancellation.signal);
     guard();
     validateOutput();
-    saveResult(dir, result, checkDir);
+    if (workerData.input.action === 'backfill-preview') {
+      const summary = saveBackfillReport(dir, result, () => {
+        guard();
+        checkDir();
+      });
+      guard();
+      validateOutput();
+      finishReport(dir, 'result.json', summary);
+    } else saveResult(dir, result, checkDir);
     parentPort.postMessage('ready');
   } catch (e) {
     validateOutput();
-    finishReport(dir, 'error.json', { message: e.message });
+    let message = e.message;
+    if (workerData.input.action === 'backfill-preview') {
+      if (e.path || e.syscall) message = '读取封存资料或写入独立报告时发生文件系统错误。';
+      else if (e.name !== 'Error' || e.code === 'ERR_SQLITE_ERROR')
+        message = '无法解析或核实封存资料及报告结构。';
+    }
+    finishReport(dir, 'error.json', { message });
   } finally {
     parentPort.off('message',onMessage);
   }
@@ -265,21 +353,37 @@ export function createRehearsals({ root, liveRoot, inputsRoot=root, configuratio
           .map((id) => ({ id, ...readJson(child(reports, id + '/request.json')) }))
           .filter((r) => r.accountId === accountId && r.uid === config.uid)
           .sort((a, b) => b.started.localeCompare(a.started));
+        const backfills = input.kind === 'backfill-preview';
+        const libraryId = backfills
+          ? boundLibrary(session, config.uid)
+          : session.read(
+              (db) => db.prepare('SELECT library_id FROM library_identity WHERE singleton=1').get().library_id
+            );
+        const matching = jobs.filter((j) =>
+          backfills
+            ? j.action === 'backfill-preview' && j.libraryId === libraryId
+            : j.action !== 'backfill-preview'
+        );
+        const page = input.page ?? 1,
+          pages = Math.max(1, Math.ceil(matching.length / 50));
+        if (!Number.isSafeInteger(page) || page < 1 || page > pages) throw Error('报告页码无效。');
         return {
           sources: Object.keys(config.sources).sort(),
           restores: Object.keys(config.restores ?? {}),
           uid: config.uid,
-          libraryId: session.read(
-            (db) => db.prepare('SELECT library_id FROM library_identity WHERE singleton=1').get().library_id
-          ),
-          jobs: jobs.slice(0, 50)
+          libraryId, page, pages,
+          jobs: matching.slice((page-1)*50, page*50)
         };
       }
-      if (['status', 'cancel'].includes(input.action)) {
+      if (['status', 'cancel', 'backfill-original'].includes(input.action)) {
         if (!isUuid(input.id)) throw Error('彩排编号无效。');
         const dir = directory(child(reports, input.id)),
           request = readJson(child(dir, 'request.json'));
         if (request.accountId !== accountId || request.uid !== config.uid) throw Error('彩排账号不符。');
+        const isBackfill = request.action === 'backfill-preview';
+        if (isBackfill && request.libraryId !== boundLibrary(session, config.uid))
+          throw Error('报告的目标库身份不符。');
+        if (input.action === 'backfill-original' && !isBackfill) throw Error('请选择历史收藏报告。');
         if (input.action === 'cancel') {
           running.get(input.id)?.abort();
           return { id: input.id };
@@ -288,8 +392,9 @@ export function createRehearsals({ root, liveRoot, inputsRoot=root, configuratio
           return { state: 'failed', ...readJson(child(dir, 'error.json')) };
         if (!fs.existsSync(child(dir, 'result.json')))
           return { state: running.has(input.id) ? 'running' : 'interrupted' };
-        const summary = readJson(child(dir, 'result.json')),
-          page = input.page ?? 1;
+        const summary = readJson(child(dir, 'result.json'));
+        if (isBackfill) return readBackfillReport(dir, input, summary);
+        const page = input.page ?? 1;
         if (!Number.isSafeInteger(page) || page < 1 || page > Math.max(1, Math.ceil(summary.total / 50)))
           throw Error('报告页码无效。');
         return {
@@ -299,9 +404,30 @@ export function createRehearsals({ root, liveRoot, inputsRoot=root, configuratio
           page
         };
       }
-      if (!['preview', 'import', 'verify', 'preserve', 'restore', 'handoff'].includes(input.action))
+      if (
+        !['preview', 'import', 'verify', 'preserve', 'restore', 'handoff', 'backfill-preview'].includes(
+          input.action
+        )
+      )
         throw Error('彩排操作无效。');
       if (running.size) throw Error('已有彩排正在执行，请先查看或取消。');
+      let libraryId;
+      if (input.action === 'backfill-preview') {
+        if (
+          Object.keys(input).some((k) => !['action', 'source', 'sourceIds'].includes(k)) ||
+          !Object.hasOwn(config.sources, nameOf(input.source))
+        )
+          throw Error('请选择一份已登记的封存来源。');
+        if (
+          input.sourceIds !== undefined &&
+          (!Array.isArray(input.sourceIds) ||
+            !input.sourceIds.length ||
+            new Set(input.sourceIds).size !== input.sourceIds.length ||
+            input.sourceIds.some((s) => typeof s !== 'string' || !/^(?:total|folder:\d{1,30})$/.test(s)))
+        )
+          throw Error('收藏来源范围无效。');
+        libraryId = boundLibrary(session, config.uid);
+      }
       const id = randomUUID(),
         dir = child(reports, id);
       fs.mkdirSync(dir, { mode: 0o700 });
@@ -312,11 +438,12 @@ export function createRehearsals({ root, liveRoot, inputsRoot=root, configuratio
         uid: config.uid,
         action: input.action,
         target: input.target ?? null,
+        ...(libraryId ? { libraryId, source: input.source } : {}),
         started: new Date().toISOString()
       });
       const flag = new SharedArrayBuffer(4);
       const worker = new Worker(fileURLToPath(import.meta.url), {
-        workerData: { rehearsalWorker: true, root, inputsRoot, liveRoot, input, config, flag, dir, reportIdentity }
+        workerData: { rehearsalWorker: true, root, inputsRoot, liveRoot, input, config, flag, dir, reportIdentity, libraryId }
       });
       const abort=()=>{
         if(Atomics.exchange(new Int32Array(flag),0,1)===0)worker.postMessage('cancel');
@@ -324,6 +451,7 @@ export function createRehearsals({ root, liveRoot, inputsRoot=root, configuratio
       const check = setInterval(() => {
         try {
           owner(config, session, accountId);
+          if (libraryId && boundLibrary(session, config.uid) !== libraryId) abort();
         } catch {
           abort();
         }

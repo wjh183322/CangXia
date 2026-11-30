@@ -339,7 +339,7 @@ const sourceIOErrors = new Set([
   'EHOSTUNREACH',
   'ENODEV'
 ]);
-function sourceFailure(error) {
+export function sourceFailure(error) {
   if (sourceIOErrors.has(error.code))
     throw Object.assign(Error('封存来源当前无法读取，无法核实归档内容。'), {
       code: 'BACKFILL_SOURCE_UNAVAILABLE'
