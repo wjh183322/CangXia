@@ -101,9 +101,11 @@ async function backfill({ inputsRoot, liveRoot, input, config, libraryId, dir },
   };
   let source;
   try {
+    db.exec('BEGIN');
     if (verifyIdentity(db, libraryId) !== CURRENT_SCHEMA) throw Error('运行库身份或版本不符。');
     if (db.prepare('SELECT uid FROM source_account WHERE singleton=1').get()?.uid !== config.uid)
       throw Error('当前服务库账号与封存来源不符。');
+    db.exec('COMMIT');
     function readSource() {
       try {
         return registeredSource(inputsRoot, config, input.source);

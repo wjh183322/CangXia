@@ -221,8 +221,23 @@ export function inspectLayout(root, expectedId) {
   };
 }
 
+const readRetryWait = new Int32Array(new SharedArrayBuffer(4));
+// On the first read of a WAL snapshot a second opener may be rebuilding the WAL index.
+// Retry just that read. Once the snapshot exists, callers can check their grant and act once.
+export function openingRead(db, sql) {
+  for (let delay = 5; ; delay *= 2) {
+    try {
+      return db.prepare(sql).get();
+    } catch (error) {
+      // SQLITE_BUSY or SQLITE_BUSY_RECOVERY. Snapshot, LOCKED and integrity errors pass through.
+      if (error.code !== 'ERR_SQLITE_ERROR' || ![5, 261].includes(error.errcode) || delay > 40) throw error;
+      Atomics.wait(readRetryWait, 0, 0, delay);
+    }
+  }
+}
+
 export function verifyIdentity(db, id) {
-  const application = db.prepare('PRAGMA application_id').get().application_id;
+  const application = openingRead(db, 'PRAGMA application_id').application_id;
   const version = db.prepare('PRAGMA user_version').get().user_version;
   if (
     application !== APPLICATION_ID ||

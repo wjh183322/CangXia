@@ -4,7 +4,7 @@ import { validId } from '../shared/backup-protocol.mjs';
 import { audioInfo } from '../electron/audio-info.mjs';
 import { visibleRecord } from './catalogue.mjs';
 import { verifyFormat } from './downloads.mjs';
-import { CURRENT_SCHEMA, verifyIdentity, isUuid } from './library.mjs';
+import { CURRENT_SCHEMA, verifyIdentity, isUuid, openingRead } from './library.mjs';
 import { reconcile } from './legacy-rehearsal.mjs';
 import { child, directory, fileProof, validateSeal } from './rehearsal-files.mjs';
 
@@ -217,7 +217,7 @@ function currentEvidence(db, uid, sourceIds, oldSources, works, currentFiles) {
   // SAVEPOINT also operates inside a caller-owned consistent read transaction.
   db.exec('SAVEPOINT backfill_read');
   try {
-    const libraryId = db.prepare('SELECT library_id FROM library_identity WHERE singleton=1').get()?.library_id;
+    const libraryId = openingRead(db, 'SELECT library_id FROM library_identity WHERE singleton=1')?.library_id;
     if (!isUuid(libraryId) || verifyIdentity(db, libraryId) !== CURRENT_SCHEMA)
       throw Error('目标库身份或版本未核实。');
     if (db.prepare('SELECT uid FROM source_account WHERE singleton=1').get()?.uid !== uid)

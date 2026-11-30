@@ -310,3 +310,63 @@ test('a cancelled report stops in the middle of hashing a sealed media file', as
   });
   await assert.rejects(fileProof(file, cancellation.signal), /stopped|abort/i);
 });
+
+test('report authorization retries only transient opening reads and never replays a callback or job', async (t) => {
+  const f = await fixture(t);
+  const prepare = DatabaseSync.prototype.prepare;
+  let remaining = [],
+    attempts = 0;
+  const sqlError = (errcode) =>
+    Object.assign(Error('fixture database contention'), { code: 'ERR_SQLITE_ERROR', errcode });
+  t.mock.method(DatabaseSync.prototype, 'prepare', function (sql, ...args) {
+    if (sql === 'PRAGMA application_id') {
+      attempts++;
+      if (remaining.length) throw remaining.shift();
+    }
+    return prepare.call(this, sql, ...args);
+  });
+  remaining = [sqlError(261), sqlError(5)];
+  const job = f.call({ action: 'backfill-preview', source: 'older' });
+  assert.equal(remaining.length, 0);
+  const first = await f.status(job.id);
+  assert.equal(first.state, 'done', first.message);
+  remaining = [sqlError(261)];
+  assert.equal(f.call({ action: 'status', id: job.id }).state, 'done');
+  assert.equal(f.call({ action: 'list', kind: 'backfill-preview' }).jobs.length, 1);
+  for (const code of [6, 11, 517]) {
+    attempts = 0;
+    const error = sqlError(code);
+    remaining = [error];
+    assert.throws(
+      () => f.call({ action: 'status', id: job.id }),
+      (e) => e === error
+    );
+    assert.equal(attempts, 1);
+  }
+  attempts = 0;
+  remaining = Array.from({ length: 30 }, () => sqlError(261));
+  assert.throws(
+    () => f.call({ action: 'status', id: job.id }),
+    (e) => e.errcode === 261
+  );
+  assert.ok(attempts > 1 && attempts < 30);
+  remaining = [];
+  let calls = 0;
+  assert.throws(
+    () =>
+      f.library.read(() => {
+        calls++;
+        throw sqlError(261);
+      }),
+    (e) => e.errcode === 261
+  );
+  assert.equal(calls, 1);
+  f.library.write((db) => db.exec("UPDATE source_account SET uid='43'"));
+  remaining = [sqlError(261)];
+  assert.throws(() => f.call({ action: 'status', id: job.id }), /账号/);
+  assert.equal(remaining.length, 0);
+  f.release();
+  attempts = 0;
+  assert.throws(() => f.call({ action: 'status', id: job.id }), /stale/);
+  assert.equal(attempts, 0);
+});
