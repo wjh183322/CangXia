@@ -1,0 +1,270 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
+import { openLibrary, connect, inspectLayout } from '../../server/library.mjs';
+import { sealSource, digest } from '../../server/rehearsal-files.mjs';
+import { collectEvidence } from '../../server/backfill-evidence.mjs';
+
+const uid = '42',
+  started = '2026-01-03T00:00:00Z';
+const work = (id) => ({ id, name: '作品' + id, type: 'video', images: [] });
+function setup(t, kind) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-backfill-'));
+  const dir = (name) => {
+    const d = path.join(root, name);
+    fs.mkdirSync(d);
+    return d;
+  };
+  const old = dir('old'),
+    live = dir('live'),
+    database = 'library.sqlite';
+  const library = openLibrary({ root: live, mode: 'init' });
+  const db = connect(inspectLayout(live), { writable: true });
+  const legacy = new DatabaseSync(path.join(old, database));
+  t.after(() => {
+    legacy.close();
+    db.close();
+    library.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  db.prepare('INSERT INTO source_account(singleton,uid,nickname) VALUES(1,?,?)').run(uid, '夹具');
+  for (const id of ['10', '20', '30'])
+    db.prepare('INSERT INTO works VALUES(?,?,?)').run(id, id, JSON.stringify(work(id)));
+  for (const id of ['folder:1', 'folder:2'])
+    db.prepare('INSERT INTO read_sources VALUES(?,?,?, ?,1,0)').run(id, uid, id, '{}');
+  if (kind === 'windows') {
+    legacy.exec(`CREATE TABLE local_identity(id,value); INSERT INTO local_identity VALUES(1,'old-windows');
+      CREATE TABLE settings(key,value); INSERT INTO settings VALUES('account','{"uid":"42"}');
+      CREATE TABLE works(id,body); CREATE TABLE members(collection_id,work_id,rank);
+      CREATE TABLE downloads(id,body); CREATE TABLE read_history_runs(id,started_at,body);
+      CREATE TABLE read_history_items(session_id,work_id,position,kind,body);`);
+    const device = new DatabaseSync(path.join(old, 'device-scope-state.sqlite'));
+    device.exec(`CREATE TABLE device_scope_meta(local_id,library_id); INSERT INTO device_scope_meta VALUES('old-windows','unbound');
+      CREATE TABLE scope_versions(local_id,library_id,body);CREATE TABLE pending_deletions(local_id,library_id,body);
+      CREATE TABLE local_masks(local_id,library_id,work_id,kind,source_id);
+      CREATE TABLE held_records(local_id,library_id,scope_key,table_name,record_key);`);
+    device.close();
+  } else {
+    legacy.exec(`CREATE TABLE records(kind,id,body,revision);CREATE TABLE objects(sha,size);
+      CREATE TABLE meta(key,value); INSERT INTO meta VALUES('libraryId','"old-nas"'),('schemaVersion','4');
+      CREATE TABLE scope_state(work_id,kind,source_id,revision,generation,deleted,operation_id);
+      INSERT INTO records VALUES('settings','account','{"value":{"uid":"42"}}',1);`);
+  }
+  const media = path.join(old, kind === 'windows' ? 'archive' : 'objects');
+  const sealed = () => sealSource({ directory: old, kind, database });
+  const collect = async (source) => collectEvidence({ db, uid, source: source ?? (await sealed()) });
+  return { db, legacy, media, sealed, collect };
+}
+function fingerprint(db) {
+  return digest(
+    JSON.stringify(
+      db
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
+        .all()
+        .map(({ name }) => [name, db.prepare('SELECT * FROM "' + name + '" ORDER BY rowid').all()])
+    )
+  );
+}
+function step(
+  db,
+  id,
+  source,
+  mode,
+  outcome,
+  pages,
+  { status = 'complete', batchStatus = 'complete', start = started, account = uid } = {}
+) {
+  db.prepare(
+    'INSERT INTO read_batches(id,uid,auth_epoch,owner_boot,owner_generation,status,started) VALUES(?,?,?, ?,1,?,?)'
+  ).run('batch-' + id, uid, 'epoch', 'boot', batchStatus, start);
+  db.prepare(
+    'INSERT INTO read_steps(id,batch_id,ordinal,source_id,name,mode,status,outcome) VALUES(?,?,0,?,?,?,?,?)'
+  ).run(id, 'batch-' + id, source, source, mode, status, outcome);
+  const received = pages.reduce((n, p) => n + p.works.length, 0);
+  db.prepare(
+    'INSERT INTO source_read_runs(job_id,job_epoch,auth_epoch,uid,source_id,active,cursor,received) VALUES(?,?,?, ?,?,0,NULL,?)'
+  ).run(id, pages.length, 'epoch', account, source, received);
+  let position = 0;
+  for (const [i, p] of pages.entries()) {
+    const refs = p.works.map((workId, rank) => ({ workId, rank }));
+    db.prepare('INSERT INTO source_page_operations VALUES(?,?,?,?,?,0,?,?,?,?,0)').run(
+      id + i,
+      id,
+      i + 1,
+      'epoch',
+      p.cursor,
+      'a'.repeat(64),
+      refs.length,
+      JSON.stringify(refs),
+      JSON.stringify({ savedCursor: p.next })
+    );
+    for (const { workId, rank } of refs)
+      db.prepare('INSERT OR IGNORE INTO source_read_items(job_id,work_id,observed) VALUES(?,?,?)').run(
+        id,
+        workId,
+        position + rank
+      );
+    position += refs.length;
+  }
+}
+test('one sealed NAS and one snapshot distinguish completed source epochs, bounded samples, baseline and summaries', async (t) => {
+  const { db, legacy, media, sealed, collect } = setup(t, 'nas');
+  fs.mkdirSync(media);
+  const record = (k, id, b) =>
+    legacy.prepare('INSERT INTO records VALUES(?,?,?,1)').run(k, id, JSON.stringify(b));
+  for (const id of ['10', '20', '30']) record('works', id, work(id));
+  record('collections', '1', {
+    name: '夹一',
+    readSummary: { count: 12, pages: 1, complete: true, time: started }
+  });
+  record('members', '1:10', { collectionId: '1', workId: '10', rank: 0 });
+  record('members', '1:20', { collectionId: '1', workId: '20', rank: null });
+  record('members', '1:30', null);
+  step(
+    db,
+    'full',
+    'folder:1',
+    'full',
+    'end',
+    [
+      { cursor: '0', next: '55', works: ['10'] },
+      { cursor: '55', next: null, works: ['30'] }
+    ],
+    { batchStatus: 'partial' }
+  );
+  db.prepare("INSERT INTO source_read_items VALUES('full','20',1,NULL)").run();
+  const sample = Array.from({ length: 100 }, (_, i) => String(1000 + i));
+  for (const id of sample) db.prepare('INSERT INTO works VALUES(?,?,?)').run(id, id, JSON.stringify(work(id)));
+  step(db, 'sample', 'folder:1', 'sample', 'sample-limit', [{ cursor: '0', next: null, works: sample }], {
+    start: '2026-01-04'
+  });
+  step(db, 'quick', 'folder:2', 'quick', 'matched', [{ cursor: '0', next: null, works: ['20'] }]);
+  step(db, 'foreign', 'folder:2', 'full', 'end', [{ cursor: '0', next: null, works: ['30'] }], {
+    account: '77'
+  });
+  step(db, 'wrong-epoch', 'folder:2', 'full', 'end', [{ cursor: '0', next: null, works: ['30'] }]);
+  db.exec("UPDATE source_page_operations SET auth_epoch='another-session' WHERE job_id='wrong-epoch'");
+  step(db, 'no-head', 'folder:2', 'full', 'end', [{ cursor: '17', next: null, works: ['30'] }]);
+  db.prepare("INSERT INTO source_members VALUES('folder:1','20',0,2)").run();
+  db.prepare("INSERT INTO membership_removals VALUES('folder:1','20',1,2),('folder:1','30',2,1)").run();
+  db.prepare("INSERT INTO entity_versions VALUES('tags:20',1)").run();
+  const source = await sealed(),
+    before = fingerprint(db);
+  const evidence = await collect(source),
+    one = evidence.sources.find((s) => s.id === 'folder:1'),
+    two = evidence.sources.find((s) => s.id === 'folder:2');
+  assert.equal(one.coverage.runId, 'full');
+  assert.equal(one.coverage.status, 'complete');
+  assert.deepEqual(one.observedOrder, ['10', '30']);
+  assert.deepEqual(one.visibleOrder, ['20']);
+  assert.deepEqual(one.oldOrder, ['10']);
+  assert.equal(two.coverage.status, 'insufficient');
+  assert.deepEqual(two.observedOrder, []);
+  assert.equal(one.coverage.attempts.find((a) => a.runId === 'sample').reason, 'sample');
+  assert.equal(evidence.works.find((w) => w.id === '20').oldMemberships[0].position, null);
+  assert.ok(
+    evidence.works
+      .find((w) => w.id === '30')
+      .deletions.some((d) => d.scope === 'membership' && d.sourceId === 'folder:1')
+  );
+  assert.equal(
+    evidence.historySummaries.some((s) => s.sourceId === 'folder:1' && s.summary.count === 12),
+    true
+  );
+  const active = evidence.works.find((w) => w.id === '20');
+  assert.equal(active.currentTagsVersion, 1);
+  assert.deepEqual(active.currentTags, []);
+  assert.ok(!active.deletions.some((d) => d.origin === 'current'));
+  assert.ok(
+    evidence.works
+      .find((w) => w.id === '30')
+      .deletions.some((d) => d.origin === 'current' && d.scope === 'membership')
+  );
+  assert.ok(evidence.works.every((w) => w.history.length === 0));
+  assert.equal((await sealed()).seal, source.seal);
+  assert.equal(fingerprint(db), before);
+  await assert.rejects(collectEvidence({ db, source, uid: '7' }), /账号/);
+});
+test('Windows preserves dated item evidence, distinguishes an absent archive and rejects newly mixed bytes', async (t) => {
+  const { legacy, media, sealed, collect } = setup(t, 'windows');
+  legacy.prepare('INSERT INTO works VALUES(?,?)').run('10', JSON.stringify(work('10')));
+  legacy.exec("INSERT INTO members VALUES('__all__','10',3)");
+  legacy
+    .prepare('INSERT INTO read_history_runs VALUES(?,?,?)')
+    .run('child', started, JSON.stringify({ scope: '__all__', checked: 20 }));
+  legacy
+    .prepare('INSERT INTO read_history_items VALUES(?,?,?,?,?)')
+    .run('child', '10', 2, 'fill', JSON.stringify({ id: '10', kind: 'fill', position: 2, foundAt: started }));
+  const first = await collect(),
+    w = first.works.find((w) => w.id === '10');
+  assert.equal(w.archiveVerified, false);
+  assert.equal(w.history[0].sourceId, 'total');
+  assert.equal(w.history[0].foundAt, started);
+  fs.writeFileSync(media, '此位置不是可读的文件夹');
+  await assert.rejects(collect(), /目录/);
+  fs.unlinkSync(media);
+  fs.mkdirSync(media);
+  const empty = await sealed();
+  assert.equal((await collect(empty)).works.find((w) => w.id === '10').archiveVerified, true);
+  fs.writeFileSync(path.join(media, 'unknown.bin'), 'mixed');
+  await assert.rejects(collect(empty), /封存/);
+  assert.equal((await collect()).works.find((w) => w.id === '10').archiveVerified, false);
+});
+test('NAS verifies actual format and index, including an independently stored preview image', async (t) => {
+  const { db, legacy, media, collect } = setup(t, 'nas');
+  fs.mkdirSync(media);
+  const record = (k, id, b) =>
+    legacy.prepare('INSERT INTO records VALUES(?,?,?,1)').run(k, id, JSON.stringify(b));
+  const object = (b) => {
+    const sha = digest(b);
+    fs.writeFileSync(path.join(media, sha), b);
+    legacy.prepare('INSERT INTO objects VALUES(?,?)').run(sha, b.length);
+    return { size: b.length, sha256: sha };
+  };
+  const bytes = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==',
+    'base64'
+  );
+  const png = object(bytes),
+    bad = object(Buffer.alloc(600));
+  const mediaRoot = path.join(path.dirname(db.location()), 'media');
+  fs.writeFileSync(path.join(mediaRoot, 'verified.png'), bytes);
+  db.prepare('INSERT INTO media_files VALUES(?,?,?,?,?)').run('ok', '10', 'verified.png', png.size, png.sha256);
+  db.prepare('INSERT INTO archive_assets VALUES(?,?,?,?,1)').run('ok', 'cover', 'image', 'image/png');
+  db.prepare('INSERT INTO media_files VALUES(?,?,?,?,?)').run('gone', '10', 'gone.png', png.size, png.sha256);
+  db.prepare('INSERT INTO archive_assets VALUES(?,?,?,?,1)').run('gone', 'image-0', 'image', 'image/png');
+  record('works', '10', { ...work('10'), backupCover: { ...png, file: '未标格式的封面.bin' } });
+  record('works', '20', work('20'));
+  record('downloads', '20', {
+    home: { kind: 'collection', id: '__all__', folder: '旧', workFolder: '作品' },
+    state: 'complete',
+    requiredKeys: ['video'],
+    assets: [{ key: 'video', kind: 'video', file: '坏.mp4', ...bad }]
+  });
+  for (const id of ['10', '20'])
+    record('members', '__all__:' + id, { collectionId: '__all__', workId: id, rank: Number(id) });
+  record('works', '30', work('30'));
+  record('downloads', '30', {
+    home: { kind: 'collection', id: '__all__', folder: '旧', workFolder: '无文件' },
+    state: 'complete',
+    requiredKeys: ['video'],
+    assets: [{ key: 'video', kind: 'video', file: '找不到.mp4', size: 100, sha256: 'f'.repeat(64) }]
+  });
+  const e = await collect(),
+    w = (id) => e.works.find((x) => x.id === id);
+  assert.deepEqual(
+    w('10').currentAssets.map((a) => a.key),
+    ['cover']
+  );
+  assert.equal(w('10').currentMediaIssues.length, 1);
+  assert.equal(w('30').assets[0].status, 'missing');
+  assert.equal(w('30').archiveVerified, true);
+  assert.ok(
+    w('10').assets.some((a) => a.key === 'thumbnail' && a.sha256 === png.sha256 && a.status === 'verified')
+  );
+  assert.ok(w('20').assets.some((a) => a.key === 'video' && a.status === 'invalid'));
+  assert.equal(w('20').archiveVerified, false);
+});
