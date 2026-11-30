@@ -389,10 +389,12 @@ export function createRehearsals({ root, liveRoot, inputsRoot=root, configuratio
           running.get(input.id)?.abort();
           return { id: input.id };
         }
+        // A result can reach disk just before the worker releases the job slot.
+        if (running.has(input.id)) return { state: 'running' };
         if (fs.existsSync(child(dir, 'error.json')))
           return { state: 'failed', ...readJson(child(dir, 'error.json')) };
         if (!fs.existsSync(child(dir, 'result.json')))
-          return { state: running.has(input.id) ? 'running' : 'interrupted' };
+          return { state: 'interrupted' };
         const summary = readJson(child(dir, 'result.json'));
         if (isBackfill) return readBackfillReport(dir, input, summary);
         const page = input.page ?? 1;
