@@ -356,8 +356,10 @@ function historyFact(f) {
   };
 }
 function compareHistory(w, scope) {
-  const key = (h) => JSON.stringify([h.runId, h.workId]);
-  const current = new Map(w.currentHistory.map((h) => [key(h), historyFact(h)]));
+  const key = (h) => JSON.stringify([h.sourceId, h.runId, h.workId]);
+  const current = new Map(
+    w.currentHistory.filter((h) => scope.has(h.sourceId)).map((h) => [key(h), historyFact(h)])
+  );
   const history = new Map();
   for (const fact of w.history) {
     if (!scope.has(fact.sourceId)) continue;
@@ -548,16 +550,17 @@ export function classifyBackfill(evidence) {
     historySummaries = [];
   const counts = { works: totals(), memberships: totals(), files: totals(), history: totals() };
   for (const { s } of scope.values()) {
+    const sourceName = display(s.name);
     sources.push({
       id: s.id,
-      name: display(s.name),
+      name: sourceName,
       coverage: publicCoverage(s.coverage),
       oldCount: s.oldOrder.length,
       observedCount: s.observedOrder.length,
       visibleCount: s.visibleOrder.length
     });
     for (const [position, workId] of s.observedOrder.entries())
-      sourceOrders.push({ sourceId: s.id, workId, position });
+      sourceOrders.push({ sourceId: s.id, sourceName, workId, position });
   }
   for (const w of evidence.works) {
     const row = classify(w, scope);
@@ -571,19 +574,39 @@ export function classifyBackfill(evidence) {
   rows.sort(
     (a, b) => a.workId.length - b.workId.length || (a.workId < b.workId ? -1 : a.workId > b.workId ? 1 : 0)
   );
-  const detailCounts = new Map();
+  const detailCounts = new Map(),
+    summaryCounts = { total: 0, folder: 0, batch: 0, author: 0, unknown: 0 };
   for (const row of rows)
-    for (const h of row.history) detailCounts.set(h.runId, (detailCounts.get(h.runId) ?? 0) + 1);
+    for (const h of row.history) {
+      const key = JSON.stringify([h.sourceId, h.runId]);
+      detailCounts.set(key, (detailCounts.get(key) ?? 0) + 1);
+    }
   for (const item of evidence.historySummaries) {
-    if (item.sourceId && !scope.has(item.sourceId)) continue;
     const s = item.summary,
+      sourceId = item.sourceId,
       runId = ident(item.runId);
+    const sourceKind = scopeId(sourceId)
+      ? sourceId === 'total'
+        ? 'total'
+        : 'folder'
+      : ['batch', 'author'].includes(item.sourceKind)
+        ? item.sourceKind
+        : 'unknown';
+    const isCollection = sourceKind === 'folder' || sourceKind === 'total';
+    if (isCollection && !scope.has(sourceId)) continue;
+    summaryCounts[sourceKind]++;
     historySummaries.push({
-      sourceId: item.sourceId ?? null,
+      sourceKind,
+      sourceId:
+        isCollection || (sourceKind === 'author' && /^author:[A-Za-z0-9_-]{1,240}$/.test(sourceId))
+          ? sourceId
+          : null,
+      sourceName: display(item.sourceName || scope.get(sourceId)?.s.name || s.name),
+      hasReadSummary: s.hasReadSummary !== false,
       runId,
       started: timestamp(item.started),
       batchId: ident(s.batchId),
-      detailCount: runId ? (detailCounts.get(runId) ?? 0) : 0,
+      detailCount: isCollection ? (detailCounts.get(JSON.stringify([sourceId, runId])) ?? 0) : null,
       complete: typeof s.complete === 'boolean' ? s.complete : null,
       ...Object.fromEntries(
         ['count', 'checked', 'rawCount', 'pages', 'newWorks', 'notReturned', 'historyCount']
@@ -605,7 +628,8 @@ export function classifyBackfill(evidence) {
     sources,
     historyCoverage: {
       itemCount: Object.values(counts.history).reduce((a, b) => a + b, 0),
-      summaryCount: historySummaries.length
+      summaryCount: summaryCounts.total + summaryCounts.folder + summaryCounts.batch,
+      summaryCounts
     }
   };
   return { summary, rows, sourceOrders, historySummaries };

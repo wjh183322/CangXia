@@ -88,7 +88,8 @@ export function saveBackfillReport(dir, result, guard) {
     );
     const attempts = function* () {
       for (const source of sources)
-        for (const attempt of source.coverage.attempts) yield { sourceId: source.id, ...attempt };
+        for (const attempt of source.coverage.attempts)
+          yield { sourceId: source.id, sourceName: source.name, ...attempt };
     };
     write('attempts', '', attempts());
     write('sourceOrders', '', result.sourceOrders);

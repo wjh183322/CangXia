@@ -198,8 +198,19 @@ function coverage(db, id, uid) {
     }
   };
 }
-function scopedHistory(summary) {
-  return !summary.source || summary.source === 'collection' ? collection(summary.scope) : null;
+function historyScope({ source, scope }) {
+  if ((!source || source === 'batch') && (scope === '__batch__' || (!scope && source === 'batch')))
+    return { sourceKind: 'batch', sourceId: null };
+  if (source === 'author' || (!source && typeof scope === 'string' && scope.startsWith('author:'))) {
+    const id = typeof scope === 'string' ? scope.replace(/^author:/, '') : '';
+    return {
+      sourceKind: 'author',
+      sourceId:
+        /^[A-Za-z0-9_-]{1,240}$/.test(id) && !['__all__', '__batch__'].includes(id) ? 'author:' + id : null
+    };
+  }
+  const id = !source || source === 'collection' ? collection(scope) : null;
+  return { sourceKind: id === 'total' ? 'total' : id ? 'folder' : 'unknown', sourceId: id };
 }
 
 function currentEvidence(db, uid, sourceIds, oldSources, works, currentFiles) {
@@ -291,18 +302,16 @@ function currentEvidence(db, uid, sourceIds, oldSources, works, currentFiles) {
       WHERE json_extract(i.body,'$.id') IN ${subset}`)) {
       const body = JSON.parse(r.body),
         summary = JSON.parse(r.summary);
-      works
-        .get(body.id)
-        .currentHistory.push({
-          runId: r.run_id,
-          workId: body.id,
-          kind: r.kind,
-          position: body.position,
-          sourceId: scopedHistory(summary),
-          started: r.started,
-          foundAt: body.foundAt ?? null,
-          batchId: summary.batchId ?? null
-        });
+      works.get(body.id).currentHistory.push({
+        runId: r.run_id,
+        workId: body.id,
+        kind: r.kind,
+        position: body.position,
+        sourceId: historyScope(summary).sourceId,
+        started: r.started,
+        foundAt: body.foundAt ?? null,
+        batchId: summary.batchId ?? null
+      });
     }
     return { libraryId, sources };
   } finally {
@@ -384,6 +393,7 @@ export async function collectEvidence({ source, db, uid, sourceIds, guard, signa
       : source.files.some((f) => f.relative.startsWith(subtree + '/'));
   const works = new Map(),
     oldSources = new Map(),
+    sourceNames = new Map(),
     runs = new Map(),
     standalone = [],
     historySummaries = [],
@@ -404,11 +414,14 @@ export async function collectEvidence({ source, db, uid, sourceIds, guard, signa
         if (validScope(value.source) && !oldSources.has(value.source))
           oldSources.set(value.source, value.source === 'total' ? '总收藏' : value.source);
       }
-      if (type === 'source' && validScope(key)) {
-        oldSources.set(key, value.name ?? key);
+      if (type === 'source') {
+        sourceNames.set(key, value.name);
+        if (validScope(key)) oldSources.set(key, value.name ?? key);
         if (value.readSummary)
           historySummaries.push({
             sourceId: key,
+            sourceKind: key === 'total' ? 'total' : validScope(key) ? 'folder' : 'author',
+            sourceName: value.name,
             runId: null,
             started: value.readSummary.time ?? null,
             summary: value.readSummary
@@ -447,7 +460,16 @@ export async function collectEvidence({ source, db, uid, sourceIds, guard, signa
   const accessible = archiveStamp !== null && sealedMediaRoot;
   for (const row of legacy.rows.filter((r) => r.type === 'run')) {
     const { summary, started } = row.value;
-    const run = { runId: row.key, started, sourceId: scopedHistory(summary), summary };
+    const scope = historyScope(summary);
+    const run = {
+      runId: row.key,
+      started,
+      ...scope,
+      sourceName: summary.name || sourceNames.get(scope.sourceId),
+      summary
+    };
+    if (scope.sourceKind === 'folder' && !oldSources.has(scope.sourceId))
+      oldSources.set(scope.sourceId, run.sourceName || scope.sourceId);
     runs.set(row.key, run);
     historySummaries.push(run);
   }
@@ -456,7 +478,7 @@ export async function collectEvidence({ source, db, uid, sourceIds, guard, signa
       parent = runs.get(run);
     const [, workId] = JSON.parse(row.key);
     if (
-      !parent?.sourceId ||
+      !validScope(parent?.sourceId) ||
       !works.has(workId) ||
       body.id !== workId ||
       !Number.isSafeInteger(position) ||
@@ -575,12 +597,25 @@ export async function collectEvidence({ source, db, uid, sourceIds, guard, signa
       w.currentMediaIssues.push({ key: r.key, reason: '服务库登记文件、资源种类或内容未能核实' });
     }
   }
+  const selectedParents = new Set(
+    historySummaries
+      .filter((s) => selected?.has(s.sourceId))
+      .map((s) => s.summary.batchId)
+      .filter(Boolean)
+  );
+  const authorRuns = new Set(
+    historySummaries.filter((s) => s.sourceKind === 'author' && s.runId).map((s) => s.sourceId)
+  );
   return {
     uid,
     ...target,
     seal: source.seal,
     identity: legacy.identities[0],
     works: included,
-    historySummaries: historySummaries.filter((s) => !selected || !s.sourceId || selected.has(s.sourceId))
+    historySummaries: historySummaries.filter(
+      (s) =>
+        !(s.sourceKind === 'author' && !s.runId && authorRuns.has(s.sourceId)) &&
+        (!selected || selected.has(s.sourceId) || (s.sourceKind === 'batch' && selectedParents.has(s.runId)))
+    )
   };
 }

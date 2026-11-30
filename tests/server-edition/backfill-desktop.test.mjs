@@ -37,6 +37,12 @@ test('Windows settings generate, page and reopen a read-only NAS collection repo
     const ids = Array.from({length:65},(_,index)=>String(1001+index));
     for (const id of ids) old.put('works',id,{id,name:'合成图文 '+id,type:'images',images:[{index:0}]});
     old.ingestMembers('__all__',ids,true);
+    for(const [token,scope,source,name] of [
+      ['old-total','__all__','collection','总收藏'],['old-folder','7','collection','同名'],
+      ['old-author','author:7','author','同名'],['old-batch','__batch__','batch','合成批次'],
+      ['old-unknown','unidentified',undefined,'未核实']
+    ])old.readHistory.batches.put({token,scope,source,name,startedAt:'2026-01-01T00:00:00Z',checked:3});
+    old.put('collections','7',{id:'7',name:'同名'});
   } finally { old.close(); }
   const source = {kind:'windows',directory,database:'library.sqlite'};
   const { directory: sealedDirectory, ...manifest } = await sealSource(source);

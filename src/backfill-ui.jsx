@@ -138,6 +138,15 @@ const scopeName = (value) =>
     : typeof value === 'string' && value.startsWith('folder:')
       ? '收藏夹 ' + value.slice(7)
       : value;
+function readLabel(id, kind, name) {
+  if (id === 'total') return '总收藏读取';
+  if (id?.startsWith('folder:'))
+    return ['自建收藏夹读取', name !== id ? name : null, 'ID ' + id.slice(7)].filter(Boolean).join(' · ');
+  if (kind === 'author') return ['作者作品读取', name, id && 'ID ' + id.slice(7)].filter(Boolean).join(' · ');
+  if (kind === 'batch') return ['收藏读取批次', name].filter(Boolean).join(' · ');
+  return ['读取来源未核实', name].filter(Boolean).join(' · ');
+}
+
 function valueLabel(value) {
   if (value === null || value === undefined) return '未记录';
   if (Array.isArray(value) || typeof value === 'object') return '无';
@@ -256,7 +265,22 @@ function Summary({ summary: s }) {
       )}
       {s.historyCoverage && (
         <p>
-          旧库逐件事实 {s.historyCoverage.itemCount} 条，来源或批次摘要 {s.historyCoverage.summaryCount} 条。
+          收藏逐件事实 {s.historyCoverage.itemCount} 条。
+          {s.historyCoverage.summaryCounts ? (
+            <>
+              旧摘要中，总收藏读取 {s.historyCoverage.summaryCounts.total} 条，自建收藏夹读取{' '}
+              {s.historyCoverage.summaryCounts.folder} 条， 收藏读取批次 {s.historyCoverage.summaryCounts.batch}{' '}
+              条。
+              {s.historyCoverage.summaryCounts.author > 0 && (
+                <>另有作者作品读取摘要 {s.historyCoverage.summaryCounts.author} 条，仅供查阅。</>
+              )}
+              {s.historyCoverage.summaryCounts.unknown > 0 && (
+                <>另有来源未核实摘要 {s.historyCoverage.summaryCounts.unknown} 条。</>
+              )}
+            </>
+          ) : (
+            <>旧历史摘要 {s.historyCoverage.summaryCount} 条。</>
+          )}
         </p>
       )}
     </details>
@@ -299,9 +323,7 @@ function EvidenceLine({ section, item: r }) {
     const c = r.coverage;
     return (
       <li>
-        <strong>
-          {r.name} · {scopeName(r.id)}
-        </strong>
+        <strong>{readLabel(r.id, null, r.name)}</strong>
         <p>
           {words[c.status] || c.status} · {words[c.reason] || c.reason}
         </p>
@@ -319,13 +341,13 @@ function EvidenceLine({ section, item: r }) {
   if (section === 'sourceOrders')
     return (
       <li>
-        {scopeName(r.sourceId)} · 第 {r.position + 1} 位 · 作品 {r.workId}
+        {readLabel(r.sourceId, null, r.sourceName)} · 第 {r.position + 1} 位 · 作品 {r.workId}
       </li>
     );
   if (section === 'attempts')
     return (
       <li>
-        {scopeName(r.sourceId)} · {words[r.mode] || r.mode} · {words[r.reason] || r.reason}
+        {readLabel(r.sourceId, null, r.sourceName)} · {words[r.mode] || r.mode} · {words[r.reason] || r.reason}
         <div>
           作业 {r.runId} · 批次 {r.batchId} · {r.started} · {words[r.status] || r.status}
           {r.outcome ? ' · ' + (words[r.outcome] || r.outcome) : ''}
@@ -343,7 +365,7 @@ function EvidenceLine({ section, item: r }) {
   };
   return (
     <li>
-      <strong>{scopeName(r.sourceId) || '跨来源批次'}</strong> · {r.started || '时间未记录'}
+      <strong>{readLabel(r.sourceId, r.sourceKind, r.sourceName)}</strong> · {r.started || '时间未记录'}
       <div>
         作业 {r.runId || '未记录'} · 批次 {r.batchId || '未记录'}
       </div>
@@ -353,7 +375,19 @@ function EvidenceLine({ section, item: r }) {
           .map(([k, v]) => v + ' ' + r[k])
           .join(' · ')}
       </p>
-      <p>{r.detailCount ? '可核实逐件明细 ' + r.detailCount + ' 条' : '此摘要没有可核实的逐件明细'}</p>
+      <p>
+        {r.sourceKind === 'author'
+          ? '作者作品读取仅供查阅，收藏补回单独核对各收藏来源。'
+          : r.sourceKind === 'batch'
+            ? '这是整个批次的摘要，各收藏来源的明细按子作业展示。'
+            : !r.sourceId
+              ? '此摘要无法归入具体读取来源。'
+              : r.hasReadSummary === false
+                ? '旧批次登记了该子作业，尚无实际读取摘要。'
+                : r.detailCount
+                  ? '可核实逐件明细 ' + r.detailCount + ' 条'
+                  : '此摘要没有可核实的逐件明细'}
+      </p>
     </li>
   );
 }

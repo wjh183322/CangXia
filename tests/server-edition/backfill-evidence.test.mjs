@@ -60,6 +60,112 @@ function setup(t, kind) {
   const collect = async (source) => collectEvidence({ db, uid, source: source ?? (await sealed()) });
   return { db, legacy, media, sealed, collect };
 }
+test('total, folder and author reads of the same work retain independent identities, positions and counts', async (t) => {
+  const { db, legacy, sealed, media } = setup(t, 'windows');
+  fs.mkdirSync(media);
+  legacy.exec(
+    'CREATE TABLE collections(id,body); CREATE TABLE read_history_children(batch_id,run_id,position)'
+  );
+  legacy.prepare('INSERT INTO collections VALUES(?,?)').run('1', JSON.stringify({ id: '1', name: '同名' }));
+  const fullReads = [
+    ['total', ['10', '20', '30']],
+    ['folder:1', ['30', '10', '20']],
+    ['author:1', ['20', '30', '10']]
+  ];
+  for (const id of ['10', '20', '30'])
+    legacy.prepare('INSERT INTO works VALUES(?,?)').run(id, JSON.stringify(work(id)));
+  for (const [sourceId, ids] of fullReads) {
+    step(db, 'read-' + sourceId, sourceId, 'full', 'end', [{ cursor: '0', next: null, works: ids }]);
+    ids.forEach((id, i) => db.prepare('INSERT INTO source_members VALUES(?,?,?,0)').run(sourceId, id, i));
+  }
+  const summaries = [
+    ['batch', { scope: '__batch__', source: 'batch' }],
+    ['total-child', { scope: '__all__', name: '同名' }],
+    ['folder-child', { scope: '1', name: '同名' }],
+    ['orphan-folder', { scope: '6', name: '历史夹' }],
+    ['author-run', { scope: 'author:1', source: 'author', name: '同名', checked: 60 }],
+    ['unknown-run', { scope: '?', name: '同名' }]
+  ];
+  for (const [run, summary] of summaries) {
+    legacy.prepare('INSERT INTO read_history_runs VALUES(?,?,?)').run(run, started, JSON.stringify(summary));
+    const pos = ['total-child', 'folder-child', 'author-run'].indexOf(run);
+    if (pos !== -1)
+      legacy
+        .prepare('INSERT INTO read_history_items VALUES(?,?,?,?,?)')
+        .run(
+          run,
+          '10',
+          pos,
+          'fill',
+          JSON.stringify({ id: '10', kind: 'fill', foundAt: started, position: pos })
+        );
+  }
+  legacy.exec("INSERT INTO read_history_children VALUES('batch','total-child',0),('batch','folder-child',1)");
+  const source = await sealed(),
+    snap = fingerprint(db);
+  const report = async (sourceIds) => classifyBackfill(await collectEvidence({ db, source, uid, sourceIds }));
+  const all = await report(),
+    fact = all.rows.find((r) => r.workId === '10');
+  assert.deepEqual(all.summary.sources.map((s) => s.id).sort(), ['folder:1', 'folder:2', 'folder:6', 'total']);
+  assert.deepEqual(
+    all.sourceOrders
+      .filter((r) => r.workId === '10')
+      .map((r) => [r.sourceId, r.position])
+      .sort(),
+    [
+      ['folder:1', 1],
+      ['total', 0]
+    ]
+  );
+  assert.deepEqual(fact.history.map((h) => [h.sourceId, h.position]).sort(), [
+    ['folder:1', 1],
+    ['total', 0]
+  ]);
+  assert.equal(all.summary.historyCoverage.itemCount, 2);
+  assert.deepEqual(all.summary.historyCoverage.summaryCounts, {
+    total: 1,
+    folder: 2,
+    batch: 1,
+    author: 1,
+    unknown: 1
+  });
+  assert.equal(all.summary.historyCoverage.summaryCount, 4);
+  assert.equal(all.summary.sources.find((s) => s.id === 'folder:6').coverage.status, 'insufficient');
+  const summary = (id) => all.historySummaries.find((s) => s.runId === id);
+  assert.equal(summary('author-run').sourceId, 'author:1');
+  assert.equal(summary('author-run').sourceName, '同名');
+  assert.equal(fact.sourceState.state, 'unknown');
+  assert.equal(summary('author-run').checked, 60);
+  assert.equal(summary('unknown-run').sourceKind, 'unknown');
+  assert.equal(summary('folder-child').batchId, 'batch');
+  assert.equal(summary('folder-child').sourceName, '同名');
+  const folder = await report(['folder:1']);
+  assert.deepEqual(folder.historySummaries.map((r) => r.runId).sort(), ['batch', 'folder-child']);
+  assert.equal(folder.summary.historyCoverage.itemCount, 1);
+  assert.deepEqual((await report(['folder:2'])).historySummaries, []);
+  assert.equal(fingerprint(db), snap);
+});
+test('NAS author catalogue summary is identifiable but outside every selected collection', async (t) => {
+  const { db, legacy, media, sealed } = setup(t, 'nas');
+  fs.mkdirSync(media);
+  const id = 'MS4wLjABabcdefgh';
+  legacy
+    .prepare("INSERT INTO records VALUES('authors',?,?,1)")
+    .run(
+      id,
+      JSON.stringify({ name: '旧作者', readSummary: { count: 50, pages: 2, complete: true, time: started } })
+    );
+  const source = await sealed();
+  const all = classifyBackfill(await collectEvidence({ db, source, uid }));
+  assert.equal(all.summary.historyCoverage.summaryCount, 0);
+  assert.equal(all.historySummaries.length, 1);
+  assert.equal(all.historySummaries[0].sourceId, 'author:' + id);
+  assert.equal(all.historySummaries[0].sourceName, '旧作者');
+  assert.equal(all.historySummaries[0].count, 50);
+  const filtered = classifyBackfill(await collectEvidence({ db, source, uid, sourceIds: ['total'] }));
+  assert.equal(filtered.historySummaries.length, 0);
+});
+
 function fileOnlySeal({ directory, kind, database, media, device, files }) {
   const manifest = { version: 1, kind, database, media, device, files };
   return { directory, ...manifest, seal: digest(JSON.stringify(manifest)) };

@@ -63,6 +63,9 @@ app.whenReady().then(async()=>{
     await text('第 2 / 2 页');
     await button('收藏来源',report);
     await text('完整读取记录待核对');
+    await button('旧历史摘要',report);
+    for(const label of ['总收藏读取','自建收藏夹读取 · 同名 · ID 7','作者作品读取 · 同名 · ID 7',
+      '收藏读取批次 · 合成批次','读取来源未核实 · 未核实','作者作品读取仅供查阅'])await text(label);
     await button('关闭报告',report);
     await text('已生成的报告');
     const id = await js("[...document.querySelectorAll('label')].find(e=>e.textContent.includes('已生成的报告')).querySelector('select').value");
