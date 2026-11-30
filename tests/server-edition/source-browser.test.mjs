@@ -103,6 +103,78 @@ test('restored NAS state is verified against self, and another UID makes no chan
   assert.deepEqual(dump(), before);
   assert.equal(next.account(), null);
 });
+test('a transient identity lookup blocks that read and lets the next explicit read recheck the same session', async t => {
+  const { source, provider, session } = setup(t);
+  const account = await source.verifyAccount(session);
+  const input = { authEpoch: account.authEpoch, signal: session.signal };
+  provider.page = { has_more: 0, collects_list: [] };
+  const self = provider.self.bind(provider);
+  provider.self = async () => { throw Object.assign(Error('抖音页面暂时无响应'), {code:'SOURCE_READ_FAILED'}); };
+  await assert.rejects(source.discoverFolders(input), { code: 'SOURCE_READ_FAILED' });
+  assert.equal(provider.reads.length, 0);
+  assert.deepEqual(source.account(), account);
+  provider.self = self;
+  assert.deepEqual(await source.discoverFolders(input), []);
+  assert.equal(provider.reads.length, 1);
+  provider.uid = '42';
+  await assert.rejects(source.discoverFolders(input), { code: 'ACCOUNT_MISMATCH' });
+  assert.equal(provider.reads.length, 1);
+  assert.equal(source.account(), null);
+});
+
+test('late recovery rechecks an already verified lease without interrupting it or rotating its profile', async t => {
+  const { source, provider, session } = setup(t);
+  const account = await source.verifyAccount(session);
+  const profile = () => session.read(db => db.prepare('SELECT profile_id FROM source_account').get().profile_id);
+  const before = profile();
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const self = provider.self.bind(provider);
+  provider.self = async () => { started.resolve(); await release.promise; return self(); };
+  const recovery = source.recover(session);
+  await started.promise;
+  const during = source.account();
+  release.resolve();
+  assert.deepEqual(await recovery, account);
+  assert.deepEqual(during, account);
+  assert.equal(profile(), before);
+  provider.uid = '42';
+  await assert.rejects(source.recover(session), { code: 'ACCOUNT_MISMATCH' });
+  assert.equal(source.account(), null);
+});
+
+test('late startup recovery cannot consume an interactive login view', async t => {
+  const { source, provider, session } = setup(t);
+  const login = await source.openLogin(session);
+  assert.equal(login.phase, 'loading');
+  assert.equal(await source.recover(session), null);
+  assert.equal(source.account(), null);
+  provider.phase = 'ready';
+  assert.equal((await source.loginView(session, login.viewId)).phase, 'ready');
+});
+
+test('workspace account and read admission share the current profile binding', async t => {
+  const { source, sessions, library, who, grant } = setup(t);
+  sessions.release(who, grant, randomUUID());
+  sessions.close();
+  const service = createSessionService({ library, source });
+  t.after(() => service.close());
+  const next = service.acquire(who, { deviceId: who.deviceId, instanceId: randomUUID(), operationId: randomUUID() });
+  const session = service.sourceSession(who, next);
+  await source.verifyAccount(session);
+  const state = () => service.query(who, next, { kind: 'state', payload: {} });
+  assert.equal(state().collector.connected, true);
+  const command = (kind, payload) => service.command(who, next, {kind, payload, operationId: randomUUID(), entityVersion: 0});
+  const {jobId} = command('start-read', {source:{kind:'total', id:'__all__'}, mode:'full'});
+  command('control-read', {jobId, action:'stop'});
+  const job = () => service.query(who, next, {kind:'read-job', payload:{jobId}});
+  assert.deepEqual(job().sourceAccount, state().account);
+  session.write(db => db.exec('UPDATE source_account SET profile_id=NULL WHERE singleton=1'));
+  await assert.rejects(service.sourceOperation(who, next, 'folders', {}), { code: 'LOGIN_REQUIRED' });
+  assert.equal(state().account, null);
+  assert.equal(job().sourceAccount, null);
+  assert.ok(!state().collector.connected);
+});
+
 for (const during of ['before-page','after-page']) {
   test('stopping a read keeps the verified account during the ' + during + ' identity check', async t => {
     const {source,provider,session} = setup(t);
@@ -343,6 +415,15 @@ for (const sampleRecovery of [false,true]) test(
     t.after(() => live.close());
     const { config } = await httpsFixture(t, live, source);
     const qrView = provider.loginView.bind(provider);
+    const self = provider.self.bind(provider);
+    provider.self = async signal => {
+      const scenario = path.join(root, 'scenario');
+      while (fs.existsSync(scenario) && fs.readFileSync(scenario, 'utf8') === 'hold-recovery') {
+        signal.throwIfAborted();
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      return self();
+    };
     provider.loginView = () => {
       const step = fs.existsSync(path.join(root, 'scenario')) ? fs.readFileSync(path.join(root, 'scenario'), 'utf8') : '';
       if (step === 'confirm') return {phase:'connecting', signedIn:true};
@@ -354,6 +435,8 @@ for (const sampleRecovery of [false,true]) test(
       const route = new URL(url).pathname;
       const scenarioFile = path.join(root, 'scenario');
       const scenario = fs.existsSync(scenarioFile) ? fs.readFileSync(scenarioFile, 'utf8') : '';
+      if (scenario === 'reject-directory' && route.endsWith('/collects/list/'))
+        return { status: 403, text: 'Forbidden' };
       fs.appendFileSync(
         path.join(root, 'requests'),
         scenario + ' ' + route + ' ' + new URL(url).search + '\n'
@@ -372,6 +455,8 @@ for (const sampleRecovery of [false,true]) test(
       }
       if (scenario === 'failed-directory' && route.endsWith('/collects/list/'))
         throw Object.assign(Error('读取收藏夹目录时，浏览器未收到完整响应。'), {status:409,code:'SOURCE_READ_FAILED'});
+      if (scenario === 'restored-directory' && route.endsWith('/collects/list/'))
+        return { status: 200, text: JSON.stringify({ has_more: 0, collects_list: [] }) };
       if (scenario === 'stop-folders' && route.endsWith('/collects/list/'))
         return {
           status: 200,

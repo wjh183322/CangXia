@@ -105,8 +105,18 @@ function from(event, window) {
     alive(window) && event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
   );
 }
+async function publishSourceState(win) {
+  if (win !== workspace || !alive(win)) return;
+  const { account, collector } = await client.query('state');
+  if (win === workspace && alive(win))
+    win.webContents.send('cangxia:change', { delta: true, account, collector, sourceRecovering: win.sourceRecovering });
+}
+function workspaceState(data, win) {
+  return { ...data, sourceRecovering: win.sourceRecovering, flatQueue: media.queue.state(), mediaCache: media.cache.summary() };
+}
 function ipc(name, access, action) {
   ipcMain.handle('cangxia:' + name, async (event, ...args) => {
+    const win = workspace;
     try {
       const onGate = from(event, gate),
         onWorkspace = from(event, workspace);
@@ -119,9 +129,14 @@ function ipc(name, access, action) {
       if((onWorkspace||onVerification) && name!=='serverRelease')client.assert(epoch);
       if(onWorkspace && name==='listWorks')data={...data,items:data.items.map(w=>attachMedia(w,client.grant.libraryId))};
       if(onWorkspace && name==='workDetail')data=attachMedia(data,client.grant.libraryId);
-      if(onWorkspace && data?.storage?.mode==='server')data={...data,flatQueue:media.queue.state(),mediaCache:media.cache.summary()};
+      if(onWorkspace && data?.storage?.mode==='server')data=workspaceState(data,win);
       return {ok:true,data};
     } catch (error) {
+      if (win === workspace && from(event, win) && /^(?:SOURCE_|LOGIN_REQUIRED$|ACCOUNT_MISMATCH$|MANUAL_UNAVAILABLE$)/.test(error.code)) {
+        if (win.sourceRecovering && error.code === 'LOGIN_REQUIRED')
+          return { ok: false, error: '正在核验已保存的抖音账号，请稍候。' };
+        await publishSourceState(win).catch(() => {});
+      }
       return { ok: false, error: error.message };
     }
   });
@@ -133,6 +148,7 @@ async function openWorkspace(config, displayedEpoch) {
     epoch = state.epoch;
   client.assert(epoch);
   const win = createWindow('library');
+  win.sourceRecovering = true;
   workspace = win;
   win.on('close', (event) => {
     if (quitting || workspace !== win) return;
@@ -146,13 +162,6 @@ async function openWorkspace(config, displayedEpoch) {
     await loadWindow(win);
     client.assert(epoch);
     if (workspace !== win) throw Error('资料库已锁定。');
-    void client.call('identity/recover', {}).then(async account => {
-      if (!account || workspace !== win) return;
-      const next = await client.query('state');
-      if (workspace === win) win.webContents.send('cangxia:change', next);
-    }).catch(error => {
-      if (workspace === win) win.webContents.send('cangxia:notice', error.message);
-    });
   } catch (error) {
     if (client.epoch === epoch) client.lock(error.message);
     throw error;
@@ -257,7 +266,7 @@ app
       if(mode!=='nas')throw Error('正式配乐保存在 NAS。');
       const receipt=await client.command({kind:'enqueue-download',operationId:randomUUID(),entityVersion:0,payload:{workIds,selection:'audio'}});
       const state=await client.query('state');
-      if(alive(workspace))workspace.webContents.send('cangxia:change',{...state,flatQueue:media.queue.state(),mediaCache:media.cache.summary()});
+      if(alive(workspace))workspace.webContents.send('cangxia:change',workspaceState(state,workspace));
       return receipt;
     });
     handle('audioPage',(page,filter)=>client.query('audio-page',{page,filter}));
@@ -265,7 +274,7 @@ app
       handle('audio'+action,()=>client.command({kind:'control-audio',operationId:randomUUID(),entityVersion:0,payload:{action:action.toLowerCase()}}));
     registerCatalogueHandlers({ipc,client});
     registerReadHandlers({ipc,client,openExternal:url=>shell.openExternal(url),notify:value=>{
-      if(alive(workspace)&&client.state().owned)workspace.webContents.send('cangxia:change',{...value,flatQueue:media.queue.state(),mediaCache:media.cache.summary()});
+      if(alive(workspace)&&client.state().owned)workspace.webContents.send('cangxia:change',workspaceState(value,workspace));
     }});
     ipc('state', 'workspace', () => client.query('state'));
     ipc('startQrLogin', 'workspace', () => client.call('source/open', {}));
@@ -292,7 +301,19 @@ app
       await client.call('source/logout', {});
       return client.query('state');
     });
-    ipc('startupReady', 'workspace', () => { workspace.show();gate.hide();return {ready:true}; });
+    ipc('startupReady', 'workspace', () => {
+      const win = workspace;
+      if (win.sourceRecovering && !win.sourceRecovery)
+        win.sourceRecovery = client.call('identity/recover', {}).catch(error => {
+          if (workspace === win) win.webContents.send('cangxia:notice', error.message);
+        }).finally(async () => {
+          win.sourceRecovering = false;
+          await publishSourceState(win).catch(() => {});
+        });
+      win.show();
+      gate.hide();
+      return { ready: true };
+    });
     ipc('setTags', 'workspace', (id, tags, entityVersion) =>
       client.command({
         operationId: randomUUID(),
