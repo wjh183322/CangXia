@@ -253,17 +253,16 @@ app.whenReady().then(async () => {
     await click('同步收藏');
     await js(win, "document.querySelector('.collection-read-full').open=true");
     await click('从头完整核对');
-    const firstCardVisible = id => js(win,`(()=>{
+    const modalWithCommittedPage = id => js(win,`(()=>{
       const card=document.querySelector('[data-work-id="'+${id}+'"]');
-      const bar=document.querySelector('.collection-live-progress'), list=document.querySelector('.work-scroll');
-      if(!card||!bar||!list||document.querySelector('.modal'))return false;
-      const box=card.getBoundingClientRect(), scroll=list.getBoundingClientRect();
-      return Math.min(box.bottom,scroll.bottom,innerHeight)>Math.max(box.top,scroll.top,bar.getBoundingClientRect().bottom)
-        && !card.querySelector('.download-badge') && bar.textContent.includes('30');
+      const progress=document.querySelector('[role="dialog"] .read-progress');
+      return !!card && !card.querySelector('.download-badge') && !!progress?.querySelector('[role="progressbar"]')
+        && progress.textContent.includes('30') && !progress.textContent.includes('收起');
     })()`);
-    await waitFor(()=>firstCardVisible('30000'));
-    assert.ok(await js(win,"document.querySelector('.sidebar').inert && document.querySelector('.workspace').inert"));
-    await click('停止读取');
+    await waitFor(()=>modalWithCommittedPage('30000'));
+    await js(win,"document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))");
+    assert.ok(await js(win,"document.querySelector('.modal .read-progress') && document.querySelector('.workspace').inert"));
+    await js(win,"document.querySelector('.read-progress .read-stop').click()");
     await waitFor(()=>js(win,"!!document.querySelector('.read-result')"));
     await click('完成');
     const beforeSample=await js(win,"window.cangxia.state().then(s=>s.collections[0].count)");
@@ -271,8 +270,8 @@ app.whenReady().then(async () => {
     await click('同步收藏');
     await js(win, "document.querySelector('[aria-label=同步自建收藏夹]').click()");
     await click('从头读取 100 条（测试）');
-    await waitFor(()=>firstCardVisible('40000'));
-    await waitFor(()=>js(win,`!!document.querySelector('.collection-live-progress') &&
+    await waitFor(()=>modalWithCommittedPage('40000'));
+    await waitFor(()=>js(win,`document.querySelector('.read-progress [role=progressbar]')?.getAttribute('aria-valuenow')==='60' &&
       Number(document.querySelector('.summary-values b')?.textContent)===${beforeSample+60}`));
     await waitFor(()=>js(win,"document.querySelector('.read-result')?.textContent.includes('从头读取 100 条（测试）')"));
     await click('完成');
