@@ -8,6 +8,9 @@ export function mergeState(before,update){
   }
   const {delta,baseRevision,changedWorks=[],removedWorks=[],membershipPatches={},...rest}=update;
   const next={...before,...rest};
+  // A progress-only update from an older NAS carries no account assertion.
+  if(update.collector?.readProgress && update.collector.connected===undefined && update.account===undefined)
+    next.collector={...update.collector,connected:before.collector?.connected};
   if(changedWorks.length||removedWorks.length){const map=new Map(before.works.map(w=>[w.id,w]));for(const id of removedWorks)map.delete(id);for(const w of changedWorks)map.set(w.id,w);next.works=[...map.values()];}
   for(const [field,scopes]of Object.entries(membershipPatches)){next[field]={...before[field]};for(const [scope,patch]of Object.entries(scopes)){if(patch===null){delete next[field][scope];continue;}const old=before[field]?.[scope]||[];next[field][scope]=[...old.slice(0,patch.start),...patch.insert,...old.slice(patch.start+patch.remove)];}}
   return next;
