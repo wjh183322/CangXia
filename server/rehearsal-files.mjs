@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
+import { pipeline } from 'node:stream/promises';
 import { DatabaseSync } from 'node:sqlite';
 
 export const digest = (value) => createHash('sha256').update(value).digest('hex');
@@ -190,7 +191,7 @@ export async function validateSeal(source, signal) {
 }
 // SQLite ignores torn or stale trailing WAL frames when opening a database. A rehearsal
 // must not silently present such a detached input as a verified recovery point.
-function verifyWal(file) {
+function verifyWal(file, check) {
   const fd = fs.openSync(file, 'r');
   try {
     const size = fs.fstatSync(fd).size;
@@ -218,14 +219,15 @@ function verifyWal(file) {
         b = (b + word(bytes, i + 4) + a) >>> 0;
       }
     }
-    function check(bytes, offset) {
+    function checkChecksum(bytes, offset) {
       if (bytes.readUInt32BE(offset) !== a || bytes.readUInt32BE(offset + 4) !== b)
         throw Error('封存 WAL 校验和不符。');
     }
     sum(header.subarray(0, 24));
-    check(header, 24);
+    checkChecksum(header, 24);
     const frame = Buffer.alloc(frameSize);
     for (let at = 32; at < size; at += frameSize) {
+      check();
       if (
         fs.readSync(fd, frame) !== frameSize ||
         !frame.readUInt32BE(0) ||
@@ -234,13 +236,18 @@ function verifyWal(file) {
         throw Error('封存 WAL 代际变化或尾页不完整，请重新导出。');
       sum(frame.subarray(0, 8));
       sum(frame.subarray(24));
-      check(frame, 16);
+      checkChecksum(frame, 16);
     }
   } finally {
     fs.closeSync(fd);
   }
 }
-export async function readCopy(source, name, read) {
+export async function readCopy(source, name, read, { signal, guard } = {}) {
+  const check = () => {
+    signal?.throwIfAborted();
+    guard?.();
+  };
+  check();
   const temp = directory(os.tmpdir()),
     space = fs.statfsSync(temp, { bigint: true });
   const bytes = source.files
@@ -256,10 +263,19 @@ export async function readCopy(source, name, read) {
         if (!suffix) throw Error('数据库未封存。');
         continue;
       }
-      fs.copyFileSync(child(source.directory, entry.relative), file + suffix, fs.constants.COPYFILE_EXCL);
-      if ((await fileProof(file + suffix)).sha256 !== entry.sha256) throw Error('复制数据库期间输入变化。');
+      check();
+      await pipeline(
+        fs.createReadStream(child(source.directory, entry.relative), {
+          flags: fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
+          end: entry.size // inclusive: detect an extra byte without following a growing input
+        }),
+        fs.createWriteStream(file + suffix, { flags: 'wx', mode: 0o600 }),
+        { signal }
+      );
+      const proof = await fileProof(file + suffix, signal);
+      if (proof.size !== entry.size || proof.sha256 !== entry.sha256) throw Error('复制数据库期间输入变化。');
     }
-    if (fs.existsSync(file + '-wal')) verifyWal(file + '-wal');
+    if (fs.existsSync(file + '-wal')) verifyWal(file + '-wal', check);
     const db = new DatabaseSync(file, { readOnly: true });
     try {
       db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN');
@@ -268,7 +284,14 @@ export async function readCopy(source, name, read) {
         db.prepare('PRAGMA foreign_key_check').get()
       )
         throw Error('旧库一致性核验失败。');
-      return read(db);
+      check();
+      function* iterate(sql, ...params) {
+        for (const row of db.prepare(sql).iterate(...params)) {
+          check();
+          yield row;
+        }
+      }
+      return read(db, iterate);
     } finally {
       db.close();
     }

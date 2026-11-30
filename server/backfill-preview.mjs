@@ -174,22 +174,25 @@ function originalState(w) {
   return { state: states.length === 1 ? states[0] : 'unknown', conflict: states.length > 1, evidence: facts };
 }
 
-function expectedImages(body, required) {
-  const declared = body?.mediaQuality?.identities?.imageCount;
+function expectedImages(w, required) {
   const counts = new Map(),
-    indices = new Set();
+    indices = new Set(),
+    lists = [];
   let invalid = false;
-  if (declared !== undefined) {
-    if (Number.isSafeInteger(declared) && declared > 0 && declared <= 10000) {
-      counts.set('作品登记', declared);
-      for (let i = 0; i < declared; i++) indices.add(i);
-    } else invalid = true;
+  for (const [origin, body] of [['旧库', w.old], ['服务库', w.current]]) {
+    if (!body) continue;
+    const declared = body.mediaQuality?.identities?.imageCount;
+    if (declared !== undefined) {
+      if (Number.isSafeInteger(declared) && declared > 0 && declared <= 10000) {
+        counts.set(origin + '登记', declared);
+        for (let i = 0; i < declared; i++) indices.add(i);
+      } else invalid = true;
+    }
+    if (Array.isArray(body.images))
+      lists.push([origin + '原图列表', body.images.map((im, i) => im?.index ?? i)]);
   }
-  const manifest = required.filter((k) => k.startsWith('image-')).map((k) => Number(k.slice(6)));
-  for (const [label, list] of [
-    ['原图列表', Array.isArray(body?.images) ? body.images.map((im, i) => im?.index ?? i) : []],
-    ['必需文件清单', manifest]
-  ]) {
+  lists.push(['旧必需文件清单', required.filter((k) => k.startsWith('image-')).map((k) => Number(k.slice(6)))]);
+  for (const [label, list] of lists) {
     if (!list.length) continue;
     counts.set(label, list.length);
     const seen = new Set();
@@ -274,14 +277,15 @@ function inspectMedia(w, sourceState) {
       current: present.map(project)
     });
   }
-  const body = w.old ?? w.current,
-    images = body?.type === 'images';
-  const album = images ? expectedImages(body, required) : null;
+  const types = new Set([w.old?.type, w.current?.type].filter(Boolean));
+  const images = types.has('images');
+  if (types.size > 1) issues.push('旧库与服务库登记的作品类型不一致');
+  const album = images ? expectedImages(w, required) : null;
   if (album?.conflict) {
     const counts = [...album.counts].map(([label, n]) => label + ' ' + n + ' 张').join('、');
     issues.push('原图张数或序号的登记证据不一致' + (counts ? '（' + counts + '）' : ''));
   }
-  const expected = album?.keys ?? (body?.type === 'video' ? ['video'] : []);
+  const expected = [...(album?.keys ?? []), ...(types.has('video') ? ['video'] : [])];
   const expectedKeys = new Set(expected);
   const missing = expected.filter((k) => !verifiedKeys.has(k));
   const originals = [...verifiedKeys].filter((k) => /^image-\d+$/.test(k));
@@ -289,7 +293,7 @@ function inspectMedia(w, sourceState) {
   const missingNumbers = missing.filter((k) => k.startsWith('image-')).map((k) => Number(k.slice(6)) + 1);
   const hasMedia = [...verifiedKeys].some((k) => k !== 'metadata');
   const claimed = required.some((k) => k !== 'metadata') || [...old.keys()].some((k) => k !== 'metadata');
-  const complete = !album?.conflict && expected.length > 0 && !missing.length;
+  const complete = types.size === 1 && !album?.conflict && expected.length > 0 && !missing.length;
   if (
     (images && verifiedKeys.has('video')) ||
     (!images && originals.length) ||

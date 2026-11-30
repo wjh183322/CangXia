@@ -375,7 +375,7 @@ export async function reconcile(sources, uid,{guard=()=>{},signal=new AbortContr
       } else issue(origin, table, key, '旧端记录保留供核对');
     }
     let sourceId, account, originalRoot;
-    await readCopy(source, source.database, (db) => {
+    await readCopy(source, source.database, (db, iterate) => {
       const names = db
         .prepare(
           "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name"
@@ -389,7 +389,7 @@ export async function reconcile(sources, uid,{guard=()=>{},signal=new AbortContr
         if (!db.prepare('SELECT 1 FROM pragma_table_list WHERE name=? AND type=?').get(table, 'table'))
           throw Error('旧库表格式无效。');
         touched.add(table);
-        for (const r of db.prepare(sql).iterate()) fn(r);
+        for (const r of iterate(sql)) fn(r);
       }
       if (names.includes('records')) {
         if (
@@ -449,7 +449,7 @@ export async function reconcile(sources, uid,{guard=()=>{},signal=new AbortContr
         readLegacyOrder(db, names, entry, (source, id, pos) => {
           protect('member', source + '/' + id, '原来源中多件作品占用同一顺序 ' + pos);
           issue(origin, 'member', source + '/' + id, '原来源顺序冲突 ' + pos);
-        });
+        }, check);
         rows('creator_profiles', 'SELECT * FROM creator_profiles', (r) =>
           add(
             'profile',
@@ -538,7 +538,7 @@ export async function reconcile(sources, uid,{guard=()=>{},signal=new AbortContr
           ? keys.map((k) => '"' + k.name.replaceAll('"', '""') + '"').join(',')
           : 'rowid';
         let ordinal = 0;
-        for (const row of db.prepare('SELECT ' + order + ' FROM "' + t + '" ORDER BY ' + order).iterate())
+        for (const row of iterate('SELECT ' + order + ' FROM "' + t + '" ORDER BY ' + order))
           issue(
             origin,
             t,
@@ -546,9 +546,9 @@ export async function reconcile(sources, uid,{guard=()=>{},signal=new AbortContr
             privateTable ? '设备、状态或校验记录，仅留原库' : '辅助记录或任务断点，保留原库供人工核对'
           );
       }
-    });
+    }, { signal, guard });
     if (source.files.some((f) => f.relative === source.device))
-      await readCopy(source, source.device, (db) => {
+      await readCopy(source, source.device, (db, iterate) => {
         const binding = db.prepare('SELECT library_id FROM device_scope_meta WHERE local_id=?').get(sourceId);
         if (!binding) throw Error('设备删除范围与 Windows 库身份不符。');
         identities.at(-1).boundLibrary = binding.library_id;
@@ -558,11 +558,10 @@ export async function reconcile(sources, uid,{guard=()=>{},signal=new AbortContr
             .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='local_deletion_commands'")
             .get()
         ) {
-          for (const row of db
-            .prepare(
-              'SELECT operation_id,body FROM local_deletion_commands WHERE local_id=? AND library_id=?'
-            )
-            .iterate(...params)) {
+          for (const row of iterate(
+            'SELECT operation_id,body FROM local_deletion_commands WHERE local_id=? AND library_id=?',
+            ...params
+          )) {
             try {
               const c = validateScopeCommand(JSON.parse(row.body));
               if (c.libraryId === binding.library_id) localCommands.set(contentHash(c), c);
@@ -577,9 +576,10 @@ export async function reconcile(sources, uid,{guard=()=>{},signal=new AbortContr
           }
         }
         for (const t of ['scope_versions', 'pending_deletions']) {
-          for (const r of db
-            .prepare('SELECT body FROM ' + t + ' WHERE local_id=? AND library_id=?')
-            .iterate(...params)) {
+          for (const r of iterate(
+            'SELECT body FROM ' + t + ' WHERE local_id=? AND library_id=?',
+            ...params
+          )) {
             const b = JSON.parse(r.body);
             version(
               b.scope,
@@ -592,11 +592,10 @@ export async function reconcile(sources, uid,{guard=()=>{},signal=new AbortContr
         if (
           db.prepare("SELECT 1 FROM sqlite_schema WHERE name='local_deletion_items' AND type='table'").get()
         ) {
-          for (const r of db
-            .prepare(
-              'SELECT i.work_id,i.body,o.body op FROM local_deletion_items i JOIN local_operations o USING(local_id,library_id,operation_id) WHERE i.local_id=? AND i.library_id=?'
-            )
-            .iterate(...params)) {
+          for (const r of iterate(
+            'SELECT i.work_id,i.body,o.body op FROM local_deletion_items i JOIN local_operations o USING(local_id,library_id,operation_id) WHERE i.local_id=? AND i.library_id=?',
+            ...params
+          )) {
             const op = JSON.parse(r.op);
             if (op.confirmed && !['done', 'cancelled'].includes(op.phase)) {
               const item = JSON.parse(r.body);
@@ -609,17 +608,14 @@ export async function reconcile(sources, uid,{guard=()=>{},signal=new AbortContr
             issue(origin, 'deletionIntent', r.work_id, '设备删除操作 ' + op.phase);
           }
         }
-        for (const r of db
-          .prepare('SELECT * FROM local_masks WHERE local_id=? AND library_id=?')
-          .iterate(...params))
+        for (const r of iterate('SELECT * FROM local_masks WHERE local_id=? AND library_id=?', ...params))
           scope({ workId: r.work_id, kind: r.kind, sourceId: r.source_id }, '本机隐藏，需确认');
-        for (const r of db
-          .prepare(
-            'SELECT scope_key,table_name,record_key FROM held_records WHERE local_id=? AND library_id=?'
-          )
-          .iterate(...params))
+        for (const r of iterate(
+          'SELECT scope_key,table_name,record_key FROM held_records WHERE local_id=? AND library_id=?',
+          ...params
+        ))
           issue(origin, r.table_name, r.record_key, '设备删除待处理副本');
-      });
+      }, { signal, guard });
   }
   const nasIds = identities.filter((i) => i.source.startsWith('nas#')).map((i) => i.sourceId);
   if (
@@ -670,7 +666,9 @@ export async function reconcile(sources, uid,{guard=()=>{},signal=new AbortContr
     versions,
     restored,
     localCommands,
-    issue
+    issue,
+    signal,
+    guard
   });
   for (const marker of membershipMarkers) {
     const { table, key, origin, lineage, recordRevision } = marker;

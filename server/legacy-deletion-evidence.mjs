@@ -70,7 +70,9 @@ export async function pastMemberDeletes({
   versions,
   restored,
   localCommands,
-  issue
+  issue,
+  signal,
+  guard
 }) {
   const pending = markers.filter((m) => {
     const k = memberScopeKey(m);
@@ -89,7 +91,7 @@ export async function pastMemberDeletes({
     if (!affected.length) continue;
     const revisions = [...new Set(affected.map((m) => m.recordRevision))];
     const wanted = new Set(affected.map((m) => evidenceKey(memberScopeKey(m), m.recordRevision)));
-    await readCopy(source, source.database, (db) => {
+    await readCopy(source, source.database, (db, iterate) => {
       const revisionParam = JSON.stringify(revisions),
         hasKeys = hasTable(db, 'scope_receipt_keys');
       const hasCommits =
@@ -99,19 +101,17 @@ export async function pastMemberDeletes({
         own = affected.filter((m) => m.origin === origin.source);
       const commits = new Map();
       if (hasCommits)
-        for (const c of db
-          .prepare(
-            'SELECT revision,request,requestHash FROM commits WHERE revision IN (SELECT value FROM json_each(?))'
-          )
-          .iterate(revisionParam))
+        for (const c of iterate(
+          'SELECT revision,request,requestHash FROM commits WHERE revision IN (SELECT value FROM json_each(?))',
+          revisionParam
+        ))
           commits.set(c.revision, c);
       for (const marker of own) marker.commit = commits.get(marker.recordRevision);
       if (hasKeys) {
-        for (const row of db
-          .prepare(
-            "SELECT operation_id,device_id,request_hash,summary result FROM scope_receipt_keys WHERE json_extract(summary,'$.dataRevision') IN (SELECT value FROM json_each(?))"
-          )
-          .iterate(revisionParam))
+        for (const row of iterate(
+          "SELECT operation_id,device_id,request_hash,summary result FROM scope_receipt_keys WHERE json_extract(summary,'$.dataRevision') IN (SELECT value FROM json_each(?))",
+          revisionParam
+        ))
           receipts.set(row.operation_id, row);
       }
       if (hasTable(db, 'scope_receipts')) {
@@ -149,7 +149,7 @@ export async function pastMemberDeletes({
           result.set(key, list);
         }
       }
-    });
+    }, { signal, guard });
   }
   return result;
 }

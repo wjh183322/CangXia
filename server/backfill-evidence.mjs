@@ -316,7 +316,8 @@ async function legacyAsset(source, a, signal) {
   try {
     const file = child(source.directory, a.from.relative);
     if (a.kind === 'audio') await audioInfo(file, signal);
-    else if (a.kind === 'video') await verifyFormat({ file, size: a.size }, 'video/mp4', signal);
+    else if (a.kind === 'video')
+      await verifyFormat({ file, size: a.size }, 'video/mp4', signal, { measureVideo: true });
     else await imageFormat(file, a.size, signal);
   } catch (error) {
     signal.throwIfAborted();
@@ -547,7 +548,8 @@ export async function collectEvidence({ source, db, uid, sourceIds, guard, signa
     (w) =>
       !selected ||
       w.oldMemberships.some((m) => selected.has(m.sourceId)) ||
-      w.deletions.some((d) => selected.has(d.sourceId)) ||
+      w.currentMemberships.some((id) => selected.has(id)) ||
+      w.deletions.some((d) => d.scope === 'membership' && selected.has(d.sourceId)) ||
       w.history.some((h) => selected.has(h.sourceId))
   );
   const selectedWorkIds = selected && new Set(included.map((w) => w.id));
@@ -563,7 +565,10 @@ export async function collectEvidence({ source, db, uid, sourceIds, guard, signa
       const proof = await fileProof(file, signal);
       if (proof.sha256 !== r.sha256 || proof.size !== r.size) throw Error();
       if (r.kind === 'audio') await audioInfo(file, signal);
-      else if (r.kind !== 'metadata') await verifyFormat({ file, size: r.size }, r.mime, signal);
+      else if (r.kind !== 'metadata') {
+        if (r.kind === 'video' && r.mime !== 'video/mp4') throw Error();
+        await verifyFormat({ file, size: r.size }, r.mime, signal, { measureVideo: r.kind === 'video' });
+      }
       w.currentAssets.push({ key: r.key, kind: r.kind, size: r.size, sha256: r.sha256 });
     } catch {
       signal.throwIfAborted();

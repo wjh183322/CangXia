@@ -2,9 +2,17 @@ import { mergeReadOrder } from '../electron/read-history.mjs';
 
 // Reconstruct the same display overlays as CollectionReads.order, SyncState.order and AuthorSources.order.
 // Every SELECT is performed against the already verified private SQLite snapshot.
-export function readLegacyOrder(db, names, entry, issue) {
+export function readLegacyOrder(db, names, entry, issue, check = () => {}) {
   const has = (name) => names.includes(name);
-  const select = (table, sql, ...params) => (has(table) ? db.prepare(sql).all(...params) : []);
+  function select(table, sql, ...params) {
+    const rows = [];
+    if (has(table))
+      for (const row of db.prepare(sql).iterate(...params)) {
+        check();
+        rows.push(row);
+      }
+    return rows;
+  }
   const scopes = new Set(select('members', 'SELECT DISTINCT collection_id id FROM members').map((r) => r.id));
   const reads = select('collection_read_runs', 'SELECT id,body FROM collection_read_runs').map((r) =>
     JSON.parse(r.body)
@@ -81,8 +89,10 @@ export function readLegacyOrder(db, names, entry, issue) {
         position: pending.has(work_id) && !seen.has(work_id) ? null : i
       }));
     }
-    for (const r of effective)
+    for (const r of effective) {
+      check();
       entry('members', id + ':' + r.work_id, { collectionId: id, workId: r.work_id, rank: r.position });
+    }
   }
   const authors = new Set(
     [
@@ -107,12 +117,14 @@ export function readLegacyOrder(db, names, entry, issue) {
     const effective = scan.length
       ? mergeReadOrder(oldIds, newIds).map((work_id, position) => ({ work_id, position }))
       : base;
-    for (const r of effective)
+    for (const r of effective) {
+      check();
       entry('author_members', id + ':' + r.work_id, {
         authorId: id,
         workId: r.work_id,
         position: r.position,
         hidden: hidden.has(r.work_id)
       });
+    }
   }
 }

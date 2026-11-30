@@ -86,6 +86,31 @@ test('independent image counts must agree even when the shorter declared sequenc
     assert.match(r.media.reason, /张数|序号/);
   }
 });
+test('old and current original counts and media types govern the same preview', () => {
+  const album = (n) => ({ type: 'images', images: Array.from({ length: n }, (_, index) => ({ index })) });
+  const files = album(8).images.map(({ index }) => asset('image-' + index));
+  for (const [old, current] of [[album(5), album(8)], [album(8), album(5)]]) {
+    const r = row(work({ old, current, assets: files.slice(0, 5), oldTags: ['补充'] }));
+    assert.deepEqual(r.media.missingNumbers, [6, 7, 8]);
+    assert.equal(r.media.complete, false);
+    assert.equal(r.category, 'pending');
+    assert.equal(r.tags.category, 'pending');
+  }
+  for (const [old, current] of [[album(8), { type: 'video' }], [{ type: 'video' }, album(8)]]) {
+    const r = row(work({ old, current, assets: [...files, asset('video', 'video')] }));
+    assert.equal(r.media.complete, false);
+    assert.equal(r.category, 'pending');
+    assert.match(r.media.reason, /类型/);
+  }
+  const r = row(work({
+    old: { type: 'images' }, current: album(8),
+    assets: [{ ...files[7], status: 'missing' }], currentAssets: files, oldTags: ['补充']
+  }));
+  assert.equal(r.media.complete, true);
+  assert.deepEqual(r.media.missingNumbers, []);
+  assert.equal(r.media.files.find((f) => f.key === 'image-7').category, 'existing');
+  assert.equal(r.tags.category, 'eligible');
+});
 test('unavailability requires an affirmative result from a known work-level producer', () => {
   for (const reason of [
     '平台未提供删除标记',

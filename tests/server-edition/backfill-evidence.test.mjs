@@ -5,7 +5,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { openLibrary, connect, inspectLayout } from '../../server/library.mjs';
-import { sealSource, digest } from '../../server/rehearsal-files.mjs';
+import { sealSource, digest, readCopy } from '../../server/rehearsal-files.mjs';
+import { reconcile } from '../../server/legacy-rehearsal.mjs';
+import { classifyBackfill } from '../../server/backfill-preview.mjs';
 import { collectEvidence } from '../../server/backfill-evidence.mjs';
 
 const uid = '42',
@@ -314,4 +316,135 @@ test('NAS verifies actual format and index, including an independently stored pr
     ['20']
   );
   assert.equal(unrelatedReads, 0);
+});
+
+test('selected current collection membership includes old supplemental content and excludes unrelated records', async (t) => {
+  const { legacy, db, media, sealed } = setup(t, 'nas');
+  fs.mkdirSync(media);
+  const record = (k, id, b) =>
+    legacy.prepare('INSERT INTO records VALUES(?,?,?,1)').run(k, id, JSON.stringify(b));
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==',
+    'base64'
+  );
+  const sha = digest(png);
+  fs.writeFileSync(path.join(media, sha), png);
+  legacy.prepare('INSERT INTO objects VALUES(?,?)').run(sha, png.length);
+  record('works', '10', { ...work('10'), backupCover: { size: png.length, sha256: sha, file: '旧.png' } });
+  record('local_tags', '10', { tags: ['旧标签'] });
+  record('works', '20', work('20'));
+  const author = 'MS4wLjABabcdefgh';
+  record('author_members', author + ':20', { authorId: author, workId: '20', position: 0, hidden: false });
+  record('works', '30', null);
+  db.exec("INSERT INTO source_members VALUES('total','10',0,0),('folder:2','10',0,0),('folder:1','30',0,0)");
+  const video = fs.readFileSync(new URL('./fixtures/media-preview.mp4', import.meta.url));
+  fs.writeFileSync(path.join(path.dirname(db.location()), 'media', 'current.mp4'), video);
+  db.prepare('INSERT INTO media_files VALUES(?,?,?,?,?)').run('current', '10', 'current.mp4', video.length, digest(video));
+  db.prepare('INSERT INTO archive_assets VALUES(?,?,?,?,1)').run('current', 'video', 'video', 'video/mp4');
+  for (const sourceId of ['total', 'folder:2']) {
+    const evidence = await collectEvidence({ db, uid, source: await sealed(), sourceIds: [sourceId] });
+    assert.deepEqual(evidence.works.map((w) => w.id), ['10']);
+    const [r] = classifyBackfill(evidence).rows;
+    assert.deepEqual(r.tags.onlyOld, ['旧标签']);
+    assert.equal(r.tags.category, 'eligible');
+    assert.equal(r.media.files.find((f) => f.key === 'thumbnail').category, 'eligible');
+    assert.equal(r.media.files.find((f) => f.key === 'video').category, 'existing');
+  }
+});
+test('video evidence requires a dimensioned video track in both libraries', async (t) => {
+  const { legacy, db, media, collect } = setup(t, 'nas');
+  fs.mkdirSync(media);
+  const currentRoot = path.join(path.dirname(db.location()), 'media');
+  for (const [id, filename] of [['10', 'generic-audio.m4a'], ['20', 'media-preview.mp4']]) {
+    const bytes = fs.readFileSync(new URL('./fixtures/' + filename, import.meta.url));
+    const sha = digest(bytes);
+    fs.writeFileSync(path.join(media, sha), bytes);
+    fs.writeFileSync(path.join(currentRoot, filename), bytes);
+    legacy.prepare('INSERT INTO objects VALUES(?,?)').run(sha, bytes.length);
+    const record = (kind, value) =>
+      legacy.prepare('INSERT INTO records VALUES(?,?,?,1)').run(kind, id, JSON.stringify(value));
+    record('works', work(id));
+    record('downloads', {
+      home: { kind: 'collection', id: '__all__', folder: '总', workFolder: id },
+      requiredKeys: ['video'],
+      assets: [{ key: 'video', kind: 'video', file: '原.mp4', sha256: sha, size: bytes.length }]
+    });
+    db.prepare('INSERT INTO media_files VALUES(?,?,?,?,?)').run(id, id, filename, bytes.length, sha);
+    db.prepare('INSERT INTO archive_assets VALUES(?,?,?,?,1)').run(id, 'video', 'video', 'video/mp4');
+  }
+  const { works } = await collect();
+  const audio = works.find((w) => w.id === '10'), video = works.find((w) => w.id === '20');
+  assert.equal(audio.assets[0].status, 'invalid');
+  assert.equal(audio.currentAssets.length, 0);
+  assert.equal(audio.currentMediaIssues.length, 1);
+  assert.equal(video.assets[0].status, 'verified');
+  assert.equal(video.currentAssets[0].key, 'video');
+});
+
+test('the grant guard can interrupt an active private SQLite row scan', async (t) => {
+  const { legacy, sealed } = setup(t, 'nas');
+  const insert = legacy.prepare("INSERT INTO records VALUES('works',?,?,1)");
+  legacy.exec('BEGIN');
+  for (let i = 1; i <= 600; i++) insert.run(String(i), JSON.stringify(work(String(i))));
+  legacy.exec('COMMIT');
+  let seen = 0;
+  await assert.rejects(
+    reconcile([await sealed()], uid, {
+      onEvidence(row) { if (row.type === 'work') seen++; },
+      guard() { if (seen >= 3) throw Error('lost grant during rows'); }
+    }),
+    /lost grant during rows/
+  );
+  assert.ok(seen >= 3 && seen < 300, 'scan should stop before reading the entire table');
+});
+test('cancellation during private database hashing closes and removes scratch before reading SQLite', async (t) => {
+  const { sealed } = setup(t, 'nas'), source = await sealed();
+  const open = fs.promises.open.bind(fs.promises), cancel = new AbortController();
+  let scratch;
+  t.mock.method(fs.promises, 'open', async (file, ...args) => {
+    const handle = await open(file, ...args);
+    if (path.basename(file) === 'copy.sqlite') {
+      scratch = path.dirname(file);
+      const read = handle.createReadStream.bind(handle);
+      handle.createReadStream = (options) => {
+        const stream = read(options);
+        stream.once('data', () => cancel.abort(Error('cancelled hash')));
+        return stream;
+      };
+    }
+    return handle;
+  });
+  await assert.rejects(
+    readCopy(source, source.database, () => assert.fail('unexpected SQLite read'), { signal: cancel.signal }),
+    /abort|cancelled hash/i
+  );
+  assert.ok(scratch);
+  assert.equal(fs.existsSync(scratch), false);
+});
+test('an interrupted source database copy stops reading and discards the partial file', async (t) => {
+  const { legacy, sealed } = setup(t, 'nas');
+  legacy.exec('CREATE TABLE padding(bytes); INSERT INTO padding VALUES(zeroblob(1048576))');
+  const source = await sealed(), cancel = new AbortController();
+  const read = fs.createReadStream.bind(fs);
+  const write = fs.createWriteStream.bind(fs);
+  let bytes = 0, scratch;
+  t.mock.method(fs, 'createReadStream', (file, options) => {
+    const stream = read(file, options);
+    stream.on('data', (chunk) => {
+      bytes += chunk.length;
+      cancel.abort();
+    });
+    return stream;
+  });
+  t.mock.method(fs, 'createWriteStream', (file, options) => {
+    scratch = path.dirname(file);
+    return write(file, options);
+  });
+  await assert.rejects(
+    readCopy(source, source.database, () => assert.fail('unexpected SQLite read'), { signal: cancel.signal }),
+    /abort/i
+  );
+  assert.ok(bytes > 0 && bytes < 1048576);
+  assert.ok(scratch);
+  assert.equal(fs.existsSync(scratch), false);
 });
