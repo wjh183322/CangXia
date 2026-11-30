@@ -4,6 +4,7 @@ import {registerCatalogueHandlers} from './server-ipc.mjs';
 import {registerMaintenanceHandlers} from './server-maintenance.mjs';
 import { app, BrowserWindow, protocol, ipcMain, powerMonitor, safeStorage, screen,shell,dialog } from 'electron';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -114,9 +115,30 @@ async function publishSourceState(win) {
 function workspaceState(data, win) {
   return { ...data, sourceRecovering: win.sourceRecovering, flatQueue: media.queue.state(), mediaCache: media.cache.summary() };
 }
+async function recoverWorkspaceSource(win, epoch) {
+  const current = () => workspace === win && alive(win) && client.epoch === epoch && win.sourceRecovering;
+  try {
+    try {
+      await client.call('identity/recover', {});
+    } catch (error) {
+      if (!current() || !['SOURCE_READ_FAILED', 'SOURCE_TIMEOUT', 'SOURCE_UPSTREAM_UNAVAILABLE'].includes(error.code))
+        throw error;
+      await delay(750);
+      if (current()) await client.call('identity/recover', {});
+    }
+  } catch (error) {
+    if (current()) win.webContents.send('cangxia:notice', error.message);
+  } finally {
+    if (current()) {
+      win.sourceRecovering = false;
+      await publishSourceState(win).catch(() => {});
+    }
+  }
+}
 function ipc(name, access, action) {
   ipcMain.handle('cangxia:' + name, async (event, ...args) => {
     const win = workspace;
+    let interruptedRecovery = false;
     try {
       const onGate = from(event, gate),
         onWorkspace = from(event, workspace);
@@ -125,6 +147,10 @@ function ipc(name, access, action) {
         throw Error('当前窗口无使用权。');
       if (onWorkspace||onVerification) client.assert();
       const epoch=client.epoch;
+      if (onWorkspace && win.sourceRecovering && ['startQrLogin', 'finishLogin', 'cancelQrLogin', 'logout'].includes(name)) {
+        win.sourceRecovering = false;
+        interruptedRecovery = true;
+      }
       let data=await action(...args);
       if((onWorkspace||onVerification) && name!=='serverRelease')client.assert(epoch);
       if(onWorkspace && name==='listWorks')data={...data,items:data.items.map(w=>attachMedia(w,client.grant.libraryId))};
@@ -138,6 +164,8 @@ function ipc(name, access, action) {
         await publishSourceState(win).catch(() => {});
       }
       return { ok: false, error: error.message };
+    } finally {
+      if (interruptedRecovery) await publishSourceState(win).catch(() => {});
     }
   });
 }
@@ -304,12 +332,7 @@ app
     ipc('startupReady', 'workspace', () => {
       const win = workspace;
       if (win.sourceRecovering && !win.sourceRecovery)
-        win.sourceRecovery = client.call('identity/recover', {}).catch(error => {
-          if (workspace === win) win.webContents.send('cangxia:notice', error.message);
-        }).finally(async () => {
-          win.sourceRecovering = false;
-          await publishSourceState(win).catch(() => {});
-        });
+        win.sourceRecovery = recoverWorkspaceSource(win, client.epoch);
       win.show();
       gate.hide();
       return { ready: true };

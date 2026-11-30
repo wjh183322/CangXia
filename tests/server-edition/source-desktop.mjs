@@ -131,22 +131,42 @@ app.whenReady().then(async () => {
       console.log('SOURCE_DESKTOP_VERIFIED');
       return app.exit(0);
     }
-    scenario('hold-recovery');
-    void js(win, 'window.cangxia.serverRelease()').catch(() => {});
-    await waitFor(() => win.isDestroyed() && gate.isVisible());
-    const nextEpoch = await js(gate, 'window.cangxia.serverSession().then(s=>s.epoch)');
-    await js(gate, `window.cangxia.serverConnect(${JSON.stringify(config)},${nextEpoch})`);
-    win = await waitFor(() => BrowserWindow.getAllWindows().find(w => w !== gate && w.isVisible()));
+    async function reconnect(phase) {
+      scenario(phase);
+      void js(win, 'window.cangxia.serverRelease()').catch(() => {});
+      await waitFor(() => win.isDestroyed() && gate.isVisible());
+      const nextEpoch = await js(gate, 'window.cangxia.serverSession().then(s=>s.epoch)');
+      await js(gate, `window.cangxia.serverConnect(${JSON.stringify(config)},${nextEpoch})`);
+      win = await waitFor(() => BrowserWindow.getAllWindows().find(w => w !== gate && w.isVisible()));
+    }
+    const recoveries = phase => fs.readFileSync(path.join(root,'recoveries'),'utf8').split('\n').filter(row => row === phase).length;
+    await reconnect('hold-recovery');
     assert.equal(await js(win, "document.querySelector('.account-button').disabled"), true);
     assert.match(await js(win, "document.querySelector('.account-button').textContent"), /核验/);
     assert.equal(await js(win, "window.cangxia.state().then(s=>s.account)"), null);
+    await waitFor(() => fs.existsSync(path.join(root, 'hold-recovery-entered')));
     scenario('restored-directory');
     await waitFor(() => js(win, "document.querySelector('.account-button').textContent.includes('样本')"));
     assert.equal(await js(win, "window.cangxia.sync({discoverOnly:true}).then(s=>s.collector.connected, e=>e.message)"), true);
     assert.equal(hits('restored-directory','collects/list/').length, 1);
+    assert.equal(recoveries('restored-directory'), 1);
     scenario('reject-directory');
     assert.match(await js(win, "window.cangxia.sync({discoverOnly:true}).then(()=>'', e=>e.message)"), /拒绝/);
     await waitFor(() => js(win, "document.querySelector('.account-button').textContent.includes('连接抖音账号')"));
+    await reconnect('refused-recovery');
+    await waitFor(() => js(win, "!!document.querySelector('.account-button:not(:disabled)')"));
+    assert.equal(recoveries('refused-recovery'), 1);
+    assert.equal(await js(win, "window.cangxia.state().then(s=>s.account)"), null);
+    await reconnect('repeat-recovery');
+    await waitFor(() => js(win, "!!document.querySelector('.account-button:not(:disabled)')"));
+    assert.equal(recoveries('repeat-recovery'), 2);
+    await reconnect('cancel-recovery');
+    await waitFor(() => fs.existsSync(path.join(root, 'cancel-recovery-entered')));
+    await js(win, "window.fixtureLogout = window.cangxia.logout(); true");
+    await waitFor(() => fs.existsSync(path.join(root, 'logout-entered')));
+    scenario('after-cancel');
+    assert.equal(await js(win, "window.fixtureLogout.then(s=>s.account)"), null);
+    const callsAfterLogout = fs.readFileSync(path.join(root, 'recoveries'), 'utf8');
     scenario('confirm');
     await js(win, "document.querySelector('.account-button').click()");
     await waitFor(() => js(win, "document.querySelector('.account-button').textContent.includes('样本')"));
@@ -364,6 +384,7 @@ app.whenReady().then(async () => {
     powerMonitor.emit('resume');
     await waitFor(() => win.isDestroyed() && gate.isVisible());
     assert.equal(await js(gate, '!!document.querySelector(".qr-image-box img")'), false);
+    assert.equal(fs.readFileSync(path.join(root, 'recoveries'), 'utf8'), callsAfterLogout);
     console.log('SOURCE_DESKTOP_VERIFIED');
     app.exit(0);
   } catch (e) {

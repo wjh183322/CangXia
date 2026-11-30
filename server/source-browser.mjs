@@ -306,7 +306,7 @@ export function createSourceBrowser({ library, root, openProvider = openOfficial
       // A failed transport never authorizes this read. The next explicit read
       // checks both the session key and UID again before requesting any data.
       const cancelled = stop.aborted && e === stop.reason;
-      if (!cancelled && !['SOURCE_RATE_LIMITED', 'SOURCE_READ_FAILED', 'SOURCE_TIMEOUT'].includes(e.code))
+      if (!cancelled && !['SOURCE_RATE_LIMITED', 'SOURCE_READ_FAILED', 'SOURCE_TIMEOUT', 'SOURCE_UPSTREAM_UNAVAILABLE'].includes(e.code))
         current.identity = null;
       throw e;
     }
