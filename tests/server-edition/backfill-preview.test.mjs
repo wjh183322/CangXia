@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { classifyBackfill } from '../../server/backfill-preview.mjs';
+import { detailSourceState, filteredSourceState } from '../../shared/source-state.mjs';
 
 const at = '2026-04-01T00:00:00Z';
 const verified = (state) => ({
@@ -62,6 +63,97 @@ function preview(w = work(), sources = [source()], extra = {}) {
   });
 }
 const row = (...args) => preview(...args).rows[0];
+
+test('independent image counts must agree even when the shorter declared sequence is complete', () => {
+  const keys = Array.from({ length: 8 }, (_, i) => 'image-' + i);
+  for (const [declared, images, required] of [
+    [5, 8, 8],
+    [5, 0, 8],
+    [5, 8, 0],
+    [undefined, 8, 5]
+  ]) {
+    const old = {
+      type: 'images',
+      mediaQuality: { identities: { imageCount: declared } },
+      images: keys.slice(0, images).map((_, index) => ({ index }))
+    };
+    const r = row(
+      work({ old, requiredKeys: keys.slice(0, required), assets: keys.slice(0, 5).map((k) => asset(k)) })
+    );
+    assert.equal(r.category, 'pending');
+    assert.equal(r.media.complete, false);
+    assert.deepEqual(r.media.missingNumbers, [6, 7, 8]);
+    assert.match(r.media.reason, /张数|序号/);
+  }
+});
+test('unavailability requires an affirmative result from a known work-level producer', () => {
+  for (const reason of [
+    '平台未提供删除标记',
+    '并非作品已删除',
+    '无法排除原作品不可访问',
+    '平台返回明确的作品删除标记（模拟提示）',
+    '后台维护中，无法观看'
+  ]) {
+    const r = row(work({ old: { type: 'video', sourceStatus: { ...verified('unavailable'), reason } } }));
+    assert.equal(r.category, 'pending', reason);
+    assert.equal(r.sourceState.state, 'unknown', reason);
+  }
+  const detail = detailSourceState({ aweme_id: '2', is_delete: 1 }, '2');
+  const filtered = filteredSourceState(
+    {
+      status_code: 0,
+      aweme_detail: null,
+      filter_detail: { aweme_id: '2', filter_reason: 'status_audit_self_see' }
+    },
+    '2'
+  );
+  for (const verdict of [detail, filtered]) {
+    assert.equal(
+      row(work({ old: { type: 'video', sourceStatus: { ...verdict, method: 'platform', checkedAt: at } } }))
+        .category,
+      'skipped'
+    );
+    assert.equal(
+      row(work({ old: { type: 'video', sourceStatus: { ...verdict, method: 'unknown', checkedAt: at } } }))
+        .category,
+      'pending'
+    );
+  }
+});
+test('report projections withhold credential aliases and private keys in free text and legacy identifiers', () => {
+  for (const leak of [
+    'session.id:LEAK',
+    'access.key.id=LEAK',
+    '凭据：LEAK',
+    '-----BEGIN OPENSSH PRIVATE KEY-----\nLEAK\n-----END OPENSSH PRIVATE KEY-----'
+  ]) {
+    const r = preview(
+      work({ old: { type: 'video', name: leak }, oldTags: [leak], mediaIssues: [leak] }),
+      [source(undefined, { name: leak })],
+      { historySummaries: [{ sourceId: 'total', runId: leak, started: at, summary: {} }] }
+    );
+    assert.doesNotMatch(JSON.stringify(r), /LEAK/);
+  }
+});
+test('global protections cannot bring an unrelated author, unrequested folder or orphan into a collection report', () => {
+  const receipt = { scope: 'files', origin: 'old', reason: '已移除文件' };
+  for (const oldMemberships of [
+    [],
+    [{ sourceId: 'author:7', position: 0 }],
+    [{ sourceId: 'folder:8', position: 0 }]
+  ]) {
+    const w = work({ oldMemberships, currentMemberships: ['author:9'], deletions: [receipt] });
+    assert.equal(preview(w).rows.length, 0);
+    assert.equal(preview({ ...w, currentMemberships: ['total'] }).rows.length, 1);
+    assert.equal(
+      preview({
+        ...w,
+        deletions: [receipt, { scope: 'membership', sourceId: 'total', origin: 'old', reason: '移除归属' }]
+      }).rows.length,
+      1
+    );
+  }
+});
 
 test('consecutive missing works share a two-sided gap in old order; other sources are independent', () => {
   const oldOrder = ['1', '2', '5', '3'];

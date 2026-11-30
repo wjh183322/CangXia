@@ -5,10 +5,13 @@ const assetKey = (id) =>
   /^(?:video|image-\d{1,6}|cover(?:-hd(?:-[a-f0-9]{16})?)?|thumbnail|audio|metadata)$/.test(id);
 const unique = (items) => [...new Set(items)];
 const totals = () => ({ eligible: 0, pending: 0, skipped: 0, existing: 0 });
+const credential =
+  /(?:cookie|authorization|password|passwd|token(?:default)?|secret(?:[. _-]?key)?|session(?:[. _-]?id(?:[. _-]?ss)?|[. _-]?key)?|sid[. _-]?(?:tt|guard)|uid[. _-]?tt(?:[. _-]?ss)?|(?:api|access|private|auth)[. _-]?key(?:[. _-]?id)?|jwt|credentials?|凭据|令牌|口令|密码)["']?\s*[:=：]/i;
 function display(value) {
   if (typeof value !== 'string') return '';
   if (
-    /(?:\w+:\/\/|\b(?:file:|www\.)|[a-z]:[\\/]|\\|(?<!\d)\/|\/(?!\d)|\b(?:bearer|basic)\s+\S+|(?:cookie|authorization|password|passwd|token(?:default)?|secret(?:[_ -]?key)?|session(?:[_ -]?id(?:[_ -]?ss)?|[_ -]?key)?|sid[_ -]?(?:tt|guard)|uid[_ -]?tt(?:[_ -]?ss)?|(?:api|access|private|auth)[_ -]?key(?:[_ -]?id)?|jwt|credentials?|令牌|口令|密码)["']?\s*[:=：])/i.test(
+    credential.test(value) ||
+    /(?:\w+:\/\/|\b(?:file:|www\.)|[a-z]:[\\/]|\\|(?<!\d)\/|\/(?!\d)|\b(?:bearer|basic)\s+\S+|-----\s*(?:BEGIN|END)\s+[^-]*?PRIVATE KEY\s*-----)/i.test(
       value
     )
   )
@@ -23,7 +26,8 @@ const timestamp = (v) =>
         Number.isFinite(Date.parse(v))
       ? v
       : null;
-const ident = (v) => (typeof v === 'string' && /^[a-zA-Z0-9_.:-]{1,160}$/.test(v) ? v : null);
+const ident = (v) =>
+  typeof v === 'string' && /^[a-zA-Z0-9_.:-]{1,160}$/.test(v) && !credential.test(v) ? v : null;
 const rank = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
 const positions = (ids) => new Map(ids.map((id, i) => [id, i]));
 
@@ -86,6 +90,21 @@ function membership(id, m, present, removed, source) {
   return decide('eligible', '前后共同参照在完整读取和当前可见顺序中都相邻');
 }
 
+// Match affirmative verdicts recorded by the work detail parser. A diagnostic
+// that merely discusses a deletion marker is not a verdict.
+function confirmsUnavailable(method, reason) {
+  if (method !== 'platform' && method !== 'api') return false;
+  return (
+    reason === '平台返回明确的作品删除标记' ||
+    /^原作品当前不可访问，平台未提供(?:具体原因|作品详情)$/.test(reason) ||
+    /^(?:平台明确提示|平台提示：)?(?:作品|视频)(?:已(?:被)?删除|不存在|已下架)(?:（代码 \d+）)?[。！!]?$/.test(
+      reason
+    ) ||
+    /^(?:隐私限制，当前账号无法查看此作品。平台提示：由于对方隐私设置[，,]\s*无法查看|权限限制或已删除，当前无法观看。平台提示：因作品权限或已被删除[，,]\s*无法观看)(?:[，,]\s*去看看其他作品吧)?[。！!]?$/.test(
+      reason
+    )
+  );
+}
 function originalState(w) {
   const facts = [];
   for (const [origin, body] of [
@@ -110,8 +129,6 @@ function originalState(w) {
         !/登录|验证码|限流|频繁|超时|连接失败|请求失败|访问失败|重试|未再返回|未再出现|未读到|未返回对应|缺席|无法确认|不能确认|无法判定|不确定|疑似|可能|rate.?limit|captcha|timeout|login|network/i.test(
           reason
         );
-      const confirmsUnavailable =
-        /删除|下架|作品不存在|视频不存在|原作[^，。]*失效|不可访问|无法观看|隐私限制/.test(reason);
       facts.push({
         origin,
         field,
@@ -119,7 +136,9 @@ function originalState(w) {
         method,
         reason,
         state:
-          trusted && (record.state === 'available' || (record.state === 'unavailable' && confirmsUnavailable))
+          trusted &&
+          (record.state === 'available' ||
+            (record.state === 'unavailable' && confirmsUnavailable(method, reason)))
             ? record.state
             : 'unknown'
       });
@@ -155,22 +174,40 @@ function originalState(w) {
   return { state: states.length === 1 ? states[0] : 'unknown', conflict: states.length > 1, evidence: facts };
 }
 
-function imageCount(body, required) {
+function expectedImages(body, required) {
   const declared = body?.mediaQuality?.identities?.imageCount;
-  if (declared !== undefined)
-    return Number.isSafeInteger(declared) && declared > 0 && declared <= 10000 ? declared : null;
-  const indices =
-    Array.isArray(body?.images) && body.images.length
-      ? body.images.map((im, i) => im?.index ?? i)
-      : required.filter((k) => k.startsWith('image-')).map((k) => Number(k.slice(6)));
-  if (
-    !indices.length ||
-    indices.length > 10000 ||
-    new Set(indices).size !== indices.length ||
-    indices.some((i) => !Number.isSafeInteger(i) || i < 0 || i >= indices.length)
-  )
-    return null;
-  return indices.length;
+  const counts = new Map(),
+    indices = new Set();
+  let invalid = false;
+  if (declared !== undefined) {
+    if (Number.isSafeInteger(declared) && declared > 0 && declared <= 10000) {
+      counts.set('作品登记', declared);
+      for (let i = 0; i < declared; i++) indices.add(i);
+    } else invalid = true;
+  }
+  const manifest = required.filter((k) => k.startsWith('image-')).map((k) => Number(k.slice(6)));
+  for (const [label, list] of [
+    ['原图列表', Array.isArray(body?.images) ? body.images.map((im, i) => im?.index ?? i) : []],
+    ['必需文件清单', manifest]
+  ]) {
+    if (!list.length) continue;
+    counts.set(label, list.length);
+    const seen = new Set();
+    for (const i of list) {
+      if (!Number.isSafeInteger(i) || i < 0 || i >= 10000) {
+        invalid = true;
+        continue;
+      }
+      if (i >= list.length || seen.has(i)) invalid = true;
+      seen.add(i);
+      indices.add(i);
+    }
+  }
+  return {
+    keys: [...indices].sort((a, b) => a - b).map((i) => 'image-' + i),
+    conflict: invalid || new Set(counts.values()).size > 1,
+    counts
+  };
 }
 function inspectMedia(w, sourceState) {
   const required = unique(w.requiredKeys.filter(assetKey)),
@@ -239,28 +276,26 @@ function inspectMedia(w, sourceState) {
   }
   const body = w.old ?? w.current,
     images = body?.type === 'images';
-  const count = images ? imageCount(body, required) : null;
-  const expected = images
-    ? count === null
-      ? []
-      : Array.from({ length: count }, (_, i) => 'image-' + i)
-    : body?.type === 'video'
-      ? ['video']
-      : [];
+  const album = images ? expectedImages(body, required) : null;
+  if (album?.conflict) {
+    const counts = [...album.counts].map(([label, n]) => label + ' ' + n + ' 张').join('、');
+    issues.push('原图张数或序号的登记证据不一致' + (counts ? '（' + counts + '）' : ''));
+  }
+  const expected = album?.keys ?? (body?.type === 'video' ? ['video'] : []);
+  const expectedKeys = new Set(expected);
   const missing = expected.filter((k) => !verifiedKeys.has(k));
   const originals = [...verifiedKeys].filter((k) => /^image-\d+$/.test(k));
   const availableNumbers = originals.map((k) => Number(k.slice(6)) + 1).sort((a, b) => a - b);
   const missingNumbers = missing.filter((k) => k.startsWith('image-')).map((k) => Number(k.slice(6)) + 1);
   const hasMedia = [...verifiedKeys].some((k) => k !== 'metadata');
   const claimed = required.some((k) => k !== 'metadata') || [...old.keys()].some((k) => k !== 'metadata');
-  const complete = expected.length > 0 && !missing.length;
+  const complete = !album?.conflict && expected.length > 0 && !missing.length;
   if (
     (images && verifiedKeys.has('video')) ||
     (!images && originals.length) ||
-    (count && availableNumbers.some((n) => n > count))
+    (images && expected.length && originals.some((k) => !expectedKeys.has(k)))
   )
     issues.push('归档的主体资源与作品的类型或预期序号不符');
-  const expectedKeys = new Set(expected);
   if (
     complete &&
     files.some((f) => f.category === 'skipped' && !f.current.length && expectedKeys.has(f.key)) &&
@@ -281,7 +316,7 @@ function inspectMedia(w, sourceState) {
     reason = '原作可访问，旧库仅有读取记录';
   else {
     disposition = 'pending';
-    if (images && count === null && (claimed || hasMedia)) reason = '图文的预期原图张数未知';
+    if (images && !expected.length && (claimed || hasMedia)) reason = '图文的预期原图张数未知';
     else if (hasMedia && !originals.length && !verifiedKeys.has('video'))
       reason = '仅有辅助媒体，缺少可核实的主体';
     else if (missingNumbers.length && originals.length)
@@ -378,8 +413,14 @@ function classify(w, scope) {
       ...(rank(d.revision) !== null ? { revision: d.revision } : {})
     }));
   const history = compareHistory(w, scope);
-  // Collection backfill includes orphaned facts for review. An author-only record has a known, unrelated owner.
-  if (!oldMemberships.length && !history.length && !deletions.length && w.oldMemberships.length) return null;
+  // A global file, tag or work protection cannot establish collection ownership.
+  if (
+    !oldMemberships.length &&
+    !history.length &&
+    !currentMemberships.some((id) => scope.has(id)) &&
+    !deletions.some((d) => d.scope === 'membership' && scope.has(d.sourceId))
+  )
+    return null;
   const old = new Map(oldMemberships.map((m) => [m.sourceId, m])),
     present = new Set(currentMemberships);
   const removed = new Set(deletions.filter((d) => d.scope === 'membership').map((d) => d.sourceId));
