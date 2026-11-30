@@ -18,21 +18,21 @@
 
 ### 1．建立有出处的比较输入
 
-- [ ] 新增 `tests/server-edition/backfill-evidence.test.mjs`。构造同账号两个夹，其中一个有早先完整作业及较新 100 条样本，另一个只执行检查新增。断言前者选早先完整作业，后者标为证据不足。增加续读到末页、仅基线未实际读到、历史摘要缺逐件明细、错误账号和不可读媒体目录用例。
-- [ ] 运行 `node --test tests/server-edition/backfill-evidence.test.mjs` 确认缺失的入口，再在 `server/backfill-evidence.mjs` 实现 `collectEvidence({source, db, uid, sourceIds, signal})`。复用 `server/rehearsal-files.mjs` 的封存、一致副本及路径校验和 `server/legacy-rehearsal.mjs` 的旧格式解读；必要时提取只读转换函数。当前库使用同一只读事务或一致快照。逐来源连接 read_steps、read_batches、source_read_runs、source_read_items，核对起点、终止结果与作业身份，仅把 observed 非空项当作该轮确实观察到的作品。样本、命中旧记录提前结束、异常缩减及未完成作业分别留原因。输出证据时间、来源顺序、当前可见顺序、删除标记、文件与历史覆盖情况。
-- [ ] 重跑上述用例，验证读取前后旧库封存摘要及服务库逻辑指纹一致，提交本任务。
+- [x] 新增 `tests/server-edition/backfill-evidence.test.mjs`。构造同账号两个夹，其中一个有早先完整作业及较新 100 条样本，另一个只执行检查新增。断言前者选早先完整作业，后者标为证据不足。增加续读到末页、仅基线未实际读到、历史摘要缺逐件明细、错误账号和不可读媒体目录用例。
+- [x] 运行 `node --test tests/server-edition/backfill-evidence.test.mjs` 确认缺失的入口，再在 `server/backfill-evidence.mjs` 实现 `collectEvidence({source, db, uid, sourceIds, signal})`。复用 `server/rehearsal-files.mjs` 的封存、一致副本及路径校验和 `server/legacy-rehearsal.mjs` 的旧格式解读；必要时提取只读转换函数。当前库使用同一只读事务或一致快照。逐来源连接 read_steps、read_batches、source_read_runs、source_read_items，核对起点、终止结果与作业身份，仅把 observed 非空项当作该轮确实观察到的作品。样本、命中旧记录提前结束、异常缩减及未完成作业分别留原因。输出证据时间、来源顺序、当前可见顺序、删除标记、文件与历史覆盖情况。
+- [x] 重跑上述用例，验证读取前后旧库封存摘要及服务库逻辑指纹一致，提交本任务。
 
 ### 2．将差异转为可审阅条目
 
-- [ ] 新增 `tests/server-edition/backfill-preview.test.mjs`。断言 A/B/C 对 X/A/C 推荐在 A 与 C 间插入 B；当前库中 A 与 C 间已有 H、参照倒序、仅剩单侧参照或无共同作品时，该来源待定。同件在另一个夹单独计算。
-- [ ] 实现 `classifyBackfill(evidence)` 于 `server/backfill-preview.mjs`。输出稳定条目标识、可补入/待定/跳过/已有、理由、旧新归属、相邻作品、建议位置、原作状态证据、预期与实存资源、旧读取时间和出处。整件待定优先于局部归属建议；位置歧义只约束相应来源。
-- [ ] 用测试固定分流：5/8 张列出具体缺号；失效仅余封面、缩略图或配乐均整件待定；确证失效且可读归档中无媒体才跳过；不可读、校验失败、加密未识别或仅本轮缺席不能判死。相同资源身份与哈希去重，已存在作品的独有媒体、归属、历史及标签差异可展开，人工删除决定单列。Windows 旧日志保留能证明的逐件事实；NAS 只有摘要时按摘要展示。运行 `node --test tests/server-edition/backfill-preview.test.mjs` 验证并提交。
+- [x] 新增 `tests/server-edition/backfill-preview.test.mjs`。断言 A/B/C 对 X/A/C 推荐在 A 与 C 间插入 B；当前库中 A 与 C 间已有 H、参照倒序、仅剩单侧参照或无共同作品时，该来源待定。同件在另一个夹单独计算。
+- [x] 实现 `classifyBackfill(evidence)` 于 `server/backfill-preview.mjs`。输出稳定条目标识、可补入/待定/跳过/已有、理由、旧新归属、相邻作品、建议位置、原作状态证据、预期与实存资源、旧读取时间和出处。整件待定优先于局部归属建议；位置歧义只约束相应来源。
+- [x] 用测试固定分流：5/8 张列出具体缺号；失效仅余封面、缩略图或配乐均整件待定；确证失效且可读归档中无媒体才跳过；不可读、校验失败、加密未识别或仅本轮缺席不能判死。相同资源身份与哈希去重，已存在作品的独有媒体、归属、历史及标签差异可展开，人工删除决定单列。Windows 旧日志保留能证明的逐件事实；NAS 只有摘要时按摘要展示。运行 `node --test tests/server-edition/backfill-preview.test.mjs` 验证并提交。
 
 ### 3．在客户端交付报告，停下供用户查看
 
-- [ ] 扩展 `server/rehearsal-service.mjs` 的既有鉴权 worker 与分页报告接口，新增只读操作 `backfill-preview`。请求只接收已登记来源名和来源范围，输出 reportId、封存清单摘要、目标库 UUID、证据作业、分类计数及分页条目。沿用现有 `serverRehearsal` IPC；在 `src/backup-ui.jsx` 的数据管理区接入预览，明细按需要拆到 `src/backfill-ui.jsx`。
-- [ ] 在 `tests/server-edition/backfill-report.test.mjs` 及 Windows 桌面夹具验证生成、翻页、查看原作品、关闭、重开、取消、重试与失去使用权。对比前后业务表、媒体目录及读取任务；确认选择初始为空、没有复制媒体、没有新增作业。报告展示每个来源的覆盖情况；一夹证据不足仍可看其余来源。
-- [ ] 在隔离库走完 Windows → NAS 正常入口，提交已验收的报告版本。**用户拿到真实报告后，停在这里。即使全部条目都被列为可补入，也不会自动继续。**
+- [x] 扩展 `server/rehearsal-service.mjs` 的既有鉴权 worker 与分页报告接口，新增只读操作 `backfill-preview`。请求只接收已登记来源名和来源范围，输出 reportId、封存清单摘要、目标库 UUID、证据作业、分类计数及分页条目。沿用现有 `serverRehearsal` IPC；在 `src/backup-ui.jsx` 的数据管理区接入预览，明细按需要拆到 `src/backfill-ui.jsx`。
+- [x] 在 `tests/server-edition/backfill-report.test.mjs` 及 Windows 桌面夹具验证生成、翻页、查看原作品、关闭、重开、取消、重试与失去使用权。对比前后业务表、媒体目录及读取任务；确认选择初始为空、没有复制媒体、没有新增作业。报告展示每个来源的覆盖情况；一夹证据不足仍可看其余来源。
+- [x] 在隔离库走完 Windows → NAS 正常入口，提交已验收的报告版本。**用户拿到真实报告后，停在这里。即使全部条目都被列为可补入，也不会自动继续。**
 
 ## 阶段二　用户选择后才允许补入与二读
 
