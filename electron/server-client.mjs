@@ -381,9 +381,17 @@ export class ServerClient {
       throw error;
     }
   }
-  async renew() {
-    const start = this.now(),
-      epoch = this.epoch;
+  renew() {
+    const epoch = this.epoch;
+    if (this.renewal?.epoch === epoch) return this.renewal.promise;
+    const promise = this.renewCurrent(epoch).finally(() => {
+      if (this.renewal?.epoch === epoch) this.renewal = null;
+    });
+    this.renewal = { epoch, promise };
+    return promise;
+  }
+  async renewCurrent(epoch) {
+    const start = this.now();
     try {
       const grant = await this.call('renew', {});
       this.assert(epoch);

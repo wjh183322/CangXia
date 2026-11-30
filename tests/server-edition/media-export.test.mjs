@@ -200,6 +200,122 @@ async function fixture(t, { audioBytes = music, readDetail, removalHook, interce
     }
   };
 }
+function interceptRequests(server, intercept) {
+  const [serve] = server.listeners('request');
+  server.removeListener('request', serve);
+  server.on('request', (req, res) => {
+    if (!intercept(req, res)) return serve(req, res);
+  });
+}
+test('media socket resets fail concurrent GET and cached HEAD locally when the pinned lease renews', async t => {
+  const { client, manager, server, connect } = await fixture(t);
+  await connect();
+  const epoch = client.epoch;
+  const detail = await client.query('work-detail', { id: '41' });
+  const read = item => manager.protocol(new Request(mediaURL(client.grant.libraryId, item)), epoch);
+  const cover = detail.media.find(item => item.key === 'cover');
+  const video = detail.media.find(item => item.key === 'video');
+  assert.deepEqual(Buffer.from(await (await read(cover)).arrayBuffer()), png);
+  let interrupt = true, renewals = 0;
+  const media = [];
+  interceptRequests(server, req => {
+    if (req.url === '/v1/renew') renewals++;
+    if (!interrupt || !req.url.startsWith('/v1/media?')) return false;
+    media.push(req);
+    if (media.length === 2) {
+      interrupt = false;
+      for (const request of media) request.socket.destroy();
+    }
+    return true;
+  });
+  const failed = await Promise.all([read(cover), read(video)]);
+  assert.deepEqual(media.map(req => req.method).sort(), ['GET', 'HEAD']);
+  assert.equal(client.state().owned, true, client.state().reason);
+  assert.equal(client.epoch, epoch);
+  assert.equal(renewals, 1);
+  for (const res of failed) {
+    assert.equal(res.status, 502);
+    assert.equal(res.body, null);
+  }
+  assert.deepEqual(Buffer.from(await (await read(cover)).arrayBuffer()), png);
+  assert.deepEqual(Buffer.from(await (await read(video)).arrayBuffer()), mp4);
+});
+test('loss of both media and lease connections locks the library', async t => {
+  const { client, manager, server, connect } = await fixture(t);
+  await connect();
+  const work = await client.query('work-detail', { id: '41' });
+  const scope = client.signal();
+  let renewals = 0;
+  interceptRequests(server, req => {
+    if (req.url === '/v1/renew') renewals++;
+    req.socket.destroy();
+    return true;
+  });
+  const failed = await manager.protocol(new Request(mediaURL(client.grant.libraryId, work.mediaCover)), client.epoch);
+  assert.equal(failed.ok, false);
+  assert.equal(scope.aborted, true);
+  assert.equal(client.state().owned, false);
+  assert.equal(renewals, 1);
+});
+test('media cancellation preserves ownership and pin or access rejections lock immediately', async t => {
+  for (const outcome of ['cancel', 'changed pin', 401, 403, 426]) {
+    await t.test(String(outcome), async t => {
+      const { client, manager, server, connect } = await fixture(t);
+      await connect();
+      const work = await client.query('work-detail', { id: '41' });
+      const controller = new AbortController();
+      let connections = 0;
+      server.on('connection', () => connections++);
+      interceptRequests(server, (req, res) => {
+        if (!req.url.startsWith('/v1/media?')) return false;
+        if (outcome === 'cancel') controller.abort();
+        else res.writeHead(typeof outcome === 'number' ? outcome : 200).end();
+        return true;
+      });
+      if (outcome === 'changed pin') client.config.fingerprint = '00'.repeat(32);
+      const request = new Request(mediaURL(client.grant.libraryId, work.mediaCover), { signal: controller.signal });
+      assert.equal((await manager.protocol(request, client.epoch)).ok, false);
+      assert.equal(client.state().owned, outcome === 'cancel');
+      assert.equal(connections, 1, 'no control probe after cancellation or definitive rejection');
+    });
+  }
+});
+test('an old media failure cannot share a renewal with or lock the next owner', { timeout: 10000 }, async t => {
+  const { client, manager, server, connect } = await fixture(t);
+  await connect();
+  const work = await client.query('work-detail', { id: '41' });
+  const read = () => manager.protocol(new Request(mediaURL(client.grant.libraryId, work.mediaCover)), client.epoch);
+  const confirmed = Promise.withResolvers(), deliver = Promise.withResolvers();
+  const request = client.request;
+  let renewals = 0;
+  client.request = async (config, route, body, signal) => {
+    const value = await request(config, route, body, signal);
+    if (route === 'renew' && ++renewals === 1) {
+      confirmed.resolve();
+      await deliver.promise;
+    }
+    return value;
+  };
+  interceptRequests(server, req => {
+    if (!req.url.startsWith('/v1/media?')) return false;
+    req.socket.destroy();
+    return true;
+  });
+  const oldFailure = read();
+  await Promise.race([confirmed.promise, oldFailure.then(() => assert.fail('old request returned before renewal'))]);
+  await client.release();
+  await client.acquire();
+  const epoch = client.epoch;
+  try {
+    assert.equal((await read()).status, 502);
+    assert.equal(renewals, 2);
+  } finally {
+    deliver.resolve();
+  }
+  assert.equal((await oldFailure).ok, false);
+  assert.equal(client.epoch, epoch);
+  assert.equal(client.state().owned, true);
+});
 test('poster selection preserves typed cover priority and remote thumbnail fallback', () => {
   const saved = key => ({key, saved:true}), source = key => ({key, saved:false});
   const hd = saved('cover-hd'), cover = saved('cover'), image = saved('image-0');

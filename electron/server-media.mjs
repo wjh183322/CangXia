@@ -196,8 +196,16 @@ export class ServerMedia {
       c.assert(epoch);
     } catch (e) {
       res?.destroy();
-      if (!signal.aborted && epoch === c.epoch) c.lock('NAS 媒体连接中断。');
-      throw e;
+      if (signal.aborted || epoch !== c.epoch) throw e;
+      if (e.code === 'PIN_CHANGED') {
+        c.lock(e.message);
+        throw e;
+      }
+      // A lost media socket can leave the NAS lease intact.
+      await c.renew();
+      c.assert(epoch);
+      signal.throwIfAborted();
+      throw Object.assign(Error('NAS 媒体请求中断，请重试。', { cause: e }), { status: 502 });
     }
     if ([401, 403, 426].includes(res.statusCode)) {
       res.destroy();
