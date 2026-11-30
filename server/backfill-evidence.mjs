@@ -361,7 +361,7 @@ function mediaDirectoryStamp(root) {
 // source is one sealSource() manifest. db is the open formal-library connection (normally connect(layout)).
 // Orders contain work IDs. A null membership position and an insufficient coverage status are deliberate
 // unknowns. Report writers project public fields rather than serializing either source's full work body.
-export async function collectEvidence({ source, db, uid, sourceIds, signal = new AbortController().signal }) {
+export async function collectEvidence({ source, db, uid, sourceIds, guard, signal = new AbortController().signal }) {
   signal.throwIfAborted();
   if (!validId(uid) || !['nas', 'windows'].includes(source?.kind))
     throw Error('请选择一份同账号的旧 Windows 或 NAS 备份。');
@@ -373,7 +373,7 @@ export async function collectEvidence({ source, db, uid, sourceIds, signal = new
       new Set(sourceIds).size !== sourceIds.length)
   )
     throw Error('收藏来源范围无效。');
-  source = await validateSeal(source).catch(sourceFailure);
+  source = await validateSeal(source, signal).catch(sourceFailure);
   const subtree = source.kind === 'nas' ? 'objects' : source.media;
   const archive = path.join(source.directory, subtree);
   const archiveStamp = mediaDirectoryStamp(archive);
@@ -393,6 +393,7 @@ export async function collectEvidence({ source, db, uid, sourceIds, signal = new
     return works.get(id);
   }
   const legacy = await reconcile([source], uid, {
+    guard,
     signal,
     onEvidence(row) {
       const { type, key, work, value } = row;
@@ -536,7 +537,7 @@ export async function collectEvidence({ source, db, uid, sourceIds, signal = new
   }
   for (const w of works.values()) w.archiveVerified = accessible && w.mediaIssues.length === 0;
   // Check both ends of the byte inspection, including additions that were never referenced by the old index.
-  await validateSeal(source).catch(sourceFailure);
+  await validateSeal(source, signal).catch(sourceFailure);
   if (mediaDirectoryStamp(archive) !== archiveStamp) throw Error('封存来源的媒体根目录在核验期间变化。');
   signal.throwIfAborted();
   const currentFiles = [];
@@ -559,7 +560,7 @@ export async function collectEvidence({ source, db, uid, sourceIds, signal = new
     try {
       if (!r.key || !r.kind) throw Error();
       const file = child(path.join(path.dirname(db.location()), 'media'), r.relative_path);
-      const proof = await fileProof(file);
+      const proof = await fileProof(file, signal);
       if (proof.sha256 !== r.sha256 || proof.size !== r.size) throw Error();
       if (r.kind === 'audio') await audioInfo(file, signal);
       else if (r.kind !== 'metadata') await verifyFormat({ file, size: r.size }, r.mime, signal);

@@ -108,7 +108,8 @@ export function separatePaths(
 export function disjoint(a, b) {
   separatePaths([a, b]);
 }
-export async function fileProof(file) {
+export async function fileProof(file, signal) {
+  signal?.throwIfAborted();
   directory(path.dirname(file));
   const stat = fs.lstatSync(file, { bigint: true });
   if (!stat.isFile() || stat.nlink !== 1n) throw Error('清单包含非独立普通文件。');
@@ -118,7 +119,8 @@ export async function fileProof(file) {
     const opened = await fd.stat({ bigint: true });
     if (stamp(stat) !== stamp(opened)) throw Error('核验期间文件变化。');
     const hash = createHash('sha256');
-    for await (const bytes of fd.createReadStream({ autoClose: false })) hash.update(bytes);
+    for await (const bytes of fd.createReadStream({ autoClose: false, signal })) hash.update(bytes);
+    signal?.throwIfAborted();
     if (
       stamp(opened) !== stamp(await fd.stat({ bigint: true })) ||
       stamp(opened) !== stamp(fs.lstatSync(file, { bigint: true }))
@@ -136,7 +138,8 @@ export async function sealSource({
   media = 'archive',
   device = 'device-scope-state.sqlite',
   version = kind === 'recovery' ? 1 : 2
-}) {
+}, signal) {
+  signal?.throwIfAborted();
   directory(root);
   if (![1, 2].includes(version)) throw Error('未识别的封存清单版本。');
   segment(database);
@@ -144,7 +147,7 @@ export async function sealSource({
   segment(device);
   if (!['windows', 'nas', 'recovery'].includes(kind)) throw Error('来源类型无效。');
   const files = [];
-  const record = async (rel) => files.push({ relative: rel, ...(await fileProof(child(root, rel))) });
+  const record = async (rel) => files.push({ relative: rel, ...(await fileProof(child(root, rel), signal)) });
   async function db(rel, required) {
     if (!required && !fs.existsSync(path.join(root, rel))) return;
     await record(rel);
@@ -175,8 +178,8 @@ export async function sealSource({
   const manifest = { version, kind, database, media, device, ...(version === 2 ? { mediaRootPresent } : {}), files };
   return { directory: root, ...manifest, seal: digest(JSON.stringify(manifest)) };
 }
-export async function validateSeal(source) {
-  const current = await sealSource(source);
+export async function validateSeal(source, signal) {
+  const current = await sealSource(source, signal);
   if (
     current.seal !== source.seal ||
     (current.version === 2 && current.mediaRootPresent !== source.mediaRootPresent) ||

@@ -88,7 +88,7 @@ function boundLibrary(session, uid) {
     return db.prepare('SELECT library_id FROM library_identity WHERE singleton=1').get().library_id;
   });
 }
-async function backfill({ inputsRoot, liveRoot, input, config, libraryId, dir }, signal) {
+async function backfill({ inputsRoot, liveRoot, input, config, libraryId, dir }, guard, signal) {
   const layout = inspectLayout(liveRoot, libraryId);
   if (!layout) throw Error('运行库身份不符。');
   const db = connect(layout);
@@ -122,6 +122,7 @@ async function backfill({ inputsRoot, liveRoot, input, config, libraryId, dir },
       db,
       uid: config.uid,
       sourceIds: input.sourceIds,
+      guard,
       signal
     });
     if (evidence.libraryId !== libraryId) throw Error('报告比对期间运行库身份变化。');
@@ -151,7 +152,7 @@ async function backfill({ inputsRoot, liveRoot, input, config, libraryId, dir },
 async function run(data, guard, signal) {
   const { root, inputsRoot, liveRoot, input, config } = data;
   const action = input.action;
-  if (action === 'backfill-preview') return backfill(data, signal);
+  if (action === 'backfill-preview') return backfill(data, guard, signal);
   if (['verify', 'restore'].includes(action)) {
     const restore = nameOf(input.restore),
       expected = config.restores?.[restore];

@@ -48,7 +48,8 @@ test('Docker context only accepts named repository inputs, excluding private run
   const rules=readFileSync(new URL('../../server/Dockerfile.dockerignore',import.meta.url),'utf8').trim().split(/\r?\n/).filter(x=>!x.startsWith('#'));
   assert.equal(rules.shift(),'**');
   for(const rule of rules) assert.match(rule,/^![a-zA-Z0-9./_-]+$/);
-  assert.ok(rules.includes('!server/cover-helper.py'));
+  for (const file of ['cover-helper.py', 'backfill-evidence.mjs', 'backfill-preview.mjs', 'backfill-report.mjs'])
+    assert.ok(rules.includes('!server/' + file), 'missing service runtime input: ' + file);
   assert.ok(!rules.some(x=>/\.(sqlite|pem|key|mp4)$|\.evidence|node_modules|backup-server\//.test(x)));
 });
 

@@ -9,7 +9,7 @@ import { registerReadHandlers } from '../../electron/server-reads.mjs';
 import { readBackfillReport, saveBackfillReport } from '../../server/backfill-report.mjs';
 import { openLibrary } from '../../server/library.mjs';
 import { createRehearsals } from '../../server/rehearsal-service.mjs';
-import { sealSource, digest } from '../../server/rehearsal-files.mjs';
+import { sealSource, digest, fileProof } from '../../server/rehearsal-files.mjs';
 
 async function fixture(t) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-backfill-worker-'));
@@ -289,4 +289,24 @@ test('large history, source reads, attempts and a single long work are paged wit
       );
     else assert.equal(items.length, 200);
   }
+});
+
+test('a cancelled report stops in the middle of hashing a sealed media file', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-backfill-hash-'));
+  const file = path.join(dir, 'fixture');
+  fs.writeFileSync(file, Buffer.alloc(1024 * 1024));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cancellation = new AbortController(),
+    open = fs.promises.open.bind(fs.promises);
+  t.mock.method(fs.promises, 'open', async (...args) => {
+    const handle = await open(...args),
+      stream = handle.createReadStream.bind(handle);
+    handle.createReadStream = (opts) => {
+      const reader = stream(opts);
+      reader.once('data', () => cancellation.abort(Error('stopped')));
+      return reader;
+    };
+    return handle;
+  });
+  await assert.rejects(fileProof(file, cancellation.signal), /stopped|abort/i);
 });
