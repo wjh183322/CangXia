@@ -318,22 +318,43 @@ async function legacyAsset(source, a, signal) {
     if (a.kind === 'audio') await audioInfo(file, signal);
     else if (a.kind === 'video') await verifyFormat({ file, size: a.size }, 'video/mp4', signal);
     else await imageFormat(file, a.size, signal);
-  } catch {
+  } catch (error) {
     signal.throwIfAborted();
+    if (sourceIOErrors.has(error.code)) sourceFailure(error);
     result.status = 'invalid';
     result.reason = '资源格式、加密方式或完整性未能核实';
   }
   return result;
 }
 
+const sourceIOErrors = new Set([
+  'EACCES',
+  'EPERM',
+  'EBUSY',
+  'EIO',
+  'ESTALE',
+  'ENOTCONN',
+  'ETIMEDOUT',
+  'ENETDOWN',
+  'EHOSTUNREACH',
+  'ENODEV'
+]);
+function sourceFailure(error) {
+  if (sourceIOErrors.has(error.code))
+    throw Object.assign(Error('封存来源当前无法读取，无法核实归档内容。'), {
+      code: 'BACKFILL_SOURCE_UNAVAILABLE'
+    });
+  throw error;
+}
 function mediaDirectoryStamp(root) {
   try {
     directory(root);
     fs.accessSync(root, fs.constants.R_OK);
     const { dev, ino } = fs.lstatSync(root, { bigint: true });
     return dev + '/' + ino;
-  } catch {
-    return null;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    sourceFailure(error);
   }
 }
 
@@ -352,9 +373,14 @@ export async function collectEvidence({ source, db, uid, sourceIds, signal = new
       new Set(sourceIds).size !== sourceIds.length)
   )
     throw Error('收藏来源范围无效。');
-  const archive = path.join(source.directory, source.kind === 'nas' ? 'objects' : source.media);
+  source = await validateSeal(source).catch(sourceFailure);
+  const subtree = source.kind === 'nas' ? 'objects' : source.media;
+  const archive = path.join(source.directory, subtree);
   const archiveStamp = mediaDirectoryStamp(archive);
-  await validateSeal(source);
+  const sealedMediaRoot =
+    source.version === 2
+      ? source.mediaRootPresent
+      : source.files.some((f) => f.relative.startsWith(subtree + '/'));
   const works = new Map(),
     oldSources = new Map(),
     runs = new Map(),
@@ -406,8 +432,17 @@ export async function collectEvidence({ source, db, uid, sourceIds, signal = new
         }
       }
     }
+  }).catch((error) => {
+    // A disappearing mount can also fail during the private database copy. Only map
+    // filesystem errors that name the sealed source, leaving scratch and SQLite errors intact.
+    if (
+      typeof error.path === 'string' &&
+      (error.path === source.directory || error.path.startsWith(source.directory + path.sep))
+    )
+      sourceFailure(error);
+    throw error;
   });
-  const accessible = archiveStamp !== null;
+  const accessible = archiveStamp !== null && sealedMediaRoot;
   for (const row of legacy.rows.filter((r) => r.type === 'run')) {
     const { summary, started } = row.value;
     const run = { runId: row.key, started, sourceId: scopedHistory(summary), summary };
@@ -437,6 +472,7 @@ export async function collectEvidence({ source, db, uid, sourceIds, signal = new
       position
     });
   }
+  const standaloneKeys = new Set(standalone.map((a) => a.work + '/' + a.key));
   const standalonePaths = new Set(standalone.map((a) => a.from.relative));
   const unknownFiles = legacy.conflicts.filter((c) => c.type === 'file' && !standalonePaths.has(c.key));
   for (const c of legacy.conflicts) {
@@ -444,7 +480,7 @@ export async function collectEvidence({ source, db, uid, sourceIds, signal = new
     if (['asset', 'home', 'hdCover', 'audioRef', 'download'].includes(c.type) && works.has(id)) {
       if (
         c.type === 'asset' &&
-        (standalone.some((a) => a.work + '/' + a.key === c.key) ||
+        (standaloneKeys.has(c.key) ||
           get(id).assets.some((a) => id + '/' + a.key === c.key) ||
           c.reason === '旧清单缺少必需文件')
       )
@@ -485,7 +521,12 @@ export async function collectEvidence({ source, db, uid, sourceIds, signal = new
     // A stray object with no verified owner can conceal an otherwise "missing" resource.
     // Windows can localize strays to an established work directory; NAS objects have opaque names.
     if (uncertain.has(null) || uncertain.has(w.id)) w.mediaIssues.push('归档中有未核实归属的文件');
-    if (!accessible) w.mediaIssues.push('媒体根目录不存在或不可读');
+    if (!accessible)
+      w.mediaIssues.push(
+        archiveStamp === null
+          ? '媒体根目录不存在或不可读'
+          : '旧封存清单未记录空媒体目录，无法核实封存时的归档范围'
+      );
   }
   for (const a of [...legacy.assets, ...standalone]) {
     signal.throwIfAborted();
@@ -495,14 +536,24 @@ export async function collectEvidence({ source, db, uid, sourceIds, signal = new
   }
   for (const w of works.values()) w.archiveVerified = accessible && w.mediaIssues.length === 0;
   // Check both ends of the byte inspection, including additions that were never referenced by the old index.
-  await validateSeal(source);
+  await validateSeal(source).catch(sourceFailure);
   if (mediaDirectoryStamp(archive) !== archiveStamp) throw Error('封存来源的媒体根目录在核验期间变化。');
   signal.throwIfAborted();
   const currentFiles = [];
   const target = currentEvidence(db, uid, sourceIds, oldSources, works, currentFiles);
+  const selected = sourceIds && new Set(sourceIds);
+  const included = [...works.values()].filter(
+    (w) =>
+      !selected ||
+      w.oldMemberships.some((m) => selected.has(m.sourceId)) ||
+      w.deletions.some((d) => selected.has(d.sourceId)) ||
+      w.history.some((h) => selected.has(h.sourceId))
+  );
+  const selectedWorkIds = selected && new Set(included.map((w) => w.id));
   // Compare only registered service assets. A stale hash or a filename without a typed key
   // cannot establish that the old resource is already present.
   for (const r of currentFiles) {
+    if (selectedWorkIds && !selectedWorkIds.has(r.work_id)) continue;
     signal.throwIfAborted();
     const w = get(r.work_id);
     try {
@@ -518,14 +569,6 @@ export async function collectEvidence({ source, db, uid, sourceIds, signal = new
       w.currentMediaIssues.push({ key: r.key, reason: '服务库登记文件、资源种类或内容未能核实' });
     }
   }
-  const selected = sourceIds && new Set(sourceIds);
-  const included = [...works.values()].filter(
-    (w) =>
-      !selected ||
-      w.oldMemberships.some((m) => selected.has(m.sourceId)) ||
-      w.deletions.some((d) => selected.has(d.sourceId)) ||
-      w.history.some((h) => selected.has(h.sourceId))
-  );
   return {
     uid,
     ...target,

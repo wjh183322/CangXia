@@ -58,6 +58,10 @@ function setup(t, kind) {
   const collect = async (source) => collectEvidence({ db, uid, source: source ?? (await sealed()) });
   return { db, legacy, media, sealed, collect };
 }
+function fileOnlySeal({ directory, kind, database, media, device, files }) {
+  const manifest = { version: 1, kind, database, media, device, files };
+  return { directory, ...manifest, seal: digest(JSON.stringify(manifest)) };
+}
 function fingerprint(db) {
   return digest(
     JSON.stringify(
@@ -198,7 +202,8 @@ test('Windows preserves dated item evidence, distinguishes an absent archive and
   legacy
     .prepare('INSERT INTO read_history_items VALUES(?,?,?,?,?)')
     .run('child', '10', 2, 'fill', JSON.stringify({ id: '10', kind: 'fill', position: 2, foundAt: started }));
-  const first = await collect(),
+  const missing = await sealed();
+  const first = await collect(missing),
     w = first.works.find((w) => w.id === '10');
   assert.equal(w.archiveVerified, false);
   assert.equal(w.history[0].sourceId, 'total');
@@ -208,13 +213,39 @@ test('Windows preserves dated item evidence, distinguishes an absent archive and
   fs.unlinkSync(media);
   fs.mkdirSync(media);
   const empty = await sealed();
+  assert.equal(missing.mediaRootPresent, false);
+  assert.equal(empty.mediaRootPresent, true);
+  await assert.rejects(collect(missing), /封存/);
+  const oldSeal = fileOnlySeal(empty);
+  assert.equal((await collect(oldSeal)).works.find((w) => w.id === '10').archiveVerified, false);
   assert.equal((await collect(empty)).works.find((w) => w.id === '10').archiveVerified, true);
   fs.writeFileSync(path.join(media, 'unknown.bin'), 'mixed');
   await assert.rejects(collect(empty), /封存/);
   assert.equal((await collect()).works.find((w) => w.id === '10').archiveVerified, false);
 });
+test('unreachable sealed media is distinct from missing files or a changed seal', async (t) => {
+  const { media, sealed, collect } = setup(t, 'nas');
+  fs.mkdirSync(media);
+  const source = await sealed(),
+    readdir = fs.readdirSync;
+  assert.equal(source.mediaRootPresent, true);
+  const stub = t.mock.method(fs, 'readdirSync', function (target, ...args) {
+    if (target === media)
+      throw Object.assign(Error('fixture NAS permission denied'), { code: 'EACCES', path: media });
+    return readdir.call(this, target, ...args);
+  });
+  await assert.rejects(
+    collect(source),
+    (e) => e.code === 'BACKFILL_SOURCE_UNAVAILABLE' && !e.message.includes(media)
+  );
+  stub.mock.restore();
+  await assert.rejects(
+    collect({ ...source, seal: 'a'.repeat(64) }),
+    (e) => e.code !== 'BACKFILL_SOURCE_UNAVAILABLE' && /封存/.test(e.message)
+  );
+});
 test('NAS verifies actual format and index, including an independently stored preview image', async (t) => {
-  const { db, legacy, media, collect } = setup(t, 'nas');
+  const { db, legacy, media, sealed, collect } = setup(t, 'nas');
   fs.mkdirSync(media);
   const record = (k, id, b) =>
     legacy.prepare('INSERT INTO records VALUES(?,?,?,1)').run(k, id, JSON.stringify(b));
@@ -262,9 +293,25 @@ test('NAS verifies actual format and index, including an independently stored pr
   assert.equal(w('10').currentMediaIssues.length, 1);
   assert.equal(w('30').assets[0].status, 'missing');
   assert.equal(w('30').archiveVerified, true);
+  const historic = await collect(fileOnlySeal(await sealed()));
+  assert.equal(historic.works.find((w) => w.id === '30').archiveVerified, true);
   assert.ok(
     w('10').assets.some((a) => a.key === 'thumbnail' && a.sha256 === png.sha256 && a.status === 'verified')
   );
   assert.ok(w('20').assets.some((a) => a.key === 'video' && a.status === 'invalid'));
   assert.equal(w('20').archiveVerified, false);
+  const open = fs.promises.open;
+  let unrelatedReads = 0;
+  t.mock.method(fs.promises, 'open', function (file, ...args) {
+    if (file === path.join(mediaRoot, 'verified.png')) unrelatedReads++;
+    return open.call(this, file, ...args);
+  });
+  record('collections', '2', { name: '夹二' });
+  record('members', '2:20', { collectionId: '2', workId: '20', rank: 0 });
+  const scoped = await collectEvidence({ source: await sealed(), db, uid, sourceIds: ['folder:2'] });
+  assert.deepEqual(
+    scoped.works.map((w) => w.id),
+    ['20']
+  );
+  assert.equal(unrelatedReads, 0);
 });

@@ -134,9 +134,11 @@ export async function sealSource({
   kind,
   database,
   media = 'archive',
-  device = 'device-scope-state.sqlite'
+  device = 'device-scope-state.sqlite',
+  version = kind === 'recovery' ? 1 : 2
 }) {
   directory(root);
+  if (![1, 2].includes(version)) throw Error('未识别的封存清单版本。');
   segment(database);
   segment(media);
   segment(device);
@@ -164,16 +166,20 @@ export async function sealSource({
       else await record(rel + '/' + entry.name);
     }
   };
-  if (fs.existsSync(path.join(root, subtree))) await scan(subtree);
+  // File-only v1 manifests cannot distinguish an empty directory from an absent one.
+  // lstat preserves access errors instead of treating inaccessible media as absent.
+  const mediaRootPresent = !!fs.lstatSync(path.join(root, subtree), { throwIfNoEntry: false });
+  if (mediaRootPresent) await scan(subtree);
   if (kind === 'recovery' && subtree !== 'objects' && fs.existsSync(path.join(root, 'objects')))
     await scan('objects');
-  const manifest = { version: 1, kind, database, media, device, files };
+  const manifest = { version, kind, database, media, device, ...(version === 2 ? { mediaRootPresent } : {}), files };
   return { directory: root, ...manifest, seal: digest(JSON.stringify(manifest)) };
 }
 export async function validateSeal(source) {
   const current = await sealSource(source);
   if (
     current.seal !== source.seal ||
+    (current.version === 2 && current.mediaRootPresent !== source.mediaRootPresent) ||
     digest(JSON.stringify(current.files)) !== digest(JSON.stringify(source.files))
   )
     throw Error('输入与封存清单不符，需重新取得一致副本及批准。');
