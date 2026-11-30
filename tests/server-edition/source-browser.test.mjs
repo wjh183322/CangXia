@@ -339,6 +339,38 @@ test('first login navigates only after the holder opens it and handles an immedi
   assert.equal((await provider.loginView()).phase, 'loading');
 });
 
+test('official self lookup distinguishes temporary upstream failures from expired, refused and limited credentials', async t => {
+  const {createRequire} = await import('node:module');
+  const {chromium} = createRequire(new URL('../../server/package.json', import.meta.url))('playwright-core');
+  const {openOfficialProvider} = await import('../../server/source-provider.mjs');
+  const engine = await chromium.launch({headless:true, chromiumSandbox:process.platform === 'linux'});
+  t.after(() => engine.close());
+  const context = await engine.newContext();
+  let status = 200;
+  await context.route('**/*', route => {
+    const url = new URL(route.request().url());
+    assert.equal(url.origin, 'https://www.douyin.com');
+    if (url.pathname === '/user/self')
+      return route.fulfill({contentType:'text/html',body:'<script defer src="/fixture.js"></script><body>fixture</body>'});
+    if (url.pathname === '/fixture.js')
+      return route.fulfill({contentType:'application/javascript',body:'document.title="bootstrap ready"'});
+    assert.equal(url.pathname, '/aweme/v1/web/user/profile/self/');
+    return route.fulfill({status, contentType:'application/json', body:'{}'});
+  });
+  const stop = new AbortController().signal;
+  const provider = await openOfficialProvider(null, stop, {createContext:async () => context});
+  t.after(() => provider.close());
+  assert.equal(await context.pages()[0].title(), 'bootstrap ready');
+  for (status of [502, 503, 504])
+    await assert.rejects(provider.self(stop), {code:'SOURCE_UPSTREAM_UNAVAILABLE'});
+  status = 401;
+  assert.equal(await provider.self(stop), null);
+  status = 403;
+  await assert.rejects(provider.self(stop), {code:'SOURCE_REFUSED'});
+  status = 429;
+  await assert.rejects(provider.self(stop), {code:'SOURCE_RATE_LIMITED'});
+});
+
 test('bundled Chromium handles late official 4.0.8 dialog, repaint, expiry and explicit human OTP offline', async (t) => {
   const { exerciseProvider } = await import('./source-provider-fixture.mjs');
   const provider = await import('../../server/source-provider.mjs').catch(() => ({}));
@@ -416,12 +448,31 @@ for (const sampleRecovery of [false,true]) test(
     const { config } = await httpsFixture(t, live, source);
     const qrView = provider.loginView.bind(provider);
     const self = provider.self.bind(provider);
+    const recover = source.recover;
+    source.recover = session => {
+      const file = path.join(root, 'scenario');
+      const phase = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+      fs.appendFileSync(path.join(root, 'recoveries'), phase + '\n');
+      return recover(session);
+    };
+    const logout = source.logout;
+    source.logout = session => {
+      fs.writeFileSync(path.join(root, 'logout-entered'), '');
+      return logout(session);
+    };
     provider.self = async signal => {
       const scenario = path.join(root, 'scenario');
-      while (fs.existsSync(scenario) && fs.readFileSync(scenario, 'utf8') === 'hold-recovery') {
-        signal.throwIfAborted();
-        await new Promise(resolve => setTimeout(resolve, 10));
+      const phase = fs.existsSync(scenario) && fs.readFileSync(scenario, 'utf8');
+      if (phase === 'hold-recovery' || phase === 'cancel-recovery') {
+        fs.writeFileSync(path.join(root, phase + '-entered'), '');
+        while (fs.readFileSync(scenario, 'utf8') === phase) {
+          signal.throwIfAborted();
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        throw Object.assign(Error('模拟首次核验超时'), {code:'SOURCE_TIMEOUT', status:409});
       }
+      if (phase === 'repeat-recovery') throw Object.assign(Error('持续的临时故障'), {code:'SOURCE_READ_FAILED', status:409});
+      if (phase === 'refused-recovery') throw Object.assign(Error('模拟拒绝核验'), {code:'SOURCE_REFUSED', status:409});
       return self();
     };
     provider.loginView = () => {

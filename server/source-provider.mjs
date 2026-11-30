@@ -601,6 +601,8 @@ export async function openOfficialProvider(
             retryAfter: issue.retryAfter
           });
         if (raw.status === 401) return null;
+        if ([502, 503, 504].includes(raw.status))
+          throw new SourceError('SOURCE_UPSTREAM_UNAVAILABLE', '抖音账号核验服务暂时不可用，请稍后重试。');
         if (raw.status !== 200 || issue.code)
           throw new SourceError('SOURCE_REFUSED', '抖音未确认身份，请检查官方登录或验证页面。');
         const data = parsePlatformJSON(raw.text),
