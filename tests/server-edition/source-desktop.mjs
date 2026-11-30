@@ -198,8 +198,16 @@ app.whenReady().then(async () => {
       await click('同步收藏');
       await js(win, "document.querySelector('[aria-label=同步自建收藏夹]').click()");
       await js(win, "document.querySelector('.collection-read-full').open=true");
+      await js(win,`window.batchProgressSamples = new Set();
+        window.batchProgressWatcher = new MutationObserver(() => {
+          const panel = document.querySelector('.read-progress .collection-batch-progress');
+          if (panel) window.batchProgressSamples.add(panel.textContent);
+        });
+        window.batchProgressWatcher.observe(document.body,{subtree:true,childList:true,characterData:true});`);
       await click('从头完整核对');
       await waitFor(() => js(win, "!!document.querySelector('.collection-batch-results')"));
+      const samples=await js(win,'window.batchProgressWatcher.disconnect(); [...window.batchProgressSamples]');
+      assert.ok(samples.some(s=>/已处理 \d+ \/ [2-9]\d* 个收藏夹/.test(s) && s.includes('当前：')),JSON.stringify(samples));
     }
     await run();
     await click('关闭');
