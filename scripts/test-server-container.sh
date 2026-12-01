@@ -2,14 +2,14 @@
 set -euo pipefail
 export CANGXIA_IMAGE=$1 CANGXIA_DEPLOYED_DIGEST=$2
 seed=$(mktemp -d)
-export CANGXIA_LIBRARY="$seed/library" CANGXIA_CONFIG="$seed/config" CANGXIA_REHEARSAL="$seed/rehearsal" CANGXIA_APPROVED="$seed/approved"
+export CANGXIA_LIBRARY="$seed/blank-library" CANGXIA_CONFIG="$seed/blank-config" CANGXIA_REHEARSAL="$seed/rehearsal" CANGXIA_APPROVED="$seed/approved"
 export CANGXIA_UID=$(id -u) CANGXIA_GID=$(id -g) CANGXIA_SOURCE_UID=42 CANGXIA_PORT=19443 CANGXIA_URL=https://127.0.0.1:19443
 mkdir "$seed/project"
 cp server/compose.yaml feasibility/nas-b/chromium-seccomp.json "$seed/project/"
 compose=(docker compose --project-name "cangxia-smoke-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --project-directory "$seed/project" -f "$seed/project/compose.yaml")
 trap '"${compose[@]}" down --timeout 5 >/dev/null 2>&1 || true; sudo rm -rf -- "$seed"' EXIT
-for name in library config rehearsal empty old; do mkdir -m 700 "$seed/$name"; done
-mkdir "$seed"/{library,config}/CREATE-NEW-CANGXIA
+for name in blank-library blank-config rehearsal empty old; do mkdir -m 700 "$seed/$name"; done
+mkdir "$CANGXIA_LIBRARY/CREATE-NEW-CANGXIA" "$CANGXIA_CONFIG/CREATE-NEW-CANGXIA"
 mkdir -p "$CANGXIA_APPROVED"/{sources,manifests,restores}
 sudo chown -R "0:$CANGXIA_GID" "$CANGXIA_APPROVED"; sudo chmod -R 750 "$CANGXIA_APPROVED"
 "${compose[@]}" config --quiet
@@ -34,13 +34,24 @@ for(const path of ["/approved","/approved/sources","/approved/restores","/approv
  assert.throws(()=>fs.writeFileSync(path+"/forbidden","test"),e=>e.code==="EROFS"||e.code==="EACCES");
 for(const path of ["/rehearsal/targets","/rehearsal/reports"]){fs.writeFileSync(path+"/probe","test");fs.unlinkSync(path+"/probe");}'
 "${compose[@]}" down --timeout 20
-fixture_run seed
+# The installed 0.4.3 candidate must be able to skip 0.4.4 and retain its library.
+old_image='ghcr.io/wjh183322/cangxia-server@sha256:a24710197556a738798020c90201628f7a38658db739ad5114b5ff216e28aa9d'
+docker pull "$old_image"
+export CANGXIA_LIBRARY="$seed/library" CANGXIA_CONFIG="$seed/config"
+mkdir -m 700 "$CANGXIA_LIBRARY" "$CANGXIA_CONFIG" "$CANGXIA_LIBRARY/CREATE-NEW-CANGXIA" "$CANGXIA_CONFIG/CREATE-NEW-CANGXIA"
+CANGXIA_IMAGE="$old_image" up
+test "$("${compose[@]}" exec -T server node -p 'require("/opt/cangxia/build-info.json").version')" = '0.4.3'
+"${compose[@]}" down --timeout 20
+CANGXIA_IMAGE="$old_image" fixture_run seed
+identity_before=$(sha256sum "$CANGXIA_CONFIG/identity/"*.json "$CANGXIA_CONFIG/identity/server.crt" "$CANGXIA_CONFIG/identity/library-id" "$CANGXIA_LIBRARY/cangxia-server/identity.json")
+up
+test "$("${compose[@]}" exec -T server node -p 'require("/opt/cangxia/build-info.json").version')" = "$(jq -r .version server/package.json)"
+node tests/server-edition/compose-fixture.mjs populated "$CANGXIA_LIBRARY" "$CANGXIA_CONFIG/identity"
+test "$identity_before" = "$(sha256sum "$CANGXIA_CONFIG/identity/"*.json "$CANGXIA_CONFIG/identity/server.crt" "$CANGXIA_CONFIG/identity/library-id" "$CANGXIA_LIBRARY/cangxia-server/identity.json")"
+echo 'Direct upgrade from 0.4.3 verified'
 up
 node tests/server-edition/compose-fixture.mjs populated "$CANGXIA_LIBRARY" "$CANGXIA_CONFIG/identity"
-before=$(sha256sum "$seed/config/identity/"*.json "$seed/config/identity/server.crt" "$seed/library/cangxia-server/identity.json")
-up
-node tests/server-edition/compose-fixture.mjs populated "$CANGXIA_LIBRARY" "$CANGXIA_CONFIG/identity"
-test "$before" = "$(sha256sum "$seed/config/identity/"*.json "$seed/config/identity/server.crt" "$seed/library/cangxia-server/identity.json")"
+test "$identity_before" = "$(sha256sum "$CANGXIA_CONFIG/identity/"*.json "$CANGXIA_CONFIG/identity/server.crt" "$CANGXIA_CONFIG/identity/library-id" "$CANGXIA_LIBRARY/cangxia-server/identity.json")"
 "${compose[@]}" down --timeout 20
 export CANGXIA_LIBRARY="$seed/empty"; refuse; test -z "$(ls -A "$seed/empty")"
 export CANGXIA_LIBRARY="$seed/old"; fixture_run old
