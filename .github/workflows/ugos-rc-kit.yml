@@ -1,7 +1,7 @@
 name: Verify UGOS candidate install kit
 on:
   push:
-    branches: [codex/server-edition-full]
+    branches: [codex/backfill-0.4.5]
     paths: ['deploy/ugos-rc/**', '.github/workflows/ugos-rc-kit.yml']
 permissions:
   contents: read
