@@ -278,7 +278,7 @@ function App() {
       const result=await api.sync(options);
       if(result?.collector){
         setData(old=>({...old,...result}));
-        if((options.allAdded||options.syncCollections)&&result.collector.collectionBatch)setModal('collectionBatchResults');
+        if((options.allAdded||options.syncCollections||options.resume)&&result.collector.collectionBatch)setModal('collectionBatchResults');
         else if(result.readSummary&&!options.discoverOnly){setReadSummary(result.readSummary);setModal('readSummary');}
         else if(options.discoverOnly&&api.windowRole==='library'){
           const count=result.collections.filter(c=>c.id!==TOTAL&&!c.remoteMissing).length;

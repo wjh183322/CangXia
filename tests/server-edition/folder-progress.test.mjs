@@ -37,3 +37,26 @@ test('batch progress counts finished folders and reports the active folder and i
   assert.equal(legacyAfterLoss.collector.connected,false);
   assert.equal(updates.at(-1).collector.collectionBatch.processed,3);
 });
+
+test('quick linked read keeps polling through NAS organization and then tracks the next folder', async () => {
+  const total = { token: 't', name: '总收藏', scope: '__all__', mode: 'quick', status: 'finalizing' };
+  const folder = { token: 'f', name: '夹', scope: '77', mode: 'quick', status: 'waiting' };
+  const job = { jobId: 'j', failed: 0, skipped: 0 };
+  const states = [
+    { ...job, running: false, organizing: true, succeeded: 0, steps: [total, folder] },
+    { ...job, running: true, organizing: false, succeeded: 1, steps: [
+      { ...total, status: 'complete' }, { ...folder, status: 'running' }] },
+    { ...job, running: false, organizing: false, succeeded: 2, steps: [
+      { ...total, status: 'complete' }, { ...folder, status: 'complete' }] }
+  ];
+  const handlers = new Map(), stages = [];
+  registerReadHandlers({
+    ipc: (key, _scope, fn) => handlers.set(key, fn),
+    client: { command: async () => ({ jobId: 'j' }), signal: () => new AbortController().signal,
+      query: async route => route === 'state' ? { collector: {} } : states.shift() },
+    notify(view) { if (view.delta) stages.push([view.collector.readProgress.name, view.collector.readProgress.stage]); }
+  });
+  const result = await handlers.get('sync')({ mode: 'quick', syncCollections: true });
+  assert.deepEqual(stages, [['总收藏', 'organizing'], ['夹', 'reading']]);
+  assert.equal(result.collector.collectionBatch.succeeded, 2);
+});

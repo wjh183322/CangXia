@@ -456,7 +456,7 @@ async function httpsFixture(t, sessions, source) {
   };
 }
 for (const sampleRecovery of [false,true]) test(
-  sampleRecovery ? 'actual Windows total sample retries NAS finalization on the original run without fetching another page' : 'actual Windows account button opens the NAS QR, verifies the NAS account and locks on wake',
+  sampleRecovery ? 'actual Windows sample and linked full reads retry NAS finalization on the original run without fetching another total page' : 'actual Windows account button opens the NAS QR, verifies the NAS account and locks on wake',
   {
     skip: process.platform !== 'win32' || process.env.CANGXIA_DESKTOP_SESSION_TEST !== '1',
     timeout: 120000
@@ -467,7 +467,7 @@ for (const sampleRecovery of [false,true]) test(
     sessions.close();
     const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==','base64');
     const downloads=createDownloads({library,root:volume,source,fileHook(name){
-      if (name==='beforeMetadataExchange' && fs.readFileSync(path.join(root,'scenario'),'utf8')==='sample-archive-error')
+      if (name==='beforeMetadataExchange' && ['sample-archive-error','full-archive-error'].includes(fs.readFileSync(path.join(root,'scenario'),'utf8')))
         throw Object.assign(Error('fixture archive full'),{code:'ENOSPC'});
     },fetchAsset:async url=>{
       assert.equal(url,'https://p3.douyinpic.com/test-image');
@@ -562,8 +562,8 @@ for (const sampleRecovery of [false,true]) test(
       if (scenario === 'bad-folders' && route.endsWith('/collects/video/list/'))
         return { status: 200, text: JSON.stringify({ has_more: 0, aweme_list: [{ aweme_id: 'bad' }] }) };
       const author = { uid: '88', sec_uid: 'MS4wLjABsynthetic001', nickname: '离线作者' };
-      if (['sample-archive-seed','sample-archive-error'].includes(scenario) && route.endsWith('/aweme/listcollection/'))
-        return {status:200,text:JSON.stringify({has_more:0,aweme_list:[{aweme_id:'9200',item_title:scenario==='sample-archive-seed'?'初次收藏样本':'已归档的收藏样本',
+      if (['sample-archive-seed','sample-archive-error','full-archive-error'].includes(scenario) && route.endsWith('/aweme/listcollection/'))
+        return {status:200,text:JSON.stringify({has_more:0,aweme_list:[{aweme_id:'9200',item_title:scenario==='sample-archive-seed'?'初次收藏样本':scenario==='full-archive-error'?'再次更新收藏样本':'已归档的收藏样本',
           aweme_type:68,images:[{uri:'fixture-image',origin_image:{uri:'fixture-image',url_list:['https://p3.douyinpic.com/test-image']}}],author}]})};
       if (route.endsWith('/user/profile/other/'))
         return { status: 200, text: JSON.stringify({ user: author }) };

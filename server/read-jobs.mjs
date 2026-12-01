@@ -6,7 +6,7 @@ import { visibleRecord } from './catalogue.mjs';
 import { hasMedia } from './download-resources.mjs';
 import { sourceKey } from './memberships.mjs';
 import { authorEntryVersion, boundIdentity, sourceFromKey } from './read-sources.mjs';
-import { stepSummary, jobSummary, sampleHadHistory } from './read-history.mjs';
+import { stepSummary, jobSummary, sampleHadHistory, pendingLinkedFolders } from './read-history.mjs';
 import { collectProfiles } from './source-parser.mjs';
 import { sameCreator, workCreators } from '../shared/creators.mjs';
 import { failure } from './service-error.mjs';
@@ -135,8 +135,9 @@ function queueArchiveFinalizer(db, runId, workId, operationId) {
 function unfinishedArchive(db, step) {
   return db
     .prepare(
-      `SELECT 1 FROM read_finalizers f JOIN read_steps s ON s.id=f.run_id
-    WHERE s.source_id=? AND f.status<>'complete' LIMIT 1`
+      `SELECT f.work_id,a.error FROM read_finalizers f JOIN read_steps s ON s.id=f.run_id
+    LEFT JOIN archive_state a ON a.work_id=f.work_id
+    WHERE s.source_id=? AND f.status<>'complete' ORDER BY a.error IS NULL, f.work_id LIMIT 1`
     )
     .get(step.source_id);
 }
@@ -327,8 +328,10 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
       if (!requested || requested.batch_id !== job.id || jobSourceKey(p.source) !== requested.source_id)
         throw reject('所选来源与 NAS 断点不符。');
     }
+    const resumeOriginal = p.action === 'resume' && requested && pendingLinkedFolders(db, requested) > 0;
     const wholeBatch =
-      !requested || p.followFolders === true || (p.action === 'confirm' && !job.selected_step);
+      !requested || p.followFolders === true || (p.action === 'confirm' && !job.selected_step) ||
+      resumeOriginal;
     if (p.followFolders === true && requested && requested.source_id !== 'total') throw reject();
     db.prepare('UPDATE read_batches SET selected_step=? WHERE id=?').run(
       wholeBatch ? null : requested.id,
@@ -351,7 +354,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
         .get(job.id, step.ordinal)
     )
       throw reject('总收藏及必要整理尚未完成。');
-    if (p.action === 'resume' && p.followFolders === true) {
+    if (p.action === 'resume' && p.followFolders === true && !resumeOriginal) {
       const first = db
         .prepare('SELECT * FROM read_steps WHERE batch_id=? ORDER BY ordinal LIMIT 1')
         .get(job.id);
@@ -639,7 +642,14 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
           if (stop.aborted) return;
           const resumed = session.write(db => {
             const job = jobRow(db,id);
-            if (job?.status !== 'finalizing' || job.owner_generation !== grant.generation || job.owner_boot !== grant.bootId || running(db) || unfinishedArchive(db,pending)) return false;
+            if (job?.status !== 'finalizing' || job.owner_generation !== grant.generation || job.owner_boot !== grant.bootId || running(db)) return false;
+            const blocked = unfinishedArchive(db, pending);
+            if (blocked) {
+              const reason = `作品 ${blocked.work_id} 的归档整理未完成。${blocked.error || '请检查 NAS 文件后继续整理。'}`;
+              stepStatus(db, pending.id, 'finalizing', reason);
+              batchStatus(db, id, 'finalizing', reason);
+              return false;
+            }
             batchStatus(db,id,'running');
             stepStatus(db,pending.id,'running');
             return true;

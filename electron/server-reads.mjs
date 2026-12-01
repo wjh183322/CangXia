@@ -38,15 +38,16 @@ export function registerReadHandlers({ ipc, client, notify, openExternal }) {
         job.steps.find((s) => ['waiting', 'paused', 'review'].includes(s.status)) ??
         job.steps.at(-1);
       const isBatch = batchRequested || (job.steps.length > 1 && !job.selectedStep);
+      const organizing = job.organizing === true || (step.mode === 'sample' && job.running && ['sample-limit', 'sample-end'].includes(step.outcome));
       const batch = isBatch ? {
         ...job,
+        running: job.running || organizing,
         total: job.steps.length,
         processed: job.succeeded + job.failed + job.skipped,
         currentName: step.name,
         includeTotal: job.steps[0].scope === '__all__'
       } : null;
-      const organizingSample = step.mode==='sample' && (job.organizing || (job.running && ['sample-limit','sample-end'].includes(step.outcome)));
-      if (!job.running && !organizingSample) {
+      if (!job.running && !organizing) {
         const snapshot = await client.query('state');
         snapshot.readSummary = { ...step, message: step.reason || job.message };
         snapshot.collector.message = job.message || step.reason;
@@ -75,14 +76,14 @@ export function registerReadHandlers({ ipc, client, notify, openExternal }) {
           collectionBatch: batch,
           phase: 'syncing',
           jobId,
-          message: '正在读取' + step.name,
+          message: organizing ? 'NAS 正在核对归档目录并更新作品信息 JSON。' : '正在读取' + step.name,
           readProgress: {
             mode: step.mode,
             name: step.name,
             checked: step.checked,
             added: step.added,
             restored: step.restored,
-            stage: organizingSample ? 'organizing' : 'reading',
+            stage: organizing ? 'organizing' : 'reading',
             startedAt: Date.parse(step.startedAt)
           }
         }
@@ -104,6 +105,20 @@ export function registerReadHandlers({ ipc, client, notify, openExternal }) {
     if (options.resume || options.reset) {
       const prior = options.checkpoint;
       if (!prior?.jobId || !prior.stepId) throw Error('找不到所选读取的 NAS 断点。');
+      if (options.resume && id === '__all__' && ['quick', 'full'].includes(mode)) {
+        const job = await client.query('read-job', { jobId: prior.jobId });
+        const first = job.steps[0];
+        if (first?.token !== prior.stepId || first.scope !== '__all__' || first.mode !== mode)
+          throw Error('所选来源与 NAS 断点不符。');
+        if (job.status === 'complete' || job.running || job.organizing)
+          return waitRead({ jobId: prior.jobId });
+        // Older NAS versions support continuing the saved batch by job ID, but a scoped
+        // resume selects only the total, and followFolders would add newly configured folders.
+        if (!('pendingLinkedFolders' in first) && ['finalizing', 'complete'].includes(first.status) &&
+            job.steps.slice(1).some(s => ['waiting', 'paused', 'failed', 'review', 'finalizing'].includes(s.status))) {
+          return waitRead(await controlRead({ jobId: prior.jobId, action: 'resume' }), true);
+        }
+      }
       return waitRead(
         await controlRead({
           jobId: prior.jobId,

@@ -48,6 +48,7 @@ async function recoverSample(win, click, scenario, hits) {
     const unfinished=await sampleState();
     assert.equal(unfinished.status,'finalizing');
     assert.equal(unfinished.checked,1);
+    assert.match(await js(win,"document.querySelector('.read-result').textContent"), /9200.*磁盘空间不足/);
     await click('完成');
     await click('同步收藏');
     await js(win,"document.querySelector('[aria-label=同步自建收藏夹]').click()");
@@ -61,6 +62,26 @@ async function recoverSample(win, click, scenario, hits) {
     assert.equal(finished.checked,1);
     assert.equal(hits('sample-archive-retry','aweme/listcollection/').length,0);
     assert.equal(hits('sample-archive-retry','collects/video/list/').length,0);
+    await click('完成');
+    await js(win, "window.cangxia.sync({discoverOnly:true}).then(()=>window.cangxia.addCollections(['77']))");
+    scenario('full-archive-error');
+    await click('同步收藏');
+    await js(win, "document.querySelector('[aria-label=同步自建收藏夹]').click(); document.querySelector('.collection-read-full').open=true");
+    await click('从头完整核对');
+    await waitFor(()=>js(win,"!!document.querySelector('.collection-batch-results')"));
+    const errorText = await js(win,"document.querySelector('.collection-batch-results').textContent");
+    assert.match(errorText,/9200.*磁盘空间不足/);
+    assert.match(errorText,/NAS 文件待整理/);
+    assert.match(errorText,/待处理/);
+    assert.doesNotMatch(errorText,/finalizing/);
+    assert.equal(hits('full-archive-error','collects/video/list/').length,0);
+    await click('关闭');
+    scenario('full-archive-retry');
+    await click('同步收藏');
+    await click('继续整理并同步原批次');
+    await waitFor(()=>js(win,"document.querySelector('.collection-batch-results')?.textContent.includes('完成 2')"));
+    assert.equal(hits('full-archive-retry','aweme/listcollection/').length,0);
+    assert.equal(hits('full-archive-retry','collects/video/list/').length,1);
 }
 app.whenReady().then(async () => {
   try {

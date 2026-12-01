@@ -14,6 +14,11 @@ export function sampleHadHistory(db, id) {
   return db.prepare(`SELECT json_extract(result,'$.sampleHadHistory') AS value FROM source_page_operations
     WHERE job_id=? AND input_cursor='0' AND abandoned=0`).get(id)?.value;
 }
+export function pendingLinkedFolders(db, step) {
+  if (step.source_id !== 'total' || !['finalizing', 'complete'].includes(step.status)) return 0;
+  return db.prepare(`SELECT count(*) n FROM read_steps WHERE batch_id=? AND source_id LIKE 'folder:%'
+    AND status IN ('waiting','paused','failed','review','finalizing')`).get(step.batch_id).n;
+}
 export function stepSummary(db, step, started) {
   const run = db.prepare('SELECT received,cursor,active FROM source_read_runs WHERE job_id=?').get(step.id);
   const counts = db
@@ -56,6 +61,7 @@ export function stepSummary(db, step, started) {
     mode: step.mode,
     status: step.status,
     batchState: step.status,
+    pendingLinkedFolders: pendingLinkedFolders(db, step),
     reason: step.message,
     batchMessage: step.message,
     outcome: step.outcome,

@@ -66,6 +66,7 @@ const winReplaceFile = Buffer.from(
 
 export function fileReason(error) {
   if (error instanceof SourceError) return { code: error.code, message: error.message };
+  if (error?.code === 'ENOSPC') return { code: error.code, message: 'NAS 磁盘空间不足。' };
   if (storageCodes.includes(error?.code))
     return { code: error.code, message: 'NAS 存储操作失败，请检查磁盘与权限。' };
   return { code: 'NAS_FILE_OPERATION', message: 'NAS 文件操作未完成，请检查后重试。' };

@@ -7,6 +7,8 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import selfsigned from 'selfsigned';
 import { createHttpsService } from '../../server/http.mjs';
+import { registerReadHandlers } from '../../electron/server-reads.mjs';
+import { withWorkFiles } from '../../server/files.mjs';
 import { createDownloads } from '../../server/downloads.mjs';
 import { createSessionService } from '../../server/session.mjs';
 import { openLibrary } from '../../server/library.mjs';
@@ -123,6 +125,7 @@ test('HTTPS linked reads wait for verified NAS metadata then resume into the sel
     fetchAsset:async()=>new Response(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==','base64'),{headers:{'Content-Type':'image/png'}}),
     fileHook(name){if(fail && name==='beforeMetadataExchange')throw Object.assign(Error('full'),{code:'ENOSPC'});}
   }});
+  f.source.discoverFolders = async () => ['77','78'].map(id => ({id,name:'夹 '+id,count:1}));
   await f.discover();
   f.library.write(db=>{
     db.exec("INSERT INTO download_auth VALUES(1,'fixture')");
@@ -132,15 +135,52 @@ test('HTTPS linked reads wait for verified NAS metadata then resume into the sel
   await f.downloads.run();
   assert.equal(f.downloads.store.resources(A).length,2);
   fail=true;
-  const batch=await f.start(total,{followFolders:['77']});
-  for(let i=0;i<500 && !f.library.read(db=>db.prepare('SELECT error FROM archive_state WHERE work_id=?').get(A)?.error);i++)await delay(10);
-  assert.equal((await f.client.query('read-job',{jobId:batch.jobId})).status,'finalizing');
+  const handlers = new Map();
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const lock = withWorkFiles(f.downloads.layout, A, async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  await entered.promise;
+  let organizingPolls = 0;
+  registerReadHandlers({
+    ipc: (key, _scope, fn) => handlers.set(key, fn),
+    client: f.client,
+    notify(view) {
+      if (fail && view.delta && view.collector.readProgress.stage === 'organizing') {
+        assert.equal(view.collector.collectionBatch.running, true);
+        assert.equal(view.collector.collectionBatch.currentName, '总收藏');
+        if (++organizingPolls === 2) release.resolve();
+      }
+    }
+  });
+  let blocked;
+  try {
+    blocked = await handlers.get('sync')({mode:'full', syncCollections:true});
+  } finally {
+    release.resolve();
+    await lock;
+  }
+  assert.ok(organizingPolls >= 2);
+  const original = blocked.collectionReadInfo.__all__.full;
+  const batch = blocked.collector.collectionBatch;
+  assert.equal(batch.status, 'finalizing');
+  assert.equal(original.pendingLinkedFolders, 1);
+  assert.match(original.reason, new RegExp(A + '.*磁盘空间不足'));
+  assert.equal(batch.items[0].message, original.reason);
+  assert.equal(batch.message, original.reason);
   assert.equal(f.calls.filter(call=>call.source.kind==='collection').length,0);
   assert.equal(f.library.read(db=>db.prepare("SELECT status FROM read_finalizers WHERE work_id=?").get(A).status),'pending');
+  await f.cmd('add-folders', { ids: ['78'] });
+  await f.downloads.run();
   fail=false;
-  await f.cmd('control-read',{jobId:batch.jobId,action:'resume'});
-  let summary;
-  for(let i=0;i<800;i++){summary=await f.client.query('read-job',{jobId:batch.jobId});if(summary.status==='complete')break;await delay(10);}
+  const resumed = await handlers.get('sync')({mode:'full', resume:true, syncCollections:true,
+    checkpoint:{jobId:original.batchId,stepId:original.token}});
+  const summary = resumed.collector.collectionBatch;
+  assert.deepEqual(summary.steps.map(step=>step.scope), ['__all__','77']);
+  assert.equal(summary.jobId, batch.jobId);
+  assert.equal(summary.steps[0].token, original.token);
+  assert.equal(f.calls.filter(call=>call.source.kind==='total').length,1);
   assert.equal(summary.status,'complete',JSON.stringify(summary));
   assert.equal(f.calls.filter(call=>call.source.kind==='collection').length,1);
   assert.deepEqual(f.library.read(db=>db.prepare('SELECT status FROM read_finalizers WHERE work_id=? ORDER BY rowid').all(A)).map(row=>row.status),['complete','complete']);
@@ -148,6 +188,32 @@ test('HTTPS linked reads wait for verified NAS metadata then resume into the sel
   assert.equal(rows.filter(row=>row.kind==='image').length,1);
   const meta=rows.find(row=>row.key==='metadata');
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.downloads.layout.media,meta.relative_path))).collectionId,'77');
+});
+
+test('resuming a saved linked total with completed folders reads only its unfinished original folder', async t => {
+  const f = await fixture(t);
+  f.source.discoverFolders = async () => ['77','78','79'].map(id => ({id,name:id,count:1}));
+  await f.discover();
+  await f.cmd('add-folders', {ids:['78']});
+  f.rows(scope => {
+    if (scope.id === '78') throw Error('fixture disconnected');
+    return {ids:[A]};
+  });
+  const {jobId} = await f.start(total,{followFolders:true});
+  const previous = await f.done(jobId);
+  assert.deepEqual(previous.steps.map(s=>s.status),['complete','complete','paused']);
+  const checkpoint = {jobId,stepId:previous.steps[0].token};
+  // A previous client can leave the completed total selected after resuming only that step.
+  f.library.write(db => db.prepare('UPDATE read_batches SET selected_step=? WHERE id=?').run(checkpoint.stepId, jobId));
+  await f.cmd('add-folders',{ids:['79']});
+  f.rows(()=>({ids:['999']}));
+  const offset = f.calls.length, handlers = new Map();
+  registerReadHandlers({ipc:(key,_scope,fn)=>handlers.set(key,fn),client:f.client,notify:()=>{}});
+  const view = await handlers.get('sync')({mode:'full',resume:true,checkpoint});
+  assert.deepEqual(f.calls.slice(offset).map(call=>call.source.id),['78']);
+  assert.equal(view.collector.collectionBatch.status,'complete');
+  assert.equal(view.collector.collectionBatch.jobId,jobId);
+  assert.deepEqual(view.collector.collectionBatch.steps.map(s=>s.token),previous.steps.map(s=>s.token));
 });
 
 test('HTTPS linked batch restores each relation and reports one unique work, with durable detail and idempotent start', async (t) => {
