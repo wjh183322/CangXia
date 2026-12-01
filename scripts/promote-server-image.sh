@@ -5,6 +5,8 @@ registry=ghcr.io/wjh183322/cangxia-server
 pkg=users/wjh183322/packages/container/cangxia-server
 [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag && "$GITHUB_REPOSITORY" == "$repo" &&
    "$GITHUB_ACTOR" == wjh183322 && "$GITHUB_TRIGGERING_ACTOR" == wjh183322 ]]
+# This temporary distribution is intentionally isolated from stable promotions.
+[[ "$GITHUB_REF_NAME" == server-candidate-public-* ]]
 component=both
 if [[ "$GITHUB_REF_NAME" =~ ^server-candidate-(nas-)?(private|public)-([0-9]+)-([0-9a-f]{40})$ ]]; then
   action=candidate visibility=${BASH_REMATCH[2]} run=${BASH_REMATCH[3]} revision=${BASH_REMATCH[4]}
@@ -17,7 +19,7 @@ if [[ "$action" == candidate ]]; then
   info=$(gh api "repos/$repo/actions/runs/$run")
   jq -e --arg sha "$revision" --arg repo "$repo" '
    .event=="push" and .conclusion=="success" and .head_sha==$sha and .head_repository.full_name==$repo and
-   .head_branch=="codex/server-edition-full" and .path==".github/workflows/server-edition-full.yml"' <<< "$info" >/dev/null
+   .head_branch=="codex/backfill-0.4.5" and .path==".github/workflows/server-edition-full.yml"' <<< "$info" >/dev/null
 else
   # Commit statuses outlive Actions artifacts/logs. The workflow identity, source,
   # exact candidate run/attempt, distribution scope and registry manifest must all match.
@@ -38,7 +40,7 @@ if ! command -v skopeo >/dev/null; then
 fi
 echo "$GH_TOKEN" | skopeo login -u wjh183322 --password-stdin ghcr.io >/dev/null
 version=$(jq -er '.version' server/package.json)
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+[[ "$version" == '0.4.5-backfill.1' && "$visibility" == public && "$action" == candidate ]]
 root=release/server-linux
 mkdir -p "$root"
 raw_digest() { skopeo inspect --raw "$1" | sha256sum | awk '{print "sha256:"$1}'; }
@@ -57,7 +59,7 @@ if [[ "$action" == candidate ]]; then
   metadata="$root/candidate.json"
   jq -e --arg v "$version" --arg s "$revision" --arg r "$GITHUB_RUN_ID" --arg a "$GITHUB_RUN_ATTEMPT" '
    .version==$v and .protocolVersion==1 and .sourceRevision==$s and .run==$r and .attempt==$a' "$metadata" >/dev/null
-  tag="$version-rc.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+  tag="$version"
   digest=$(jq -er '.digest|select(test("^sha256:[0-9a-f]{64}$"))' "$metadata")
   config=$(jq -er '.configDigest|select(test("^sha256:[0-9a-f]{64}$"))' "$metadata")
 else
@@ -80,14 +82,7 @@ if [[ "$action" == candidate ]]; then
   else [[ "$code" == 200 ]]; fi
   check_visibility || { echo "Cannot verify $registry has the approved visibility ($visibility). Check the package settings before retrying." >&2; exit 1; }
   tags=$(skopeo list-tags "docker://$registry")
-  # Each new candidate run releases a new NAS version. Retries of the same
-  # approved run keep their version and use a new attempt suffix.
-  jq -e --arg v "$version" --arg run "$GITHUB_RUN_ID" '
-    def parts: split(".") | map(tonumber);
-    [ (.Tags // [])[] | capture("^(?<v>[0-9]+\\.[0-9]+\\.[0-9]+)(?:-rc\\.(?<run>[0-9]+)\\.[0-9]+)?$")
-      | select(.run != $run) | .v | parts ] | all(. < ($v | parts))' <<< "$tags" >/dev/null || {
-    echo "Increment the NAS package version before publishing another update." >&2; exit 1;
-  }
+  # The dedicated prerelease tag is immutable; existing content must match the sealed digest.
   if jq -e --arg t "$tag" '(.Tags // [])|index($t)!=null' <<< "$tags" >/dev/null; then
     check "docker://$registry:$tag"
   else skopeo copy --preserve-digests "$archive" "docker://$registry:$tag"; fi

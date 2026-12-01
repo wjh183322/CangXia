@@ -34,13 +34,13 @@ for(const path of ["/approved","/approved/sources","/approved/restores","/approv
  assert.throws(()=>fs.writeFileSync(path+"/forbidden","test"),e=>e.code==="EROFS"||e.code==="EACCES");
 for(const path of ["/rehearsal/targets","/rehearsal/reports"]){fs.writeFileSync(path+"/probe","test");fs.unlinkSync(path+"/probe");}'
 "${compose[@]}" down --timeout 20
-# The installed 0.4.3 candidate must be able to skip 0.4.4 and retain its library.
-old_image='ghcr.io/wjh183322/cangxia-server@sha256:a24710197556a738798020c90201628f7a38658db739ad5114b5ff216e28aa9d'
+# Exercise both directions on a populated ordinary 0.4.5 volume.
+old_image='ghcr.io/wjh183322/cangxia-server@sha256:ad337586d9d33c45d0f445148eabc446cdfaa0a4d09906e477b8cf76995c0ed1'
 docker pull "$old_image"
 export CANGXIA_LIBRARY="$seed/library" CANGXIA_CONFIG="$seed/config"
 mkdir -m 700 "$CANGXIA_LIBRARY" "$CANGXIA_CONFIG" "$CANGXIA_LIBRARY/CREATE-NEW-CANGXIA" "$CANGXIA_CONFIG/CREATE-NEW-CANGXIA"
 CANGXIA_IMAGE="$old_image" up
-test "$("${compose[@]}" exec -T server node -p 'require("/opt/cangxia/build-info.json").version')" = '0.4.3'
+test "$("${compose[@]}" exec -T server node -p 'require("/opt/cangxia/build-info.json").version')" = '0.4.5'
 "${compose[@]}" down --timeout 20
 CANGXIA_IMAGE="$old_image" fixture_run seed
 identity_before=$(sha256sum "$CANGXIA_CONFIG/identity/"*.json "$CANGXIA_CONFIG/identity/server.crt" "$CANGXIA_CONFIG/identity/library-id" "$CANGXIA_LIBRARY/cangxia-server/identity.json")
@@ -48,7 +48,14 @@ up
 test "$("${compose[@]}" exec -T server node -p 'require("/opt/cangxia/build-info.json").version')" = "$(jq -r .version server/package.json)"
 node tests/server-edition/compose-fixture.mjs populated "$CANGXIA_LIBRARY" "$CANGXIA_CONFIG/identity"
 test "$identity_before" = "$(sha256sum "$CANGXIA_CONFIG/identity/"*.json "$CANGXIA_CONFIG/identity/server.crt" "$CANGXIA_CONFIG/identity/library-id" "$CANGXIA_LIBRARY/cangxia-server/identity.json")"
-echo 'Direct upgrade from 0.4.3 verified'
+# Reopen the same populated volume with the published ordinary image.
+"${compose[@]}" down --timeout 20
+CANGXIA_IMAGE="$old_image" up
+test "$("${compose[@]}" exec -T server node -p 'require("/opt/cangxia/build-info.json").version')" = '0.4.5'
+node tests/server-edition/compose-fixture.mjs populated "$CANGXIA_LIBRARY" "$CANGXIA_CONFIG/identity"
+test "$identity_before" = "$(sha256sum "$CANGXIA_CONFIG/identity/"*.json "$CANGXIA_CONFIG/identity/server.crt" "$CANGXIA_CONFIG/identity/library-id" "$CANGXIA_LIBRARY/cangxia-server/identity.json")"
+echo 'BACKFILL_ROUNDTRIP_OK'
+"${compose[@]}" down --timeout 20
 up
 node tests/server-edition/compose-fixture.mjs populated "$CANGXIA_LIBRARY" "$CANGXIA_CONFIG/identity"
 test "$identity_before" = "$(sha256sum "$CANGXIA_CONFIG/identity/"*.json "$CANGXIA_CONFIG/identity/server.crt" "$CANGXIA_CONFIG/identity/library-id" "$CANGXIA_LIBRARY/cangxia-server/identity.json")"

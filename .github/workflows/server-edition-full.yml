@@ -1,13 +1,13 @@
 name: Server edition candidate
 on:
   push:
-    branches: [codex/server-edition-full]
+    branches: [codex/backfill-0.4.5]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   windows:
-    if: github.ref == 'refs/heads/codex/server-edition-full'
+    if: github.ref == 'refs/heads/codex/backfill-0.4.5'
     runs-on: windows-2025
     timeout-minutes: 65
     steps:
@@ -48,7 +48,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   linux:
-    if: github.ref == 'refs/heads/codex/server-edition-full'
+    if: github.ref == 'refs/heads/codex/backfill-0.4.5'
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:

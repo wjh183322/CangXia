@@ -15,7 +15,7 @@ export function completedCandidate(needs,{revision,run}) {
   assert.equal(record.action,'candidate');assert.equal(record.sourceRevision,revision);
   assert.equal(record.run,run);assert.match(record.attempt,/^[1-9]\d*$/);
   assert.equal(record.component,component);assert.equal(record.version,nasVersion);assert.equal(record.protocolVersion,1);
-  assert.equal(record.visibility,visibility);assert.equal(record.tag,nasVersion+'-rc.'+run+'.'+record.attempt);
+  assert.equal(record.visibility,visibility);assert.equal(record.tag,nasVersion);
   assert.match(record.digest,/^sha256:[0-9a-f]{64}$/);assert.match(record.configDigest,/^sha256:[0-9a-f]{64}$/);
   return record;
 }

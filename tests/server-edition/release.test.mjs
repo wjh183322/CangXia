@@ -72,8 +72,8 @@ import {completedCandidate} from '../../scripts/server-distribution-ready.mjs';
 test('promotable status requires the completed public Windows delivery and the matching registered attempt',()=>{
   const revision='a'.repeat(40), run='9';
   function needs(visibility,windows,component='both'){
-    const receipt=JSON.stringify({sourceRevision:revision,run,attempt:'1',version:'0.4.5',protocolVersion:1,
-      action:'candidate',component,visibility,tag:'0.4.5-rc.9.1',digest:'sha256:'+'e'.repeat(64),configDigest:'sha256:'+'b'.repeat(64)});
+    const receipt=JSON.stringify({sourceRevision:revision,run,attempt:'1',version:'0.4.5-backfill.1',protocolVersion:1,
+      action:'candidate',component,visibility,tag:'0.4.5-backfill.1',digest:'sha256:'+'e'.repeat(64),configDigest:'sha256:'+'b'.repeat(64)});
     return {approval:{result:'success',outputs:{action:'candidate',visibility,component}},registry:{result:'success',outputs:{receipt}},
       'public-windows':{result:windows}};
   }
