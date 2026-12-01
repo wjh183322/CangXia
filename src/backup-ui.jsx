@@ -1,5 +1,4 @@
 import React,{useState} from 'react';
-import { BackfillReports } from './backfill-ui.jsx';
 const labels={stateError:'本机状态保存失败',upgrade:'NAS 服务需要升级',mediaConflict:'媒体内容有差异',unconfigured:'尚未连接',checking:'正在比对',synced:'已同步',coversPending:'封面待备份',pending:'本机资料待同步',waitingIdle:'等待空闲备份',syncing:'正在同步',readonly:'只读使用',offline:'无法检查',conflict:'双方都有更新',remoteChanges:'NAS 有更新'};
 export function BackupStatus({storage={},onOpen}){const warning=!storage.writable&&storage.phase!=='checking';return <button className={`backup-status-pill ${warning?'warning':''}`} onClick={onOpen}><span className="status-dot"/>{labels[storage.phase]||'同步状态'}{storage.pending&&['offline','stateError'].includes(storage.phase)?' · 有待同步内容':''}</button>;}
 export function BackupPanel({storage={},busy,api,onUpdated,onImport,onConflict}){
@@ -74,7 +73,6 @@ export function ServerBackupResponsibility({ api }) {
   return (
     <section>
       <h3>备份与还原</h3>
-      <BackfillReports api={api}/>
       <p>
         用绿联「同步与备份」备份已核验的数据库快照和同一恢复点的媒体目录。还原到独立目录后，可在此核对文件。
       </p>

@@ -161,7 +161,7 @@ function projectMetadata(source, proof, workId) {
   return redacted.length ? { redacted, body: JSON.stringify(value, null, 2) } : {};
 }
 
-export async function reconcile(sources, uid,{guard=()=>{},signal=new AbortController().signal, onEvidence}={}) {
+export async function reconcile(sources, uid,{guard=()=>{},signal=new AbortController().signal}={}) {
   const check=()=>{signal.throwIfAborted();guard();};
   const groups = new Map(),
     hdClaims = new Map(),
@@ -181,7 +181,7 @@ export async function reconcile(sources, uid,{guard=()=>{},signal=new AbortContr
   }
   function protect(type, key, reason) {
     denied.set(ident(type, key), reason);
-    onEvidence?.({type:'protection', table:type, key, reason});
+
   }
   function scope(s, reason) {
     normalizeScope(s);
@@ -219,7 +219,7 @@ export async function reconcile(sources, uid,{guard=()=>{},signal=new AbortContr
     for (const f of source.files)
       if (f.relative.includes('/')) unlinked.set(index + '/' + f.relative, { origin, path: f.relative });
     function add(type, key, value, work = null) {
-      onEvidence?.({type, key, value, work});
+
       const id = ident(type, key);
       if (!groups.has(id)) groups.set(id, { type, key, work, variants: [] });
       groups.get(id).variants.push({ origin, historical, value });
@@ -300,7 +300,7 @@ export async function reconcile(sources, uid,{guard=()=>{},signal=new AbortContr
           k = sk + '/' + id;
         if (b.hidden) legacyFlags.push({ origin, s: { workId: id, kind: 'author', sourceId: sid } });
         if (pos === null || !Number.isSafeInteger(pos) || pos < 0) {
-          onEvidence?.({type:'member',key:k,work:id,value:{source:sk,position:null}});
+
           issue(origin, 'member', k, '旧库未确认排序，保留待核对');
           return;
         }
@@ -856,15 +856,6 @@ export async function reconcile(sources, uid,{guard=()=>{},signal=new AbortContr
     const key = id + '/' + a.key,
       h = output.get(ident('home', id))?.value;
     const reason = denied.get(ident('files', id)) || denied.get(ident('downloads', id));
-    // A collection preview may report a standalone, indexed thumbnail or saved soundtrack
-    // even when there is no eligible destination home for a full migration.
-    if (onEvidence && !h && !reason && !home && (a.key === 'thumbnail' || a.key === 'audio')) {
-      const proof = fromObject ? objectFiles.get(a.sha256) : files.get(localRelative);
-      if (proof?.size > 0 && proof.size === a.size && proof.sha256 === a.sha256 &&
-          (a.key !== 'audio' || (musicId && musicId === output.get(ident('work', id))?.value.music?.id)))
-        onEvidence({type:'standaloneAsset',work:id,value:{key:a.key,kind:a.kind,
-          size:proof.size,sha256:proof.sha256,relative:a.file,from:proof}});
-    }
     if (
       reason ||
       historical ||
@@ -907,14 +898,6 @@ export async function reconcile(sources, uid,{guard=()=>{},signal=new AbortContr
       !proof.size ||
       (legacyHD && (a.kind !== 'image' || a.sha256 !== proof.sha256 || a.key !== 'cover-hd-'+proof.sha256.slice(0,16)))
     ) {
-      if (onEvidence) {
-        const location = fromObject ? (hashRe.test(a.sha256) ? 'objects/' + a.sha256 : null)
-          : localRelative ?? source.media + '/' + relative;
-        const missing = location && !files.has(location);
-        onEvidence({type:'uncheckedAsset',work:id,value:{key:a.key,kind:a.kind,
-          size:a.size??null,sha256:a.sha256??null,status:missing?'missing':'invalid',
-          reason:missing?'已检查封存位置，未发现登记文件':'登记、大小或摘要不匹配'}});
-      }
       issue(origin, 'asset', key, '文件缺失、大小或哈希不匹配');
       continue;
     }

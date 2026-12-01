@@ -23,9 +23,6 @@
 !scripts/cover-frame.py
 !server/archive.mjs
 !server/avif-dimensions.mjs
-!server/backfill-evidence.mjs
-!server/backfill-preview.mjs
-!server/backfill-report.mjs
 !server/build-info.mjs
 !server/catalogue.mjs
 !server/cover-helper.py

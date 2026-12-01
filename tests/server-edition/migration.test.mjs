@@ -569,6 +569,16 @@ test('desktop IPC uses the authenticated owner and worker to approve a named off
     throw Error('worker did not complete');
   };
   assert.deepEqual((await ipc({ action: 'list' })).sources, ['desktop']);
+  // Existing reports from a different distribution stay on disk and outside this interface.
+  const externalId = randomUUID(), externalDir = path.join(root, 'reports', externalId);
+  fs.mkdirSync(externalDir);
+  const request = JSON.stringify({ accountId: 'family', uid, action: 'external-preview', started: '2026-01-01' });
+  fs.writeFileSync(path.join(externalDir, 'request.json'), request);
+  assert.deepEqual((await ipc({ action: 'list' })).jobs, []);
+  for (const action of ['status', 'cancel']) await assert.rejects(ipc({ action, id: externalId }));
+  await assert.rejects(ipc({ action: 'external-preview' }));
+  assert.equal(fs.readFileSync(path.join(externalDir, 'request.json'), 'utf8'), request);
+
   const sources = ['desktop'],
     target = 'trial',
     args = { sources, target };
