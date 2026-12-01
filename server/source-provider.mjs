@@ -206,6 +206,8 @@ export async function openOfficialProvider(
     let startup = !forLogin,
       clicked = false;
     let startupNav;
+    let openingSavedPage = !!saved && !forLogin;
+    let reloadableDocument = null;
     const protocol = await context.newCDPSession(page);
     await protocol.send('Page.enable');
     const { frameTree } = await protocol.send('Page.getFrameTree');
@@ -214,6 +216,7 @@ export async function openOfficialProvider(
     function revokeNavigation() {
       login = null;
       startupNav = null;
+      reloadableDocument = null;
       manualPanel = null;
       pendingRead = null;
     }
@@ -226,7 +229,14 @@ export async function openOfficialProvider(
         return exact;
       }
       const view = login;
-      if (!view) return false;
+      if (!view) {
+        // A saved session can reload /user/self before the first DOM is ready.
+        const reload = openingSavedPage && reloadableDocument === key && exact &&
+          page.url() === home && !startupNav && !signal.aborted;
+        reloadableDocument = null;
+        if (reload) startupNav = { request: req, initial: false };
+        return reload;
+      }
       try {
         view.check();
         signal.throwIfAborted();
@@ -258,6 +268,8 @@ export async function openOfficialProvider(
       key = 'cx' + randomUUID();
       manualPanel = null;
       const nav = login?.navigation;
+      reloadableDocument = openingSavedPage && startupNav?.initial && startupNav.confirmed &&
+        startupNav.request.url() === home && frame.url === home ? key : null;
       startupNav = null;
       if (!nav || !nav.confirmed || frame.url !== nav.request.url()) {
         login = null;
@@ -420,6 +432,8 @@ export async function openOfficialProvider(
       return true;
     }
     page.on('response', (response) => {
+      if (startupNav?.request === response.request())
+        startupNav.confirmed = response.status() === 200 && response.url() === home;
       const confirmation = confirmationRequests.get(response.request());
       if (confirmation && confirmation === attempt?.confirmation) {
         if (response.status() === 200) confirmation.responded = true;
@@ -471,7 +485,14 @@ export async function openOfficialProvider(
       await (allowed ? route.fallback() : route.abort(preserveBlank ? 'aborted' : undefined)).catch(() => {});
     });
     // beginLogin starts its own navigation with the holder and reload checks in place.
-    if (!forLogin) await page.goto(home, { waitUntil: 'domcontentloaded', timeout: 15000 });
+    if (!forLogin) {
+      try {
+        await page.goto(home, { waitUntil: 'domcontentloaded', timeout: 15000 });
+      } finally {
+        openingSavedPage = false;
+        reloadableDocument = null;
+      }
+    }
     async function fixed(fn, observeBootstrap = false, opening = false) {
       const initial = key,
         view = login;

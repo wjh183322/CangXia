@@ -339,6 +339,37 @@ test('first login navigates only after the holder opens it and handles an immedi
   assert.equal((await provider.loginView()).phase, 'loading');
 });
 
+test('saved-account startup handles one early self-page reload before checking the actual UID', async t => {
+  const {createRequire} = await import('node:module');
+  const {chromium} = createRequire(new URL('../../server/package.json',import.meta.url))('playwright-core');
+  const {openOfficialProvider} = await import('../../server/source-provider.mjs');
+  const engine = await chromium.launch({headless:true, chromiumSandbox:process.platform === 'linux'});
+  t.after(() => engine.close());
+  const saved = {cookies:[{name:'sessionid',value:'fixture',domain:'www.douyin.com',path:'/',
+    expires:-1,httpOnly:true,secure:true,sameSite:'Lax'}],origins:[]};
+  const context = await engine.newContext({storageState:saved});
+  const home = 'https://www.douyin.com/user/self';
+  let documents = 0, identities = 0;
+  await context.route('**/*', route => {
+    const req = route.request();
+    if (req.url() === home) {
+      documents++;
+      return route.fulfill({contentType:'text/html',body:documents === 1
+        ? '<script>location.reload()</script>' : '<body>ready</body>'});
+    }
+    assert.equal(new URL(req.url()).pathname,'/aweme/v1/web/user/profile/self/');
+    identities++;
+    return route.fulfill({json:{status_code:0,user:{uid:'12345',nickname:'样本'}}});
+  });
+  const signal = new AbortController().signal;
+  const provider = await openOfficialProvider(saved,signal,{createContext:async () => context});
+  t.after(() => provider.close());
+  assert.deepEqual(await provider.self(signal),{uid:'12345',nickname:'样本'});
+  assert.equal(identities,1);
+  await assert.rejects(context.pages()[0].goto(home,{timeout:2000}));
+  assert.equal(documents,2);
+});
+
 test('official self lookup distinguishes temporary upstream failures from expired, refused and limited credentials', async t => {
   const {createRequire} = await import('node:module');
   const {chromium} = createRequire(new URL('../../server/package.json', import.meta.url))('playwright-core');
