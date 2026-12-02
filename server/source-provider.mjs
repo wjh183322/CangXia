@@ -41,20 +41,22 @@ const sourceFailure = () =>
   new SourceError('SOURCE_BROWSER', 'NAS 无法打开抖音官方页面，请检查浏览器和网络。');
 const unsupported = () => new SourceError('MANUAL_UNAVAILABLE', '当前验证控件已变化，请重新查看抖音的提示。');
 
-// The official page attaches these transport fields to its own collection
+// The official page attaches these transport fields to its own source
 // fetches. Compare the reserved business parameters; send the original
 // browser request unchanged. All other routes retain exact URL matching.
-const collectionTransportFields = new Set([
+const pageTransportFields = new Set([
   'verifyFp', 'fp', 'a_bogus', 'uifid', 'timestamp', 'x-secsdk-web-signature'
 ]);
-const collectionReads = new Map([
+const decoratedReads = new Map([
   ['/aweme/v1/web/collects/list/', '读取收藏夹目录'],
   ['/aweme/v1/web/collects/video/list/', '读取收藏夹内作品'],
-  ['/aweme/v1/web/aweme/listcollection/', '读取总收藏']
+  ['/aweme/v1/web/aweme/listcollection/', '读取总收藏'],
+  ['/aweme/v1/web/user/profile/other/', '核对作者主页'],
+  ['/aweme/v1/web/aweme/post/', '读取作者作品']
 ]);
 function readUrlDifference(reserved, actual) {
   if (actual.href === reserved) return null;
-  if (!collectionReads.has(actual.pathname)) return '请求地址不同';
+  if (!decoratedReads.has(actual.pathname)) return '请求地址不同';
   const expected = new URL(reserved);
   if (actual.origin !== expected.origin || actual.pathname !== expected.pathname ||
       actual.hash || actual.username || actual.password) return '请求地址不同';
@@ -65,7 +67,7 @@ function readUrlDifference(reserved, actual) {
     seen.add(key);
     if (expected.searchParams.has(key)) {
       if (value !== expected.searchParams.get(key)) return '读取参数已改变';
-    } else if (!collectionTransportFields.has(key)) return '含未识别的附加参数';
+    } else if (!pageTransportFields.has(key)) return '含未识别的附加参数';
   }
   for (const key of expected.searchParams.keys()) if (!seen.has(key)) return '缺少读取参数';
   return null;
@@ -547,7 +549,7 @@ export async function openOfficialProvider(
       stop.throwIfAborted();
       const observed = { ...request, stop };
       const route = new URL(request.url).pathname;
-      const stage = route === selfRoute ? '核验抖音账号' : collectionReads.get(route) ?? '读取抖音来源';
+      const stage = route === selfRoute ? '核验抖音账号' : decoratedReads.get(route) ?? '读取抖音来源';
       pendingRead = observed;
       stop.addEventListener('abort', cancel, { once: true });
       try {

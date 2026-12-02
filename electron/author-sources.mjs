@@ -15,7 +15,7 @@ export function authorURL(value){
 }
 export async function resolveAuthorLink(text,fetcher,signal){
   if(typeof text!=='string'||text.length>6000)throw new Error('主页链接内容无效');
-  const match=text.match(/https:\/\/[^\s<>\]"，。]+/);
+  const match=text.replace(/https\\:\/\//g,'https://').match(/https:\/\/[^\s<>\]"“”‘’，。]+/);
   if(!match)throw new Error('请粘贴作者主页链接或主页分享文案');
   let url=authorURL(match[0]);
   const seen=new Set();

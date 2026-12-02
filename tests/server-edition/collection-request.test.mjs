@@ -9,6 +9,9 @@ const {chromium} = createRequire(new URL('../../server/package.json', import.met
 const folders = '/aweme/v1/web/collects/list/';
 const folderWorks = '/aweme/v1/web/collects/video/list/';
 const total = '/aweme/v1/web/aweme/listcollection/';
+const authorProfile = '/aweme/v1/web/user/profile/other/';
+const authorPosts = '/aweme/v1/web/aweme/post/';
+const authorId = 'MS4wLjABAAAA_SYNTHETIC_AUTHOR';
 
 test('Chromium sends the reserved collection read with page metadata and rejects business-field changes', async t => {
   const browser = await chromium.launch({headless:true, chromiumSandbox:process.platform === 'linux'});
@@ -19,6 +22,8 @@ test('Chromium sends the reserved collection read with page metadata and rejects
     const req = route.request(), url = new URL(req.url());
     if (url.pathname === '/user/self') return route.fulfill({contentType:'text/html', body:'<body>fixture</body>'});
     sent.push({url, method:req.method(), body:req.postData()});
+    if (url.pathname === authorProfile)
+      return route.fulfill({json:{status_code:0,user:{sec_uid:authorId,uid:'71',nickname:'样本作者'}}});
     const cursor = url.searchParams.get('cursor');
     return route.fulfill({json:url.pathname === folders ? {
       collects_list:[{collects_id:cursor === '0' ? '11' : '22', collects_name:cursor === '0' ? '一' : '二'}],
@@ -44,6 +49,8 @@ test('Chromium sends the reserved collection read with page metadata and rejects
       if (window.change === 'oversized') url.searchParams.set('fp','x'.repeat(9000));
       if (window.change === 'body') init = {...init,body:'cursor=999&count=30'};
       if (window.change === 'folder') url.searchParams.set('collects_id','another-folder');
+      if (window.change === 'author') url.searchParams.set('sec_user_id','another-author');
+      if (window.change === 'page') url.searchParams.set('max_cursor','999');
       if (window.change === 'method') init = {...init,method:'POST'};
       return original(url, init);
     };
@@ -73,4 +80,15 @@ test('Chromium sends the reserved collection read with page metadata and rejects
     await assert.rejects(provider.read(folderPage('30'),signal), {code:'SOURCE_REQUEST_CHANGED'});
   }
   assert.equal(sent.length,5);
+  await page.evaluate(() => {window.change=null;});
+  const who = await reads.lookupAuthor({signal}, '长按复制此条消息，打开抖音搜索，查看TA的更多作品。 https://www.douyin.com/user/' + authorId);
+  assert.deepEqual(who,{id:authorId,uid:'71',name:'样本作者'});
+  const authorPage = apiRequest(authorPosts,{params:{sec_user_id:authorId,max_cursor:'30',count:20,locate_query:false,publish_video_strategy_type:2}});
+  assert.equal((await provider.read(authorPage,signal)).status,200);
+  assert.deepEqual(sent.slice(-2).map(x=>[x.url.pathname,x.url.searchParams.get('sec_user_id')]),[[authorProfile,authorId],[authorPosts,authorId]]);
+  for(const change of ['author','page','method','unknown','duplicate-extra']){
+    await page.evaluate(value=>{window.change=value;},change);
+    await assert.rejects(provider.read(authorPage,signal),{code:'SOURCE_REQUEST_CHANGED'});
+  }
+  assert.equal(sent.length,7);
 });

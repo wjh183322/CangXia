@@ -4,6 +4,16 @@ import fs from 'node:fs';import os from 'node:os';import path from 'node:path';i
 import {Store} from '../electron/store.mjs';import {Collector} from '../electron/account-collector.mjs';import {AuthorReader} from '../electron/author-reader.mjs';
 import {authorId,resolveAuthorLink} from '../electron/author-sources.mjs';import {apiRequest} from '../electron/browser-api.mjs';import {SnapshotFeed} from '../electron/snapshot-feed.mjs';import {mergeState} from '../electron/state-patch.mjs';import {DownloadQueue} from '../electron/downloads.mjs';
 const ID='MS4wLjABAAAA_SYNTHETIC_AUTHOR',OTHER='MS4wLjABAAAA_OTHER_AUTHOR';
+test('Chinese author share text accepts ordinary and escaped HTTPS colons inside quotation marks',async()=>{
+  for(const scheme of ['https:', 'https\\:']){
+    const text='“长按复制此条消息，打开抖音搜索，查看TA的更多作品。 '+scheme+'//v.douyin.com/fixture/”';
+    const author=await resolveAuthorLink(text,async link=>{
+      assert.equal(link,'https://v.douyin.com/fixture/');
+      return new Response(null,{status:302,headers:{location:'https://www.douyin.com/user/'+ID}});
+    });
+    assert.equal(author.id,ID);
+  }
+});
 const raw=(n,who=ID)=>({aweme_id:String(n),desc:'作者测试 '+n,author:{uid:who===ID?'777':'888',sec_uid:who,nickname:'示例作者'},images:[{url_list:['https://p3.douyinpic.com/synthetic.jpg']}],create_time:1000+Number(n)});
 const page=(items,more=0,cursor='0')=>({status_code:0,aweme_list:items,has_more:more,max_cursor:cursor});
 async function fixture(t,fetcher){
