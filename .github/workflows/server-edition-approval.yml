@@ -102,7 +102,7 @@ jobs:
 
   github-release:
     needs: [approval, registry, public-windows, candidate-ready]
-    if: needs.approval.outputs.visibility == 'public' && needs.approval.outputs.component == 'both' && fromJSON(needs.registry.outputs.receipt).version == '0.4.6'
+    if: needs.approval.outputs.action == 'candidate' && needs.approval.outputs.visibility == 'public' && needs.approval.outputs.component == 'both'
     runs-on: ubuntu-24.04
     permissions: {contents: write, actions: read}
     steps:
@@ -112,36 +112,35 @@ jobs:
         with:
           name: owner-approved-public-windows-${{ github.sha }}
           path: release/files
-      - name: Publish the verified Windows executables and pinned NAS kit
+      - name: Publish the verified Windows executables and NAS kits
         env:
           GH_TOKEN: ${{ github.token }}
           RECEIPT: ${{ needs.registry.outputs.receipt }}
         run: |
           set -euo pipefail
-          cd release/files
+          node scripts/verify-server-release-files.mjs release/files
+          w=$(jq -er '.version' package.json)
           v=$(jq -er '.version' <<<"$RECEIPT")
+          test "$v" = "$(jq -er '.version' server/package.json)"
           d=$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' <<<"$RECEIPT")
-          jq -e --arg sha "$GITHUB_SHA" --arg v "$v" '.sourceRevision==$sha and .version==$v' candidate.json >/dev/null
-          for f in *.exe; do
-            echo "$(jq -er --arg f "$f" '.files[$f]' candidate.json)  $f" | sha256sum -c -
-          done
-          cd ../..
           sed -i -E "s#(x-image: .+@)sha256:[0-9a-f]{64}#\1$d#" deploy/ugos-rc/compose.yaml
-          sed -i "s/0\.4\.5/$v/g" deploy/ugos-rc/安装说明.txt
+          sed -i -E "s/(藏匣 NAS )[0-9.]+ /\1$v /; s/(藏匣服务版客户端 )[0-9.]+。/\1$w。/" deploy/ugos-rc/安装说明.txt
+          grep -F "藏匣 NAS $v 公开候选" deploy/ugos-rc/安装说明.txt >/dev/null
+          grep -F "藏匣服务版客户端 $w。" deploy/ugos-rc/安装说明.txt >/dev/null
           kit="CangXia-Server-$v-UGOS.zip"
           python3 deploy/ugos-rc/package.py "release/files/$kit"
           unzip -p "release/files/$kit" cangxia-server/compose.yaml | grep -F "ghcr.io/wjh183322/cangxia-server@$d" >/dev/null
           cd release/files
           jq . <<<"$RECEIPT" > receipt.json
-          sha256sum *.exe "$kit" receipt.json > SHA256SUMS.txt
+          files=("CangXia-Server-$w-Setup-x64.exe" "CangXia-Server-$w-Windows-x64.exe" "CangXia-Server-$v-NAS.zip" "$kit" candidate.json receipt.json)
+          sha256sum "${files[@]}" > SHA256SUMS.txt
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          Windows 与 NAS 常规版。设置页保留日常备份还原与迁移彩排。支持继续打开 0.4.5 的资料库。
+          Windows $w 与 NAS $v 常规版。
 
           Windows 免安装版请选择 Windows-x64.exe。首次安装绿联 NAS 使用 UGOS.zip。
-          已部署的项目只需替换 Compose 的镜像引用并重建服务，沿用现有目录和端口。
+          通用 Compose 用户请选择 NAS.zip，将 CANGXIA_IMAGE 设为下方镜像引用。已部署的项目沿用现有目录和端口。
 
           \`ghcr.io/wjh183322/cangxia-server@$d\`
           EOF
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --prerelease --latest=false --title '藏匣服务版 0.4.6 · 常规公开候选' --notes-file "$RUNNER_TEMP/notes.md"
-          gh release upload "$GITHUB_REF_NAME" *.exe "$kit" receipt.json SHA256SUMS.txt
-          gh release edit "$GITHUB_REF_NAME" --draft=false --prerelease --latest=false
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" SHA256SUMS.txt --verify-tag --prerelease --latest=false \
+            --title "藏匣 Windows $w · NAS $v（常规公开候选）" --notes-file "$RUNNER_TEMP/notes.md"

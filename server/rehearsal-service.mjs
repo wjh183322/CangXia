@@ -258,6 +258,9 @@ export function createRehearsals({ root, liveRoot, inputsRoot=root, configuratio
     handle(session, accountId, input = {}) {
       const config = requireConfig();
       owner(config, session, accountId);
+      // Only the retired report interface sends a kind or section. Its cancel request
+      // carries only an ID, so never expose ordinary job IDs through that interface.
+      if (input.kind !== undefined || input.section !== undefined) throw Error('不支持此报告类型。');
       const reports = checkRehearsalPaths(root, inputsRoot, liveRoot, config, input.target);
       if (input.action === 'list') {
         const jobs = fs
@@ -266,6 +269,8 @@ export function createRehearsals({ root, liveRoot, inputsRoot=root, configuratio
           .map((id) => ({ id, ...readJson(child(reports, id + '/request.json')) }))
           .filter((r) => jobActions.has(r.action) && r.accountId === accountId && r.uid === config.uid)
           .sort((a, b) => b.started.localeCompare(a.started));
+        const page = input.page ?? 1, pages = Math.max(1, Math.ceil(jobs.length / 50));
+        if (!Number.isSafeInteger(page) || page < 1 || page > pages) throw Error('报告页码无效。');
         return {
           sources: Object.keys(config.sources).sort(),
           restores: Object.keys(config.restores ?? {}),
@@ -273,7 +278,8 @@ export function createRehearsals({ root, liveRoot, inputsRoot=root, configuratio
           libraryId: session.read(
             (db) => db.prepare('SELECT library_id FROM library_identity WHERE singleton=1').get().library_id
           ),
-          jobs: jobs.slice(0, 50)
+          page, pages,
+          jobs: jobs.slice((page - 1) * 50, page * 50)
         };
       }
       if (['status', 'cancel'].includes(input.action)) {

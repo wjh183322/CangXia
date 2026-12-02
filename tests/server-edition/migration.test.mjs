@@ -572,12 +572,31 @@ test('desktop IPC uses the authenticated owner and worker to approve a named off
   // Existing reports from a different distribution stay on disk and outside this interface.
   const externalId = randomUUID(), externalDir = path.join(root, 'reports', externalId);
   fs.mkdirSync(externalDir);
-  const request = JSON.stringify({ accountId: 'family', uid, action: 'external-preview', started: '2026-01-01' });
+  const request = JSON.stringify({ accountId: 'family', uid, action: 'backfill-preview', started: '2026-01-01' });
   fs.writeFileSync(path.join(externalDir, 'request.json'), request);
   assert.deepEqual((await ipc({ action: 'list' })).jobs, []);
   for (const action of ['status', 'cancel']) await assert.rejects(ipc({ action, id: externalId }));
-  await assert.rejects(ipc({ action: 'external-preview' }));
+  await assert.rejects(ipc({ action: 'backfill-preview' }));
   assert.equal(fs.readFileSync(path.join(externalDir, 'request.json'), 'utf8'), request);
+
+  const history = [];
+  for (let n = 0; n < 51; n++) {
+    const id = randomUUID(), dir = path.join(root, 'reports', id);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'request.json'), JSON.stringify({
+      accountId: 'family', uid, action: 'preview', started: new Date(n * 1000).toISOString()
+    }));
+    history.unshift(id);
+  }
+  const first = await ipc({ action: 'list' }), last = await ipc({ action: 'list', page: 2 });
+  assert.deepEqual([first.page, first.pages, last.page, last.pages], [1, 2, 2, 2]);
+  assert.deepEqual(first.jobs.map(row => row.id), history.slice(0, 50));
+  assert.deepEqual(last.jobs.map(row => row.id), history.slice(50));
+  for (const page of [0, 3, 1.5]) await assert.rejects(ipc({ action: 'list', page }), /页码/);
+  // An older desktop sends kind on its report list and section on its report status request.
+  await assert.rejects(ipc({ action: 'list', kind: 'backfill-preview', page: 1 }), /报告类型/);
+  await assert.rejects(ipc({ action: 'status', id: history[0], section: 'works', page: 1 }), /报告类型/);
+  assert.equal((await ipc({ action: 'status', id: history[0] })).state, 'interrupted');
 
   const sources = ['desktop'],
     target = 'trial',

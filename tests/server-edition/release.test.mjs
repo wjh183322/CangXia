@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import {serverIdentity} from '../../shared/server-identity.mjs';
-import {deploymentImage, validateBuild} from '../../server/build-info.mjs';
+import {deploymentImage, nasVersion, validateBuild} from '../../server/build-info.mjs';
 
 test('candidate records complete source identity and preserves the daily deployment reference', () => {
   const revision = 'a'.repeat(40);
@@ -22,8 +22,30 @@ test('candidate records complete source identity and preserves the daily deploym
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {prepareRecovery} from '../../server/deployment-recovery.mjs';
+import {verifyReleaseFiles} from '../../scripts/verify-server-release-files.mjs';
+
+test('public release verifies both Windows files and the independently versioned standard NAS kit',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cangxia-release-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const revision='a'.repeat(40), windows='1.0.2', nas='1.0.7';
+  const kit='CangXia-Server-1.0.7-NAS.zip', manifest={sourceRevision:revision,version:windows,protocolVersion:1,files:{}};
+  for(const file of ['CangXia-Server-1.0.2-Setup-x64.exe','CangXia-Server-1.0.2-Windows-x64.exe',kit]){
+    fs.writeFileSync(path.join(dir,file),file);
+    manifest.files[file]=createHash('sha256').update(file).digest('hex');
+  }
+  const save=()=>fs.writeFileSync(path.join(dir,'candidate.json'),JSON.stringify(manifest));
+  save();
+  const verify=()=>verifyReleaseFiles(dir,revision,windows,nas);
+  await verify();
+  await assert.rejects(verifyReleaseFiles(dir,revision,nas,windows));
+  fs.appendFileSync(path.join(dir,kit),'changed');
+  await assert.rejects(verify(),/checksum mismatch/);
+  delete manifest.files[kit];
+  save();
+  await assert.rejects(verify());
+});
 
 test('registration uses an independently supplied recovery seal and never retargets an existing name',t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cangxia-deployment-'));
@@ -62,6 +84,12 @@ test('ordinary verification only uploads exact JSON records and owner approval s
   assert.match(approval,/github\.actor == 'wjh183322'/);
   assert.match(approval,/if: needs\.approval\.outputs\.action == 'candidate' && needs\.approval\.outputs\.visibility == 'public'/);
   assert.doesNotMatch(approval,/path: .*image\.tar/);
+  const publish=approval.split('\n  github-release:\n')[1];
+  assert.match(publish,/if: needs\.approval\.outputs\.action == 'candidate' && needs\.approval\.outputs\.visibility == 'public' && needs\.approval\.outputs\.component == 'both'/);
+  assert.doesNotMatch(publish,/\b\d+\.\d+\.\d+\b/);
+  assert.ok(publish.includes('node scripts/verify-server-release-files.mjs release/files'));
+  assert.ok(publish.includes('"CangXia-Server-$v-NAS.zip" "$kit" candidate.json receipt.json'));
+  assert.ok(publish.includes('gh release create "$GITHUB_REF_NAME" "${files[@]}" SHA256SUMS.txt --verify-tag --prerelease --latest=false'));
   const promote=read('scripts/promote-server-image.sh');
   assert.doesNotMatch(promote,/gh run download/);
   assert.ok(promote.includes('check "docker://$registry:$version"')&&promote.includes('check "docker://$registry:latest"'));
@@ -71,8 +99,8 @@ import {completedCandidate} from '../../scripts/server-distribution-ready.mjs';
 test('promotable status requires the completed public Windows delivery and the matching registered attempt',()=>{
   const revision='a'.repeat(40), run='9';
   function needs(visibility,windows,component='both'){
-    const receipt=JSON.stringify({sourceRevision:revision,run,attempt:'1',version:'0.4.6',protocolVersion:1,
-      action:'candidate',component,visibility,tag:'0.4.6-rc.9.1',digest:'sha256:'+'e'.repeat(64),configDigest:'sha256:'+'b'.repeat(64)});
+    const receipt=JSON.stringify({sourceRevision:revision,run,attempt:'1',version:nasVersion,protocolVersion:1,
+      action:'candidate',component,visibility,tag:nasVersion+'-rc.9.1',digest:'sha256:'+'e'.repeat(64),configDigest:'sha256:'+'b'.repeat(64)});
     return {approval:{result:'success',outputs:{action:'candidate',visibility,component}},registry:{result:'success',outputs:{receipt}},
       'public-windows':{result:windows}};
   }
