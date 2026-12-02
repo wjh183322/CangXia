@@ -12,10 +12,10 @@ import { creatorIndex } from '../../shared/creators.mjs';
 import {contentHash} from '../../shared/backup-protocol.mjs';
 
 const first = 9007199254740993123n;
-function fixture(t, n = 55, catalogueActions = {}, source) {
+function fixture(t, n = 55, catalogueActions = {}, source, customize = work => work) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-catalogue-'));
   const library = openLibrary({ root, mode: 'init' });
-  const works = Array.from({ length: n }, (_, i) => ({
+  const works = Array.from({ length: n }, (_, i) => customize({
     id: String(first + BigInt(i)),
     name: '春日 ' + i,
     title: '春日 ' + i,
@@ -26,7 +26,7 @@ function fixture(t, n = 55, catalogueActions = {}, source) {
     tags: i % 2 ? ['A', 'B'] : ['A'],
     images: [],
     localTags: []
-  }));
+  }, i));
   const profile = { uid: '42', secUid: 'sec42', nickname: '新猫', uniqueId: 'cat' };
   library.write((db) => {
     const put = db.prepare('INSERT INTO works VALUES(?,?,?)'),
@@ -232,6 +232,33 @@ test('thousands of synthetic rows stay paged on the server', (t) => {
   t.diagnostic('3,001 works, page/search/position ' + Math.round(performance.now() - start) + ' ms');
 });
 
+test('author search in a 34,000-work account collection leaves time for renewal', t => {
+  const images = Array.from({length: 12}, (_, i) => ({
+    width: 1080, height: 1920, urls: ['https://example.invalid/media/' + i + '/' + 'a'.repeat(160)]
+  }));
+  const {query, sessions, who, grant} = fixture(t, 34001, {}, undefined, (work, i) => ({
+    ...work, images, author: {uid: String(1000 + i % 6000), nickname: '作者' + i % 6000}
+  }));
+  const timings = [];
+  function timed(label, fn) {
+    sessions.renew(who, grant);
+    const start = performance.now();
+    const result = fn();
+    timings.push([label, Math.round(performance.now() - start)]);
+    return result;
+  }
+  const choices = queryText => query('catalogue-choices', {kind:'authors', source:'total', query:queryText});
+  assert.equal(timed('open', () => choices('')).items.length, 50);
+  for (const text of ['作', '作者', '作者5999']) {
+    const report = timed(text, () => choices(text));
+    if (text === '作者5999') assert.deepEqual(report.items, [['uid:6999', text]]);
+  }
+  assert.equal(timed('select', () => query('list-works', {source:'total', filter:{author:'uid:6999'}})).total, 5);
+  t.diagnostic(JSON.stringify(Object.fromEntries(timings)) + ' ms');
+  assert.ok(timings.every(([,ms]) => ms < 6000), 'each read fits inside the normal 8-second request deadline');
+  assert.ok(timings.slice(1,4).every(([,ms]) => ms < 400), 'typing should only search the distinct authors');
+});
+
 test('manual creator lookup verifies each stored work participant before updating shared profiles', async (t) => {
   const epoch = randomUUID(),
     id = String(first),
@@ -336,6 +363,20 @@ test('facet pages follow Chinese tag collation and first creator occurrence in e
     const expected = [list[0], common, ...list.slice(1)].map((p) => ['uid:' + p.uid, p.nickname]);
     assert.deepEqual(pages('authors', source), expected);
   }
+});
+
+test('author choices refresh after a rename or membership change and respect the current filters', t => {
+  const {library, query, works} = fixture(t, 4);
+  const choices = (search, filter) => query('catalogue-choices', {kind:'authors', source:'total', query:search, filter}).items;
+  assert.deepEqual(choices('新猫'), [['uid:42', '新猫']]);
+  library.write(db =>
+    db.prepare("UPDATE source_creator_profiles SET body=json_set(body,'$.nickname',?) WHERE id='uid:42'").run('共创改名'));
+  assert.deepEqual(choices('新猫'), []);
+  assert.deepEqual(choices('改名'), [['uid:42', '共创改名']]);
+  assert.deepEqual(choices('改名', {type:'images'}), []);
+  assert.deepEqual(choices('改名', {type:'video'}), [['uid:42', '共创改名']]);
+  library.write(db => db.prepare("DELETE FROM source_members WHERE source_id='total' AND work_id=?").run(works[0].id));
+  assert.deepEqual(choices('改名', {type:'video'}), []);
 });
 
 test('archiving an author fences live reads and old confirmations, and re-add restores the same ordered catalogue', async (t) => {

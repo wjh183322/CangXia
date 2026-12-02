@@ -93,7 +93,6 @@ function installFunctions(db) {
       body ? withCreatorProfile(person, creatorIndex([JSON.parse(body)])) : normalizeCreator(person)
     );
   });
-  db.function('cx_key', { deterministic: true }, (raw) => creatorKey(JSON.parse(raw)));
   db.function('cx_author', { deterministic: true }, (raw, key) =>
     Number(matchesCreator(JSON.parse(raw), key))
   );
@@ -261,13 +260,49 @@ export function cataloguePosition(db, input, owner) {
     .get(...args, input.id);
   return { position: row?.position ?? -1, revision };
 }
-export function catalogueChoices(db, input, owner) {
+function authorChoicePage(db, { from, args, order, scope }, cache, query, page, offset) {
+  if (cache.scope !== scope) {
+    // Rank only the participants. A full work body can carry dozens of media URLs.
+    const rows = db.prepare(`WITH ordered AS (
+      SELECT json_extract(w.body,'$.author') AS author,json_extract(w.body,'$.coAuthors') AS others,
+        row_number() OVER(ORDER BY ${order}) AS rank${from}
+    ), participants AS (
+      SELECT rank,0 AS ordinal,coalesce(author,'{}') AS person FROM ordered
+      UNION ALL SELECT rank,t.key+1,t.value FROM ordered,json_each(ordered.others) t
+    ) SELECT ${resolvedPerson} AS person FROM participants p ORDER BY rank,ordinal`).iterate(...args);
+    const authors = new Map();
+    for (const row of rows) {
+      const person = JSON.parse(row.person);
+      const id = creatorKey(person);
+      // Preserve the first occurrence's position and the last occurrence's label.
+      if (!id) continue;
+      authors.set(id, {
+        id,
+        label: person.nickname,
+        search: [person.nickname, person.uniqueId, person.secUid, person.uid, id].join(' ').toLocaleLowerCase()
+      });
+    }
+    cache.authors = authors;
+    cache.scope = scope;
+  }
+  const items = [];
+  let matched = 0;
+  for (const author of cache.authors.values()) {
+    if (!author.search.includes(query)) continue;
+    if (matched++ < offset) continue;
+    if (items.length === 50) return { items, hasMore: true, page };
+    items.push([author.id, author.label]);
+  }
+  return { items, hasMore: false, page };
+}
+export function catalogueChoices(db, input, owner, authorCache = {}) {
   const kind = option(input.kind, ['authors', 'tags', 'myTags', 'library-folders', 'library-authors']);
   const filter = scopeOptions(input).filter;
   if (kind === 'authors') filter.author = '';
   if (kind === 'tags') filter.tags = [];
   if (kind === 'myTags') filter.localTags = [];
-  const { from, args, order } = context(db, { source: input.source ?? (kind === 'myTags' ? 'library' : 'total'), filter }, owner);
+  const ctx = context(db, { source: input.source ?? (kind === 'myTags' ? 'library' : 'total'), filter }, owner);
+  const { from, args, order } = ctx;
   const q = value(input.query ?? '')
       .trim()
       .toLocaleLowerCase(),
@@ -287,27 +322,10 @@ export function catalogueChoices(db, input, owner) {
       ORDER BY (s.source_id='total') DESC,r.rowid IS NULL,r.rowid,s.source_id LIMIT 50 OFFSET ?`).all(q,(selectedPage-1)*50);
     return {items,page:selectedPage,pages};
   }
-  const ordered = `SELECT w.id,w.body,row_number() OVER(ORDER BY ${order}) AS rank${from}`;
   if (kind === 'authors') {
-    // Keep the Map insertion order used by the original dropdown. Its latest
-    // label wins if two observations of the same creator have different names.
-    const rows = db
-      .prepare(
-        `WITH ordered AS (${ordered}), participants AS (
-      SELECT rank,0 AS ordinal,coalesce(json_extract(body,'$.author'),'{}') AS person FROM ordered
-      UNION ALL SELECT rank,t.key+1,t.value FROM ordered,json_each(ordered.body,'$.coAuthors') t
-    ), resolved AS MATERIALIZED (SELECT rank,ordinal,${resolvedPerson} AS person FROM participants p),
-    ranked AS (SELECT cx_key(person) AS id,person,
-      first_value(rank) OVER source_order AS first_rank,first_value(ordinal) OVER source_order AS first_ordinal,
-      row_number() OVER(PARTITION BY cx_key(person) ORDER BY rank DESC,ordinal DESC) AS last
-      FROM resolved WINDOW source_order AS (PARTITION BY cx_key(person) ORDER BY rank,ordinal))
-    SELECT id,json_extract(person,'$.nickname') AS label FROM ranked WHERE last=1 AND id<>'' AND
-      instr(cx_lower(concat_ws(' ',json_extract(person,'$.nickname'),json_extract(person,'$.uniqueId'),json_extract(person,'$.secUid'),json_extract(person,'$.uid'),id)),?)>0
-    ORDER BY first_rank,first_ordinal,id LIMIT 51 OFFSET ?`
-      )
-      .all(...args, q, offset);
-    return { items: rows.slice(0, 50).map((r) => [r.id, r.label]), hasMore: rows.length > 50, page };
+    return authorChoicePage(db, ctx, authorCache, q, page, offset);
   }
+  const ordered = `SELECT w.id,w.body,row_number() OVER(ORDER BY ${order}) AS rank${from}`;
   // Node SQLite has no custom collation hook. Sort distinct matching labels on
   // the NAS with the renderer's locale, retaining first occurrence for equal labels.
   const sourceTags = `WITH ordered AS (${ordered}), seen AS (SELECT t.value AS tag,rank,t.key AS ordinal,

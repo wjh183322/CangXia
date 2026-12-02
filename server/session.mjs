@@ -114,6 +114,7 @@ export function createSessionService({
     return {token,count:query.count,revision:query.revision};
   }
   let overviewCache;
+  const authorChoices = {};
   const customActions=catalogueActions;
   const batchScopes=new Map([['download','unsaved'],['download-missing','missing'],['repair','repair'],['repair-cover','repair-cover'],['audio','audio']]);
   if(downloads) catalogueActions={download:(db,ids)=>downloads.enqueue(db,ids,'unsaved'),
@@ -197,7 +198,7 @@ export function createSessionService({
       'work-detail': catalogueDetail,
       'list-works': listWorks,
       'catalogue-position': cataloguePosition,
-      'catalogue-choices': catalogueChoices,
+      'catalogue-choices': (db, input, owner) => catalogueChoices(db, input, owner, authorChoices),
       'resolve-selection': confirmedSelection,
       'read-job': (db, { jobId }) => {
         const job = jobSummary(db, jobId);

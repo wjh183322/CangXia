@@ -145,6 +145,79 @@ test('HTTPS clients race, pin before credentials, deduplicate commands and rejec
     1
   );
 });
+test('a timed out catalogue read rechecks the lease, while pin and grant failures lock immediately', async t => {
+  const { ServerClient } = await import('../../electron/server-client.mjs');
+  const libraryId = randomUUID(), bootId = randomUUID();
+  let readError, renewalError, renewals = 0;
+  const client = new ServerClient({
+    request: async (_config, route, body) => {
+      if (route === 'status') return {protocolVersion: 1};
+      if (route === 'acquire') return {
+        libraryId, bootId, instanceId: body.instanceId, deviceId:'A', accountId:'family',
+        generation: 1, proof: 'b'.repeat(64), ttlMs: 20000
+      };
+      if (route === 'renew') {
+        renewals++;
+        if (renewalError) throw renewalError;
+        return {...body.grant, ttlMs:20000};
+      }
+      if (readError) throw readError;
+      return {items:[]};
+    }
+  });
+  t.after(() => client.lock());
+  await client.connect({url:'https://localhost',deviceId:'A',token,fingerprint:'88'.repeat(32)});
+  await client.acquire();
+  readError = Object.assign(Error('The operation was aborted'), {code:'ABORT_ERR'});
+  await assert.rejects(client.query('catalogue-choices'), /重试/);
+  assert.equal(renewals, 1);
+  assert.equal(client.state().owned, true);
+  readError = null;
+  assert.deepEqual(await client.query('catalogue-choices'), {items:[]});
+  readError = Object.assign(Error('The operation was aborted'), {code:'ABORT_ERR'});
+  renewalError = Object.assign(Error('lost'), {status:403});
+  await assert.rejects(client.query('list-works'), /lost/);
+  assert.equal(client.state().owned, false);
+  for (const failure of [{code:'PIN_CHANGED'}, {status:401}, {status:403,code:'ABORT_ERR'}, {status:426}]) {
+    await client.acquire();
+    readError = Object.assign(Error('fenced'), failure);
+    await assert.rejects(client.query('catalogue-choices'), /fenced/);
+    assert.equal(client.state().owned, false);
+  }
+  assert.equal(renewals, 2);
+});
+
+test('an eight-second HTTPS catalogue timeout leaves a healthy NAS lease usable', async t => {
+  const {createHttpsService} = await import('../../server/http.mjs');
+  const {ServerClient} = await import('../../electron/server-client.mjs');
+  const {sessions} = await fixture(t);
+  const tls = await cert;
+  const server = createHttpsService({sessions, credentials, key:tls.private, cert:tls.cert});
+  const handle = server.listeners('request')[0];
+  server.removeListener('request', handle);
+  let stall = true, renewals = 0;
+  server.on('request', (req, res) => {
+    if (req.url === '/v1/renew') renewals++;
+    if (stall && req.url === '/v1/query') {
+      stall = false;
+      req.resume();
+      return;
+    }
+    return handle(req, res);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const client = new ServerClient();
+  t.after(() => { client.lock(); server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  await client.connect({url:'https://127.0.0.1:' + server.address().port, deviceId:'A', token,
+    fingerprint:new X509Certificate(tls.cert).fingerprint256});
+  await client.acquire();
+  const scope = client.signal();
+  await assert.rejects(client.query('catalogue-choices', {kind:'authors'}), /NAS 查询中断，请重试/);
+  assert.ok(renewals >= 2, 'the scheduled heartbeat and the timeout confirmation both reach the NAS');
+  assert.equal(scope.aborted, false);
+  assert.equal((await client.query('catalogue-choices', {kind:'authors'})).items.length, 0);
+});
+
 test('locked client discards delayed data and invalidates media scope even when a transport ignores abort', async () => {
   const { ServerClient } = await import('../../electron/server-client.mjs');
   let resolveRead;
@@ -210,7 +283,7 @@ test(
         ('author:spring','88','春','{"id":"spring","name":"春"}',1,0)`);
       for(let i=0;i<43;i++){
         const id=String(9007199254740993123n+BigInt(i));
-        conn.prepare('INSERT INTO works VALUES(?,?,?)').run(id,'目录 '+i,JSON.stringify({type:'images',author:{uid:'77',nickname:'春'},tags:['春游'],images:[{width:20,height:10,urls:i===1?[offline+'image.jpg']:[]}]}));
+        conn.prepare('INSERT INTO works VALUES(?,?,?)').run(id,'目录 '+i,JSON.stringify({type:'images',author:{uid:'77',nickname:'春'},coAuthors:i===40?[{uid:'78',nickname:'远方共创'}]:[],tags:['春游'],images:[{width:20,height:10,urls:i===1?[offline+'image.jpg']:[]}]}));
         if(i<4)writeMedia(id,'f'+i,i+'/image.png',png);
         if(i<3)conn.prepare("INSERT INTO source_members VALUES('folder:77',?,?,0)").run(id,2-i);
         if(i===0||i===2)conn.prepare("INSERT INTO source_members VALUES('author:spring',?,?,0)").run(id,2-i);

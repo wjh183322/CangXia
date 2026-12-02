@@ -374,6 +374,16 @@ export class ServerClient {
       return value;
     } catch (error) {
       if (
+        epoch === this.epoch && route === 'query' && !error.status &&
+        ['ABORT_ERR', 'ECONNRESET', 'ETIMEDOUT'].includes(error.code)
+      ) {
+        // An interrupted read has no acknowledgement to recover. Confirm the
+        // same pinned lease before leaving the library open for another search.
+        await this.renew();
+        this.assert(epoch);
+        throw Error('NAS 查询中断，请重试。', { cause: error });
+      }
+      if (
         epoch === this.epoch &&
         (!error.status || [401, 403, 426].includes(error.status) || error.status >= 500)
       )

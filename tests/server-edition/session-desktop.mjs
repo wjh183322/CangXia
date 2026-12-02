@@ -13,9 +13,13 @@ app.commandLine.appendSwitch('disable-gpu');
 // Hold only the specified fixture request after the normal HTTPS operation has completed.
 const handle=ipcMain.handle.bind(ipcMain);
 const channels=new Set();
-let hold;
+let hold, authorSearch;
 ipcMain.handle=(name,fn)=>{channels.add(name.slice('cangxia:'.length));return handle(name,async(event,...args)=>{
+  if (name === 'cangxia:catalogueChoices' && authorSearch) authorSearch.queries.push(args[0].query);
   const result=await fn(event,...args);
+  if (name === 'cangxia:catalogueChoices' && authorSearch && args[0].query === '') {
+    await new Promise(resolve => { authorSearch.release = resolve; });
+  }
   if(name==='cangxia:workDetail'&&hold?.id===args[0]&&!hold.release){
     const pending=hold;
     await new Promise(resolve=>{pending.release=resolve;});
@@ -101,6 +105,24 @@ assert.ok(await js(gate, 'document.body.innerText.includes("连接 NAS 资料库
     await waitFor(()=>js(win,"document.querySelectorAll('[data-work-id]').length===20"));
     await capture(win,'library');
     const buttonText=label=>waitFor(()=>js(win,`(()=>{const button=[...document.querySelectorAll('button')].find(b=>!b.disabled&&b.textContent.trim()===${JSON.stringify(label)});if(!button)return false;button.click();return true;})()`));
+    authorSearch = {queries:[]};
+    await buttonText('所有作者');
+    await waitFor(() => authorSearch.release);
+    for (const text of ['远','远方','远方共创']) {
+      await js(win, `{const input=document.querySelector('[aria-label="搜索筛选项"]');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(text)});
+        input.dispatchEvent(new Event('input',{bubbles:true}));}`);
+      await delay(30);
+    }
+    authorSearch.release();
+    await buttonText('远方共创');
+    await waitFor(() => js(win, "document.querySelectorAll('[data-work-id]').length===1"));
+    assert.equal(await js(win, "document.querySelector('[data-work-id]').dataset.workId"), '9007199254740993163');
+    assert.deepEqual(authorSearch.queries, ['', '远方共创']);
+    authorSearch = null;
+    assert.equal((await js(win, 'window.cangxia.serverSession()')).owned, true);
+    await buttonText('清除作者筛选');
+    await waitFor(() => js(win, "document.querySelectorAll('[data-work-id]').length===20"));
     await buttonText('检查与补齐');
     await waitFor(()=>js(win,"document.querySelector('[data-maintenance-history]')"));
     await capture(win,'maintenance');

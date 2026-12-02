@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ChoiceList, TagChoices } from './library-ui.jsx';
 
 export function useCatalogue(api, enabled, options, page, revision, onError, reload) {
@@ -62,17 +62,20 @@ export function CatalogueChoices({ api, source, filter, kind, value, onChange, m
   const [query, setQuery] = useState(''),
     [page, setPage] = useState(1),
     [loaded, setLoaded] = useState(null);
+  const pending = useRef(Promise.resolve());
   const key = JSON.stringify([source, filter, kind, query, page]);
   useEffect(() => {
     let current = true;
-    api
-      .catalogueChoices({ source, filter, kind, query, page })
-      .then((report) => {
+    // Keep only the latest search after an outstanding NAS read completes.
+    pending.current = pending.current.then(async () => {
+      if (!current) return;
+      try {
+        const report = await api.catalogueChoices({ source, filter, kind, query, page });
         if (current) setLoaded({ key, report });
-      })
-      .catch((error) => {
+      } catch (error) {
         if (current) onError(error.message);
-      });
+      }
+    });
     return () => {
       current = false;
     };
