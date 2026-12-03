@@ -203,13 +203,31 @@ async function videoResolution(file,tracks,signal){
   return resolution;
 }
 
-async function verifyPng(file, size, signal) {
+async function verifyPng(file, size, signal, prefix) {
   let at = 8;
   let hasData = false;
-  const block = Buffer.allocUnsafe(64 * 1024);
+  let start = 0, window = prefix, buffer;
+  // Chunks and their CRCs are contiguous on disk. Keep the prefix already read by verifyFormat.
+  async function bytesAt(position, minimum) {
+    if (position + minimum > size) throw formatError();
+    if (position < start || position + minimum > start + window.length) {
+      buffer ??= Buffer.allocUnsafe(Math.min(size, 512 * 1024));
+      const length = Math.min(buffer.length, size - position);
+      let filled = 0;
+      while (filled < minimum) {
+        signal.throwIfAborted();
+        const { bytesRead } = await file.read(buffer, filled, length - filled, position + filled);
+        if (!bytesRead) throw formatError();
+        filled += bytesRead;
+      }
+      start = position;
+      window = buffer.subarray(0, filled);
+    }
+    return window.subarray(position - start);
+  }
   for (let chunks = 0; chunks < 16384 && at + 12 <= size; chunks++) {
     signal.throwIfAborted();
-    const header = await headAt(file, 8, at);
+    const header = await bytesAt(at, 8);
     const length = header.readUInt32BE();
     const type = header.toString('ascii', 4, 8);
     const tail = at + 8 + length;
@@ -219,15 +237,14 @@ async function verifyPng(file, size, signal) {
       (chunks === 0 ? type !== 'IHDR' || length !== 13 : type === 'IHDR')
     )
       throw formatError();
-    let crc = crc32(header.subarray(4));
+    let crc = crc32(header.subarray(4, 8));
     for (let offset = at + 8; offset < tail; ) {
       signal.throwIfAborted();
-      const count = Math.min(block.length, tail - offset);
-      if ((await file.read(block, 0, count, offset)).bytesRead !== count) throw formatError();
-      crc = crc32(block.subarray(0, count), crc);
-      offset += count;
+      const part = (await bytesAt(offset, 1)).subarray(0, tail - offset);
+      crc = crc32(part, crc);
+      offset += part.length;
     }
-    if (crc !== (await headAt(file, 4, tail)).readUInt32BE()) throw formatError();
+    if (crc !== (await bytesAt(tail, 4)).readUInt32BE()) throw formatError();
     if (type === 'IDAT' && length > 0) hasData = true;
     at = tail + 4;
     if (type === 'IEND' && length === 0 && hasData && at === size) return;
@@ -282,7 +299,7 @@ export async function verifyFormat(asset, mime, signal, {measureVideo=false,hand
     if (!width || !height) throw formatError();
     if (mime === 'image/png') {
       if (bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
-        await verifyPng(handle, size, signal);
+        await verifyPng(handle, size, signal, bytes);
         return { width, height };
       }
     }

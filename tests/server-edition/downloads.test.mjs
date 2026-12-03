@@ -577,6 +577,29 @@ function captionedPNG(caption) {
   chunk.writeUInt32BE(crc32(chunk.subarray(4, -4)), chunk.length - 4);
   return Buffer.concat([png.subarray(0, -12), chunk, png.subarray(-12)]);
 }
+test('PNG validation reads adjacent chunks together and checks CRCs across read boundaries', async () => {
+  const { verifyFormat } = await import('../../server/downloads.mjs');
+  // Join many real ancillary chunks, then one chunk larger than a read buffer.
+  const text = captionedPNG('x'.repeat(997)).subarray(png.length - 12, -12);
+  const large = captionedPNG('x'.repeat(700000)).subarray(png.length - 12, -12);
+  const bytes = Buffer.concat([png.subarray(0, -12), ...Array(400).fill(text), large, png.subarray(-12)]);
+  let reads = 0, shortRefills = 0;
+  const handle = { async read(buffer, offset, length, position) {
+    reads++;
+    if (shortRefills > 0 && position >= 65536) {
+      shortRefills--;
+      length = Math.min(length, 2);
+    }
+    return { bytesRead: bytes.copy(buffer, offset, position, position + length) };
+  } };
+  const validate = () => verifyFormat({ size: bytes.length }, 'image/png', new AbortController().signal, { handle });
+  assert.deepEqual(await validate(), { width: 1, height: 1 });
+  assert.ok(reads < 20, 'buffer consecutive chunks instead of issuing a disk read per field');
+  shortRefills = 4;
+  assert.deepEqual(await validate(), { width: 1, height: 1 });
+  bytes[bytes.length - 17] ^= 1;
+  await assert.rejects(validate(), { code: 'NAS_MEDIA_FORMAT' });
+});
 for (const scenario of ['wrong-tail', 'valid-range', 'wrong-range-digest', 'fresh-200']) {
   test('HTTP digest across restarted Range transfer: ' + scenario, async (t) => {
     const original = captionedPNG('red'),

@@ -755,8 +755,8 @@ async function digestFile(file, expected, limitLinks, signal) {
     const first = await handle.stat({ bigint: true });
     if (!first.isFile() || first.nlink > BigInt(limitLinks) || !same(first, expected)) throw review();
     const hash = createHash('sha256');
-    const chunk = Buffer.allocUnsafe(64 * 1024);
     let remaining = Number(first.size);
+    const chunk = Buffer.allocUnsafe(Math.min(remaining, 512 * 1024));
     while (remaining > 0) {
       signal?.throwIfAborted();
       const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, remaining), null);
