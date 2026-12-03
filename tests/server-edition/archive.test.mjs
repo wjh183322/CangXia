@@ -7,6 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { openLibrary } from '../../server/library.mjs';
+import { ensureHome } from '../../server/files.mjs';
 import { saveWorks } from '../../server/read-store.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseSourceDetail } from '../../server/source-parser.mjs';
@@ -91,6 +92,54 @@ function fixture(t, work, options = {}) {
     }
   };
 }
+
+test('archive allocation follows Unicode owners across replacements, rollbacks and other connections', async (t) => {
+  const f = fixture(t, album);
+  const { store, layout } = f.d;
+  const allocate = async (workId) => (await ensureHome({ store, layout, workId })).home.workFolder;
+  const home = (workFolder) => JSON.stringify({ home: { kind: 'collection', id: '__all__', folder: '收藏', workFolder } });
+  f.library.write((db) => {
+    const put = db.prepare('INSERT INTO works VALUES(?,?,?)');
+    for (const [id, name] of [
+      ['72', 'E\u0301té'], ['73', 'Été'], ['74', '新名'], ['75', '还原'],
+      ['76', '外部'], ['77', '删除后'], ['78', '无效路径检查'], ['80', '已有作品']
+    ]) put.run(id, name, JSON.stringify({ ...album, id, name }));
+  });
+
+  await allocate('71');
+  const replace = (db, folder) => db.prepare("INSERT OR REPLACE INTO archive_homes VALUES('80',?)").run(home(folder));
+  replace(store.db, 'ÉTÉ-作者');
+  assert.equal(await allocate('72'), 'Été-作者-72');
+  replace(store.db, '新名-作者');
+  assert.equal(await allocate('73'), 'Été-作者');
+  assert.equal(await allocate('74'), '新名-作者-74');
+
+  const update = (db, folder) => db.prepare("UPDATE archive_homes SET body=? WHERE work_id='80'").run(home(folder));
+  update(store.db, '还原-作者');
+  assert.throws(() => store.withWrite((db) => {
+    db.exec("DELETE FROM archive_homes WHERE work_id='80'");
+    throw Error('roll back');
+  }), /roll back/);
+  assert.equal(await allocate('75'), '还原-作者-75');
+
+  f.library.write((db) => update(db, '外部-作者'));
+  assert.equal(await allocate('76'), '外部-作者-76');
+  update(store.db, '删除后-作者');
+  store.db.exec("DELETE FROM archive_homes WHERE work_id='80'");
+  assert.equal(await allocate('77'), '删除后-作者');
+
+  store.db.exec('BEGIN');
+  try {
+    replace(store.db, '..');
+    await assert.rejects(allocate('78'), { code: 'NAS_FILE_PATH' });
+  } finally {
+    store.db.exec('ROLLBACK');
+  }
+  replace(store.db, '..');
+  await assert.rejects(allocate('78'), { code: 'NAS_FILE_PATH' });
+  f.library.write((db) => db.exec("DELETE FROM archive_homes WHERE work_id='80'"));
+  assert.equal(await allocate('78'), '无效路径检查-作者');
+});
 
 test('real download and tag commands reconcile one copy, folder collisions, old homes and stale metadata', async (t) => {
   let hook;

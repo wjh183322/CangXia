@@ -383,13 +383,78 @@ function sourceFor(store, work, saved) {
   }
   return { kind: 'total', id: '__all__', name: '收藏' };
 }
-function ownerMap(store) {
-  return new Map(
-    store.db
-      .prepare('SELECT work_id,body FROM archive_homes')
-      .all()
-      .map((row) => [lower(homePath(validHome(JSON.parse(row.body).home))), new Set([row.work_id])])
-  );
+const archiveOwnerIndexes = new WeakMap();
+
+function archiveOwnerIndex(db) {
+  let index = archiveOwnerIndexes.get(db);
+  if (index) return index;
+  // Keep invalid ledger entries visible to allocation without making unrelated writes fail.
+  db.function('archive_owner_key', (body) => {
+    try {
+      return lower(homePath(validHome(JSON.parse(body).home)));
+    } catch {
+      return null;
+    }
+  });
+  db.exec(`
+    CREATE TEMP TABLE IF NOT EXISTS archive_owner_paths(work_id TEXT PRIMARY KEY, path TEXT);
+    CREATE INDEX IF NOT EXISTS temp.archive_owner_by_path ON archive_owner_paths(path);
+    CREATE TEMP TRIGGER IF NOT EXISTS archive_owner_insert AFTER INSERT ON main.archive_homes BEGIN
+      INSERT OR REPLACE INTO archive_owner_paths VALUES(NEW.work_id, archive_owner_key(NEW.body));
+    END;
+    CREATE TEMP TRIGGER IF NOT EXISTS archive_owner_update AFTER UPDATE ON main.archive_homes BEGIN
+      DELETE FROM archive_owner_paths WHERE work_id=OLD.work_id;
+      INSERT OR REPLACE INTO archive_owner_paths VALUES(NEW.work_id, archive_owner_key(NEW.body));
+    END;
+    CREATE TEMP TRIGGER IF NOT EXISTS archive_owner_delete AFTER DELETE ON main.archive_homes BEGIN
+      DELETE FROM archive_owner_paths WHERE work_id=OLD.work_id;
+    END;
+  `);
+  index = {
+    version: null,
+    currentVersion: db.prepare('PRAGMA main.data_version'),
+    lookup: db.prepare('SELECT work_id,path FROM temp.archive_owner_paths WHERE path IN (?,?) OR path IS NULL')
+  };
+  archiveOwnerIndexes.set(db, index);
+  return index;
+}
+
+function ownerMap(db, base, workId) {
+  const key = lower(homePath(base));
+  const suffix = lower(homePath(base) + '-' + workId);
+  const owners = new Map();
+  const add = (path, id) => {
+    if (!owners.has(path)) owners.set(path, new Set());
+    owners.get(path).add(id);
+  };
+  // A caller inside its own transaction can see a different snapshot, including uncommitted changes.
+  if (db.isTransaction) {
+    for (const row of db.prepare('SELECT work_id,body FROM archive_homes').iterate()) {
+      const path = lower(homePath(validHome(JSON.parse(row.body).home)));
+      if (path === key || path === suffix) add(path, row.work_id);
+    }
+    return owners;
+  }
+  const index = archiveOwnerIndex(db);
+  const { data_version: version } = index.currentVersion.get();
+  if (version !== index.version) {
+    // Other connections do not run our TEMP triggers. Rebuild from a single committed snapshot.
+    db.exec('SAVEPOINT rebuild_archive_owners');
+    try {
+      db.exec(`DELETE FROM temp.archive_owner_paths;
+        INSERT INTO temp.archive_owner_paths SELECT work_id, archive_owner_key(body) FROM main.archive_homes;
+        RELEASE rebuild_archive_owners`);
+      index.version = version;
+    } catch (error) {
+      db.exec('ROLLBACK TO rebuild_archive_owners; RELEASE rebuild_archive_owners');
+      throw error;
+    }
+  }
+  for (const row of index.lookup.all(key, suffix)) {
+    if (row.path === null) throw unsafe();
+    add(row.path, row.work_id);
+  }
+  return owners;
 }
 function collectionName(source) {
   return source.name || (source.id === '__all__' ? '收藏' : source.folder || '收藏夹-' + source.id);
@@ -397,8 +462,9 @@ function collectionName(source) {
 
 async function chooseHome({ store, work, saved, layout, guard }) {
   const source = sourceFor(store, work, saved);
-  const owners = ownerMap(store);
   const existingHome = saved?.home;
+  const base = planDestination({ work, source, existingHome });
+  const owners = ownerMap(store.db, base, work.id);
   let home = planDestination({ work, source, owners, existingHome });
   const media = (await roots(layout)).media.file;
   const parent = await directory(media, home.folder, { create: true, guard });
