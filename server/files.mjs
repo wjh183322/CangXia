@@ -815,7 +815,8 @@ export async function verifyAndPlace({
   previous,
   signal,
   guard,
-  dimensions
+  dimensions,
+  onRegistered
 }) {
   signal?.throwIfAborted();
   const { commit, dir } = stage;
@@ -865,10 +866,10 @@ export async function verifyAndPlace({
   guard?.();
   Object.assign(commit.body, details);
   updateCommit(store, commit, 'verified');
-  return placeVerified({ store, layout, commit, guard, signal });
+  return placeVerified({ store, layout, commit, guard, signal, onRegistered });
 }
 
-async function registerFile(store, commit, hdGuard) {
+function registerFile(store, commit, hdGuard) {
   const { workId, resourceId, body } = commit;
   return store.withWrite((db) => {
     store.assertDownloadSource?.(db,workId,body.jobId);
@@ -919,7 +920,7 @@ async function restoreMissingMetadata({ dir, destination, displaced, previous })
   await assertDigest(destination, previous);
 }
 
-async function placeMetadataReplacement({ store, commit, dir, destination, staged, recoverOnly, guard }) {
+async function placeMetadataReplacement({ store, commit, dir, destination, staged, recoverOnly, guard, onRegistered }) {
   const { body } = commit;
   if (body.kind !== 'metadata') throw review();
   const windows = process.platform === 'win32';
@@ -959,14 +960,14 @@ async function placeMetadataReplacement({ store, commit, dir, destination, stage
     }
     if (!body.exchange || !['swapping', 'placed'].includes(commit.stage)) throw review();
     await assertDigest({ file: displaced, stat: await status(displaced) }, body.previous);
-    return await settlePlacement({ store, commit, destination, dir });
+    return await settlePlacement({ store, commit, destination, dir, onRegistered });
   } catch (error) {
     if (error.code === 'NAS_FILE_REVIEW') markCommitForReview(store, commit);
     throw error;
   }
 }
 
-async function settlePlacement({ store, commit, destination, dir, staged, hdGuard }) {
+async function settlePlacement({ store, commit, destination, dir, staged, hdGuard, onRegistered }) {
   const { body } = commit;
   store.assertDownloadSource?.(store.db,commit.workId,body.jobId);
   destination.stat = await status(destination.file);
@@ -991,8 +992,27 @@ async function settlePlacement({ store, commit, destination, dir, staged, hdGuar
     throw review();
   if(String(final.ctimeNs)!==changeNs)throw review();
   body.registeredChangeNs = changeNs;
-  updateCommit(store, commit, 'placed');
-  return registerFile(store, commit, hdGuard);
+  // The file and both directories are durable. Commit placement and catalogue registration together.
+  // If the catalogue write fails, retain just the placement proof for the existing recovery path.
+  let registrationError;
+  const result = store.withWrite(db => {
+    commit.stage = 'placed';
+    putCommit(db, commit, store.nextRevision());
+    db.exec('SAVEPOINT register_placed_file');
+    try {
+      const registered = registerFile(store, commit, hdGuard);
+      onRegistered?.();
+      db.exec('RELEASE register_placed_file');
+      return registered;
+    } catch (error) {
+      if (!db.isTransaction) throw error;
+      db.exec('ROLLBACK TO register_placed_file; RELEASE register_placed_file');
+      Object.assign(commit, store.fileCommit(commit.id, commit.workId));
+      registrationError = error;
+    }
+  });
+  if (registrationError) throw registrationError;
+  return result;
 }
 
 const withheldName = 'withheld-hd';
@@ -1119,7 +1139,7 @@ async function placeVerified(options) {
   }
 }
 
-async function placeBytes({ store, layout, commit, recoverOnly = false, guard }) {
+async function placeBytes({ store, layout, commit, recoverOnly = false, guard, onRegistered }) {
   assertWorkFiles(store, commit.workId);
   const { body } = commit;
   const dir = await commitDirectory(layout, commit);
@@ -1137,7 +1157,7 @@ async function placeBytes({ store, layout, commit, recoverOnly = false, guard })
   const destination = await fileAt(media.file, body.relative);
   if (!same(destination.parent.stat, body.homeIdentity)) throw review();
   if (body.previous && !body.previous.missing && !body.previous.superseded) {
-    return placeMetadataReplacement({ store, commit, dir, destination, staged, recoverOnly, guard });
+    return placeMetadataReplacement({ store, commit, dir, destination, staged, recoverOnly, guard, onRegistered });
   }
   if (!same(destination.stat, body.identity)) {
     if (commit.stage === 'placed' || destination.stat) throw review();
@@ -1164,6 +1184,7 @@ async function placeBytes({ store, layout, commit, recoverOnly = false, guard })
     destination,
     dir,
     staged,
+    onRegistered,
     hdGuard: body.hdInputs ? guard : undefined
   });
 }

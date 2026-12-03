@@ -907,7 +907,11 @@ export function createDownloads({
       !!existing &&
       !matchesSavedTarget(existing,target,job.candidates[target.key]);
     if (existing && !candidateOnly) {
-      if (!existing.missing && !changed) return;
+      if (!existing.missing && !changed) {
+        requireWriter(job, signal);
+        saveProgress(job.id, target);
+        return;
+      }
       change(job.id, (current) => {
         current.completedKeys = current.completedKeys.filter((key) => key !== target.key);
         current.filesComplete = false;
@@ -1044,6 +1048,10 @@ export function createDownloads({
       previous,
       signal,
       dimensions: best.dimensions,
+      onRegistered: () => {
+        requireWriter(job, signal);
+        saveProgress(job.id, target);
+      },
       guard: () => requireWriter(job, signal)
     });
     {
@@ -1281,8 +1289,6 @@ export function createDownloads({
         job = await refresh(job, signal);
         await downloadOne(job, target, home, signal);
       }
-      requireWriter(job, signal);
-      saveProgress(job.id, target);
     }
     requireWriter(job, signal);
     if (sharedRepairPeers(db, job).some(needsResourceWork) && getJob(db, job.id).filesComplete) {

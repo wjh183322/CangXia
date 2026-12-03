@@ -577,6 +577,38 @@ function captionedPNG(caption) {
   chunk.writeUInt32BE(crc32(chunk.subarray(4, -4)), chunk.length - 4);
   return Buffer.concat([png.subarray(0, -12), chunk, png.subarray(-12)]);
 }
+for (const failurePoint of ['catalogue', 'progress']) {
+  test('album retry preserves placed bytes after failure writing ' + failurePoint, async t => {
+    const images = [captionedPNG('first'), captionedPNG('second')], requests = [];
+    const f = model(t, [album('412', 2)], { fetchAsset: async url => {
+      const index = Number(url.split('-').at(-1));
+      requests.push(index);
+      return response(images[index]);
+    } });
+    const target = failurePoint === 'catalogue'
+      ? "BEFORE INSERT ON archive_assets WHEN NEW.id='412:image-1'"
+      : "BEFORE UPDATE ON download_manifests WHEN NEW.id='412' AND json_array_length(NEW.body,'$.completedKeys')=2";
+    f.d.store.db.exec(`CREATE TEMP TRIGGER fail_second_image ${target}
+      BEGIN SELECT RAISE(ABORT,'simulated registration failure'); END`);
+    f.enqueue(['412']);
+    await f.d.run();
+    const placed = f.d.store.fileCommits('412').find(item => item.body.key === 'image-1');
+    assert.equal(placed.stage, 'placed');
+    assert.ok(fs.readFileSync(path.join(f.d.layout.media, placed.body.relative)).equals(images[1]));
+    assert.equal(f.d.store.db.prepare('SELECT count(*) n FROM media_files WHERE id=?').get('412:image-1').n, 0);
+    assert.deepEqual(f.job('412').completedKeys, ['image-0']);
+    await f.d.close();
+    f.open();
+    f.control({ action: 'retry', jobId: '412' });
+    await f.d.run();
+    assert.equal(f.job('412').state, 'complete');
+    assert.deepEqual(f.job('412').completedKeys, ['image-0', 'image-1']);
+    assert.deepEqual(requests, [0, 1]);
+    for (const [index, bytes] of images.entries()) {
+      assert.ok(fs.readFileSync(f.file(f.assets('412').find(row => row.key === 'image-' + index))).equals(bytes));
+    }
+  });
+}
 test('PNG validation reads adjacent chunks together and checks CRCs across read boundaries', async () => {
   const { verifyFormat } = await import('../../server/downloads.mjs');
   // Join many real ancillary chunks, then one chunk larger than a read buffer.
