@@ -315,12 +315,9 @@ const authErrors = new Set([
 ]);
 const retryStates = new Set(['failed', 'waiting-auth', 'waiting-rate', 'finalization-pending', 'review']);
 const stopping = new Set(['pausing', 'cancelling']);
-function binding(db) {
-  const value = db
-    .prepare(
-      'SELECT uid,profile_id,session_key,auth_epoch FROM source_account,download_auth,download_options'
-    )
-    .get();
+const bindingSql = 'SELECT uid,profile_id,session_key,auth_epoch FROM source_account,download_auth,download_options';
+function binding(db, statement = db.prepare(bindingSql)) {
+  const value = statement.get();
   if (!value?.profile_id) throw authRequired();
   return { uid: value.uid, sessionKey: value.session_key, authEpoch: value.auth_epoch };
 }
@@ -491,20 +488,19 @@ export function createDownloads({
     failure('NAS_SOURCE_UNAVAILABLE', '原作品已失效，已保留现有文件。核验来源可访问后可手动重试。');
   const sourceState = (conn, id) =>
     conn.prepare("SELECT json_extract(body,'$.remoteState') AS state FROM works WHERE id=?").get(id)?.state;
-  function assertSource(conn, id) {
-    if (sourceState(conn, id) === 'unavailable') throw unavailable();
-  }
+  // These checks run for every streamed chunk. Reuse the statements, and read live values on every call.
+  const sourceCheckSql = `SELECT coalesce(json_extract(m.body,'$.sourceFence'),0) AS fence,
+    json_extract(w.body,'$.remoteState') AS remoteState FROM download_manifests m
+    JOIN works w ON w.id=m.work_id WHERE m.id=? AND m.work_id=?`;
+  const sourceCheck = db.prepare(sourceCheckSql);
+  const writerState = db.prepare('SELECT state FROM download_jobs WHERE id=?');
+  const writerBinding = db.prepare(bindingSql);
   store.assertDownloadSource = (conn, workId, jobId) => {
     if (!jobId) return;
-    const row = conn
-      .prepare(
-        "SELECT coalesce(json_extract(body,'$.sourceFence'),0) fence FROM download_manifests WHERE id=? AND work_id=?"
-      )
-      .get(jobId, workId);
+    const row = (conn === db ? sourceCheck : conn.prepare(sourceCheckSql)).get(jobId, workId);
     if (!row) return;
-    assertSource(conn, workId);
     const slot = active.get(jobId);
-    if (slot && slot.fence !== row.fence) throw unavailable();
+    if (row.remoteState === 'unavailable' || (slot && slot.fence !== row.fence)) throw unavailable();
   };
   function stopUnavailable(workId) {
     for (const slot of active.values())
@@ -800,9 +796,9 @@ export function createDownloads({
   function requireWriter(job, signal) {
     store.assertDownloadSource(db,job.workId,job.id);
     signal.throwIfAborted();
-    if (closing || db.prepare('SELECT state FROM download_jobs WHERE id=?').get(job.id)?.state !== 'running')
+    if (closing || writerState.get(job.id)?.state !== 'running')
       throw failure('NAS_DOWNLOAD_STOP', '下载任务已停止。');
-    const auth = binding(db);
+    const auth = binding(db, writerBinding);
     if (
       auth.uid !== job.auth.uid ||
       auth.sessionKey !== job.auth.sessionKey ||
