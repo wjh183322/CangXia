@@ -916,3 +916,26 @@ for (const mode of ['idat', 'later-mdat', 'past-idat', 'between-mdats']) {
     }
   });
 }
+
+test('one queue snapshot keeps audio counts, cleanup failures, hidden history and audio pause distinct', t => {
+  const f = model(t, [album('101', 1)]);
+  f.library.write(db => {
+    const job = db.prepare('INSERT INTO download_jobs VALUES(?,?,?)');
+    const manifest = db.prepare('INSERT INTO download_manifests(id,work_id,body,hidden) VALUES(?,?,?,?)');
+    for (const [id, state, hidden, cleanup] of [
+      ['1', 'paused', 0, false], ['2', 'running', 0, false], ['3', 'complete', 1, false],
+      ['audio:1', 'running', 0, false], ['audio:2', 'cancelled', 0, true],
+      ['audio:3', 'cancelled', 0, false], ['audio:4', 'complete', 0, false]
+    ]) {
+      job.run(id, '101', state);
+      manifest.run(id, '101', JSON.stringify({id, workId:'101', state, completedKeys:[], expected:[], cleanupPending:cleanup}), hidden);
+    }
+  });
+  const { queue, audioQueue } = f.library.read(f.d.states);
+  assert.deepEqual(queue.counts, { waiting:1, running:2, complete:1, failed:1, unavailable:0 });
+  assert.deepEqual(audioQueue.counts, { waiting:0, running:1, complete:1, failed:1, unavailable:0 });
+  assert.deepEqual(audioQueue.jobs.map(j => j.id), ['audio:1']);
+  assert.equal(audioQueue.paused, false);
+  f.library.write(db => db.exec("UPDATE download_jobs SET state='pausing' WHERE id='audio:4'"));
+  assert.equal(f.library.read(f.d.states).audioQueue.paused, true);
+});

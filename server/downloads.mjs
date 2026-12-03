@@ -1,3 +1,4 @@
+import { createDownloadScheduler } from './download-scheduling.mjs';
 import {getJob,putJob as put,fenceUnavailable} from './download-records.mjs';
 import {admitBatch,admissionThreshold,batchList,batchPage,controlBatches,dispatchBatches} from './download-batches.mjs';
 import {inspectInventory} from './maintenance-inventory.mjs';
@@ -387,19 +388,18 @@ function downloadPage(db, { tab = 'active', page = 1 } = {}, audioOnly=false) {
       .map((r) => publicJob(JSON.parse(r.body)))
   };
 }
-function queueState(db,audioOnly=false) {
+function queueCounts(db) {
+  return db.prepare("SELECT j.state,count(*) n,count(*) FILTER(WHERE j.id LIKE 'audio:%') audio" +
+    join + "(j.state<>'cancelled' OR json_extract(m.body,'$.cleanupPending')=1) GROUP BY j.state").all();
+}
+function queueState(db, audioOnly=false, rows=queueCounts(db)) {
   const opts = db.prepare('SELECT * FROM download_options').get();
   const batches=batchList(db,audioOnly);
   const family = audioOnly?"j.id LIKE 'audio:%' AND ":"";
-  const rows = db
-    .prepare(
-      'SELECT j.state,count(*) n' +
-        join + family +
-        "(j.state<>'cancelled' OR json_extract(m.body,'$.cleanupPending')=1) GROUP BY j.state"
-    )
-    .all();
   const counts = { waiting: 0, running: 0, complete: 0, failed: 0, unavailable: 0 };
   for (const r of rows) {
+    const n = audioOnly ? r.audio : r.n;
+    if (!n) continue;
     const key = tabs.active.includes(r.state)
       ? r.state === 'running'
         ? 'running'
@@ -407,20 +407,20 @@ function queueState(db,audioOnly=false) {
       : r.state === 'cancelled' || retryStates.has(r.state)
         ? 'failed'
         : r.state;
-    counts[key] = (counts[key] || 0) + r.n;
+    counts[key] = (counts[key] || 0) + n;
   }
   return {
     summary: true,
     batches,
-    paused: audioOnly?(batches.some(b=>b.state==='paused')||rows.some(r=>['paused','pausing'].includes(r.state))):!!opts.paused,
+    paused: audioOnly?(batches.some(b=>b.state==='paused')||rows.some(r=>r.audio && ['paused','pausing'].includes(r.state))):!!opts.paused,
     revision: opts.revision,
     concurrency: opts.concurrency,
     counts,
     running: counts.running > 0,
-    jobs: db
+    jobs: counts.running ? db
       .prepare('SELECT m.body' + join + family + "j.state='running' LIMIT 6")
       .all()
-      .map((r) => publicJob(JSON.parse(r.body)))
+      .map((r) => publicJob(JSON.parse(r.body))) : []
   };
 }
 function selectionRows(query) {
@@ -1414,6 +1414,7 @@ export function createDownloads({
       }
     }
   }
+  const nextCandidates = createDownloadScheduler(db);
   let wake;
   function runJobs() {
     if (closing) return task || Promise.resolve();
@@ -1427,20 +1428,9 @@ export function createDownloads({
     task = (async () => {
       while (!closing) {
         const opts = db.prepare('SELECT concurrency,paused FROM download_options').get();
-        const candidates = db
-          .prepare(
-            `SELECT j.id,j.work_id,
-              j.state IN ('queued','running') AND json_extract(m.body,'$.finalizationPending') IS 1 AS registration_only
-              FROM download_manifests m CROSS JOIN download_jobs j ON j.id=m.id
-      WHERE (j.state IN ('pausing','cancelling') OR (?=0 AND j.state IN ('queued','running'))) AND
-        j.work_id NOT IN (SELECT value FROM json_each(?)) AND NOT (
-          json_extract(m.body,'$.finalizationPending') IS 1 AND j.state IN ('queued','running') AND EXISTS(
-            SELECT 1 FROM download_jobs p JOIN download_manifests pm ON pm.id=p.id
-            WHERE p.work_id=j.work_id AND p.id<>j.id AND p.state IN ('queued','running')
-            AND json_extract(pm.body,'$.finalizationPending') IS NOT 1))
-      ORDER BY m.rowid LIMIT 32`
-          )
-          .all(opts.paused,JSON.stringify([...active.values()].map(slot=>slot.workId)));
+        const candidates = active.size < opts.concurrency
+          ? nextCandidates(opts.paused, [...active.values()].map(slot => slot.workId))
+          : [];
         // Registration checks every registered file. Run this work's admitted byte repairs first.
         const nextByWork = new Map();
         for (const row of candidates) {
@@ -1524,6 +1514,10 @@ export function createDownloads({
     },
     audioState:db=>queueState(db,true),
     state: queueState,
+    states: db => {
+      const rows = queueCounts(db);
+      return { queue: queueState(db, false, rows), audioQueue: queueState(db, true, rows) };
+    },
     store,
     layout,
     run,

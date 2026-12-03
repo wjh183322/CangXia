@@ -210,7 +210,7 @@ export function createSessionService({
         const revision = catalogueRevision(db);
         if (overviewCache?.revision !== revision) overviewCache = {revision, value: libraryOverview(db)};
         const state = initialState(db, overviewCache.value);
-        if(downloads){state.queue=downloads.state(db);state.audioQueue=downloads.audioState(db);state.storage.sharedAudio=true;}
+        if(downloads){Object.assign(state, downloads.states(db));state.storage.sharedAudio=true;}
         state.account = sourceAccount(db);
         state.collector.connected = !!state.account;
         return readState(db, state);
