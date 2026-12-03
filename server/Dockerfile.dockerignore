@@ -32,6 +32,7 @@
 !server/download-batches.mjs
 !server/download-records.mjs
 !server/download-resources.mjs
+!server/download-scheduling.mjs
 !server/download-store.mjs
 !server/downloads.mjs
 !server/files.mjs
