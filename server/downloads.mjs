@@ -378,12 +378,22 @@ function downloadPage(db, { tab = 'active', page = 1 } = {}, audioOnly=false) {
   const total = db.prepare('SELECT COUNT(*) AS n' + query).get().n,
     pages = Math.max(1, Math.ceil(total / 50));
   page = Math.min(page, pages);
+  // Page lightweight queue positions first. Large stored manifests are only needed for the visible rows.
+  const pageSql = tab === 'active' ? `
+    WITH positions AS MATERIALIZED (
+      SELECT m.rowid AS position,
+        CASE j.state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END AS priority
+      ${query}
+      ORDER BY priority, position LIMIT 50 OFFSET ?
+    )
+    SELECT m.body FROM positions p JOIN download_manifests m ON m.rowid=p.position
+    ORDER BY p.priority, p.position` : 'SELECT m.body' + query + ' ORDER BY m.rowid DESC LIMIT 50 OFFSET ?';
   return {
     total,
     page,
     pages,
     jobs: db
-      .prepare('SELECT m.body' + query + ' ORDER BY m.rowid DESC LIMIT 50 OFFSET ?')
+      .prepare(pageSql)
       .all((page - 1) * 50)
       .map((r) => publicJob(JSON.parse(r.body)))
   };

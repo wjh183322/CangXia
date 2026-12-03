@@ -130,6 +130,34 @@ function model(t, works, options = {}) {
     file: (a) => path.join(d.layout.media, a.relative_path)
   };
 }
+test('active download pages show running jobs first and waiting jobs in dispatch order across pages', t => {
+  const ids = Array.from({ length: 64 }, (_, i) => String(1700 + i));
+  const f = model(t, ids.map(id => album(id, 1)));
+  f.enqueue(ids, 'missing');
+  const ordered = f.library.read(db => db.prepare('SELECT id FROM download_manifests ORDER BY rowid').all().map(row => row.id));
+  function setState(id, state) {
+    f.library.write(db => {
+      db.prepare('UPDATE download_jobs SET state=? WHERE id=?').run(state, id);
+      db.prepare("UPDATE download_manifests SET body=json_set(body,'$.state',?) WHERE id=?").run(state, id);
+    });
+  }
+  const paused = ordered[0], registration = ordered[1], firstDone = ordered[2];
+  const running = [ordered[55], ordered[62]];
+  setState(paused, 'paused');
+  setState(registration, 'awaiting-registration');
+  setState(firstDone, 'complete');
+  for (const id of running) setState(id, 'running');
+  const page = (tab, page) => f.library.read(db => f.d.page(db, { tab, page }));
+  const visible = pageNumber => page('active', pageNumber).jobs.map(job => job.id);
+  const waiting = ordered.filter(id => ![paused, registration, firstDone, ...running].includes(id));
+  const expected = [...running, ...waiting, paused, registration];
+  assert.deepEqual(visible(1), expected.slice(0, 50));
+  assert.deepEqual(visible(2), expected.slice(50));
+  setState(running[0], 'complete');
+  setState(waiting[0], 'running');
+  assert.deepEqual(visible(1).slice(0, 3), [waiting[0], running[1], waiting[1]]);
+  assert.deepEqual(page('complete', 1).jobs.map(job => job.id), [running[0], firstDone]);
+});
 test('typed keys and source identities drive filtered cards, preview and missing-only download after album growth',async t=>{
   const work={...album('505',1),name:'cover band 现场'},fetched=[];
   const f=model(t,[work],{fetchAsset:async url=>{fetched.push(url);return response();}});
