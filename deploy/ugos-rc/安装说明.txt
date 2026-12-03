@@ -1,4 +1,4 @@
-藏匣 NAS 0.4.7 公开候选 · 绿联 NAS 首次安装
+藏匣 NAS 0.4.8 公开候选 · 绿联 NAS 首次安装
 项目名  cangxia-server
 项目目录  共享文件夹/docker/cangxia-server
 Windows 连接地址  https://NAS_HOST:24448
