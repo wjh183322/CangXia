@@ -14,7 +14,10 @@ export function createArchive(store) {
   const { db, layout } = store;
   const stopping = new AbortController();
   const archived = db.prepare(
-    "SELECT run_id,operation_id FROM read_finalizers WHERE work_id=? AND status='pending'"
+    // The ticket primary key starts with run_id. Seek within each run instead of
+    // scanning the complete history for every individual work.
+    `SELECT f.run_id,f.operation_id FROM read_steps s CROSS JOIN read_finalizers f
+     ON f.run_id=s.id AND f.work_id=? WHERE f.status='pending'`
   );
   const tasks = new Set();
 
@@ -116,9 +119,15 @@ export function createArchive(store) {
           )
           .all(sourceId)
       : db.prepare('SELECT work_id,revision FROM archive_state WHERE revision<>completed').all();
-    for (const row of rows) {
+    // Two independent works can overlap disk and metadata operations; a source still
+    // waits for all its tickets, and publication for the same work remains serialized.
+    const width = sourceId ? 2 : 1;
+    for (let i = 0; i < rows.length; i += width) {
       if (stopping.signal.aborted || signal?.aborted) return;
-      await reconcileArchive({ workId: row.work_id, expectedRevision: row.revision, signal });
+      const results = await Promise.allSettled(rows.slice(i, i + width).map(row =>
+        reconcileArchive({ workId: row.work_id, expectedRevision: row.revision, signal })
+      ));
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
     }
   }
   return {

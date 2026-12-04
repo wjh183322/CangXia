@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { openLibrary } from '../../server/library.mjs';
-import { ensureHome } from '../../server/files.mjs';
+import { ensureHome, withWorkFiles } from '../../server/files.mjs';
 import { saveWorks } from '../../server/read-store.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseSourceDetail } from '../../server/source-parser.mjs';
@@ -93,6 +93,41 @@ function fixture(t, work, options = {}) {
   };
 }
 
+test('a busy work does not block its neighbour, and a superseding read ticket survives until retry', async t => {
+  const f = fixture(t, album);
+  f.library.write(db => db.prepare('INSERT INTO works VALUES(?,?,?)').run('72', '第二件',
+    JSON.stringify({ ...album, id: '72', name: '第二件' })));
+  f.ipc.download(['71', '72'], { scope: 'missing' });
+  await f.d.run();
+  f.library.write(db => db.exec(`
+    INSERT INTO read_batches(id,uid,auth_epoch,owner_boot,owner_generation,status,started)
+      VALUES ('batch','42','1','boot',1,'finalizing','today');
+    INSERT INTO read_steps(id,batch_id,ordinal,source_id,name,mode,status)
+      VALUES ('step','batch',0,'total','总收藏','quick','finalizing');
+    INSERT INTO read_finalizers(run_id,work_id,operation_id)
+      VALUES ('step','71','first'), ('step','72','first');
+  `));
+  const status = id => f.library.read(db => db.prepare(
+    "SELECT status FROM read_finalizers WHERE run_id='step' AND work_id=?").get(id).status);
+  const release = Promise.withResolvers(), locked = Promise.withResolvers();
+  const holding = withWorkFiles(f.d.layout, '71', () => { locked.resolve(); return release.promise; });
+  await locked.promise;
+  const run = f.d.archive.run('total');
+  try {
+    const deadline = Date.now() + 10000;
+    while (status('72') !== 'complete' && Date.now() < deadline) await delay(20);
+    assert.equal(status('72'), 'complete');
+    assert.equal(status('71'), 'pending');
+    f.library.write(db => db.exec("UPDATE read_finalizers SET operation_id='new' WHERE work_id='71'"));
+  } finally {
+    release.resolve();
+    await holding;
+    await run;
+  }
+  assert.equal(status('71'), 'pending');
+  await f.d.archive.run('total');
+  assert.equal(status('71'), 'complete');
+});
 test('archive allocation follows Unicode owners across replacements, rollbacks and other connections', async (t) => {
   const f = fixture(t, album);
   const { store, layout } = f.d;
