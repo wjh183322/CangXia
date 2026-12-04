@@ -128,6 +128,52 @@ test('a busy work does not block its neighbour, and a superseding read ticket su
   await f.d.archive.run('total');
   assert.equal(status('71'), 'complete');
 });
+test('quick reads reuse only stamped media; full, mixed and legacy tickets hash the bytes', async t => {
+  const verified = [];
+  const f = fixture(t, album, { fileHook(name, asset) {
+    if (name === 'beforeResourceVerify') verified.push(asset.key);
+  } });
+  f.ipc.download(['71'], { scope: 'missing' });
+  await f.d.run();
+  function ticket(id, mode, source = 'total') {
+    f.library.write(db => {
+      db.prepare(`INSERT INTO read_batches(id,uid,auth_epoch,owner_boot,owner_generation,status,started)
+        VALUES (?,'42','1','boot',1,'finalizing','today')`).run(id);
+      db.prepare(`INSERT INTO read_steps(id,batch_id,ordinal,source_id,name,mode,status)
+        VALUES (?,?,0,?,'收藏',?,'finalizing')`).run(id, id, source, mode);
+      db.prepare("INSERT INTO read_finalizers(run_id,work_id,operation_id) VALUES (?,'71',?)").run(id,id);
+    });
+  }
+  async function finish(quickRead) {
+    verified.length = 0;
+    await f.d.archive.run('total', undefined, { quickRead });
+    return f.library.read(db => db.prepare("SELECT count(*) n FROM read_finalizers WHERE status='pending'").get().n);
+  }
+  ticket('q1','quick');
+  f.library.write(db => db.exec("UPDATE works SET body=json_set(body,'$.caption','新说明') WHERE id='71'"));
+  assert.equal(await finish(true), 0);
+  assert.equal(f.info().caption, '新说明');
+  assert.ok(verified.includes('metadata'));
+  assert.ok(!verified.includes('image-0'));
+  ticket('full','full');
+  assert.equal(await finish(false), 0);
+  assert.ok(verified.includes('image-0'));
+  ticket('q2','quick');
+  ticket('other-full','full','folder:88');
+  assert.equal(await finish(true), 0);
+  assert.ok(verified.includes('image-0'));
+  for (const value of ["json_set(body,'$.registeredChangeNs','1')", "json_remove(body,'$.registeredChangeNs')"]) {
+    ticket(randomUUID(), 'quick');
+    f.library.write(db => db.exec(`UPDATE file_commits SET body=${value}
+      WHERE resource_id='71:image-0' AND stage='registered'`));
+    assert.equal(await finish(true), 0);
+    assert.ok(verified.includes('image-0'));
+  }
+  ticket('missing','quick');
+  fs.unlinkSync(f.file('image-0'));
+  assert.equal(await finish(true), 1);
+  assert.ok(f.library.read(db => db.prepare("SELECT error FROM archive_state WHERE work_id='71'").get().error));
+});
 test('archive allocation follows Unicode owners across replacements, rollbacks and other connections', async (t) => {
   const f = fixture(t, album);
   const { store, layout } = f.d;

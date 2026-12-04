@@ -1279,7 +1279,11 @@ export async function resolveResource({
     String(located.stat.mtimeNs) !== proof.mtimeNs
   )
     throw review();
-  if (verify) {
+  // A quick collection read may reuse the digest taken after final placement.
+  // Path, parent, inode, link count, size and mtime have already been checked above.
+  const unchanged = verify === 'if-changed' && located.stat.ctimeNs > 0n &&
+    proof.registeredChangeNs === String(located.stat.ctimeNs);
+  if (verify && !unchanged) {
     store.fileHook('beforeResourceVerify', asset);
     await assertDigest(located, proof, 1, signal);
   }
@@ -1632,7 +1636,7 @@ async function applyMove({ store, layout, commit, recoverOnly = false, guard }) 
   return { id: commit.id, workId, stage: commit.stage };
 }
 
-async function writeMetadata({ store, layout, work, home, jobId, signal, guard }) {
+async function writeMetadata({ store, layout, work, home, jobId, signal, guard, reuseMediaProof }) {
   guard();
   const { id: workId } = work;
   const hdCover = currentHDCover(store.db, workId);
@@ -1645,7 +1649,7 @@ async function writeMetadata({ store, layout, work, home, jobId, signal, guard }
     );
   if (!assets.length) return;
   for (const asset of assets)
-    await resolveResource({ store, layout, workId, key: asset.key, verify: true, signal });
+    await resolveResource({ store, layout, workId, key: asset.key, verify: reuseMediaProof ? 'if-changed' : true, signal });
   const previous = await resolveResource({
     store,
     layout,
@@ -1754,6 +1758,7 @@ export async function finalizeWorkFiles({
   layout,
   workId,
   jobId = 'reconcile',
+  reuseMediaProof = false,
   signal,
   guard: assertWriter
 }) {
@@ -1800,7 +1805,7 @@ export async function finalizeWorkFiles({
       }
       return after;
     });
-    await writeMetadata({ store, layout, work, home: after, jobId, signal, guard });
+    await writeMetadata({ store, layout, work, home: after, jobId, signal, guard, reuseMediaProof });
     guard();
     return { ...success(), home: after.home };
   } catch (error) {

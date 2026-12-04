@@ -16,7 +16,7 @@ export function createArchive(store) {
   const archived = db.prepare(
     // The ticket primary key starts with run_id. Seek within each run instead of
     // scanning the complete history for every individual work.
-    `SELECT f.run_id,f.operation_id FROM read_steps s CROSS JOIN read_finalizers f
+    `SELECT f.run_id,f.operation_id,s.mode FROM read_steps s CROSS JOIN read_finalizers f
      ON f.run_id=s.id AND f.work_id=? WHERE f.status='pending'`
   );
   const tasks = new Set();
@@ -25,7 +25,8 @@ export function createArchive(store) {
     workId,
     expectedRevision = archiveRevision(store, workId),
     guard: owner,
-    signal
+    signal,
+    quickRead = false
   }) {
     const jobId = 'archive:' + workId;
     const tickets = archived.all(workId);
@@ -62,6 +63,7 @@ export function createArchive(store) {
           layout,
           workId,
           jobId,
+          reuseMediaProof: quickRead && tickets.length > 0 && tickets.every(t => t.mode === 'quick'),
           signal: stopping.signal,
           guard
         });
@@ -110,7 +112,7 @@ export function createArchive(store) {
     tasks.add(task);
     return task;
   }
-  async function run(sourceId, signal) {
+  async function run(sourceId, signal, { quickRead = false } = {}) {
     const rows = sourceId
       ? db
           .prepare(
@@ -125,7 +127,7 @@ export function createArchive(store) {
     for (let i = 0; i < rows.length; i += width) {
       if (stopping.signal.aborted || signal?.aborted) return;
       const results = await Promise.allSettled(rows.slice(i, i + width).map(row =>
-        reconcileArchive({ workId: row.work_id, expectedRevision: row.revision, signal })
+        reconcileArchive({ workId: row.work_id, expectedRevision: row.revision, signal, quickRead })
       ));
       for (const result of results) if (result.status === 'rejected') throw result.reason;
     }

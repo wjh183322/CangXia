@@ -638,7 +638,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
         });
         if (pending) {
           if (!archive) return;
-          await archive.run(pending.source_id, stop);
+          await archive.run(pending.source_id, stop, { quickRead: pending.mode === 'quick' });
           if (stop.aborted) return;
           const resumed = session.write(db => {
             const job = jobRow(db,id);
