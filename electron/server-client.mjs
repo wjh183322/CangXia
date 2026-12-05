@@ -91,7 +91,10 @@ export async function pinnedRequest(input, route, body, signal) {
   const config = validated(input);
   const statusScan = route === 'query' && needsDownloadStatusScan(body.kind, body.payload);
   const textSearch = route === 'query' && !!body.payload?.filter?.query;
-  const timeout = AbortSignal.timeout(statusScan || textSearch ? 120_000 :
+  const admissionPreview = route === 'query' && body.kind === 'preview-download' && body.payload?.admissionPreview === true;
+  const admissionConfirm = route === 'command' && ((body.kind === 'enqueue-download' && body.payload?.previewId) ||
+    (body.kind === 'catalogue-action' && body.payload?.selection?.previewId));
+  const timeout = AbortSignal.timeout(statusScan || textSearch || admissionPreview || admissionConfirm ? 120_000 :
     route.startsWith('source/') || route.startsWith('identity/') || route==='media/refresh-audio' ? 45_000 : 8000);
   const stop = signal ? AbortSignal.any([timeout, signal]) : timeout;
   const agent = pinnedAgent(config,stop);

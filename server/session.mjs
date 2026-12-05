@@ -165,22 +165,19 @@ export function createSessionService({
       resolveMembers=(ids,versions)=>{
         const epoch=library.searchRevision(revision);
         const saved=prepared?.membership;
-        if(saved?.epoch===epoch){
-          // Text, author and source membership stayed unchanged. Media/queue/proof
-          // changes only invalidate their own work version.
-          const dirty=ids.filter(id=>!saved.versions.has(id)||saved.versions.get(id)!==versions.get(id));
-          const matched=new Set(saved.members);
-          if(dirty.length){
-            const current=currentSelectionMembers(db,selection,owner,dirty);
-            for(const id of dirty)if(current.has(id))matched.add(id);else matched.delete(id);
-          }
-          return matched;
+        const reuse=saved && saved.epoch===epoch;
+        const dirty=reuse?ids.filter(id=>!saved.versions.has(id)||saved.versions.get(id)!==versions.get(id)):ids;
+        if(dirty.length>192){
+          const membership={epoch,versions:new Map(ids.map(id=>[id,versions.get(id)])),
+            members:reuse?new Set(saved.members):new Set()};
+          throw new AdmissionRefresh(dirty,membership);
         }
-        if(!saved&&prepared&&ids.length>192)
-          throw new AdmissionRefresh(ids,{epoch,versions:new Map(ids.map(id=>[id,versions.get(id)]))});
-        // When a text/author/membership edit overlaps the sliced check, resolve
-        // the candidate IDs once under this write lock instead of restarting.
-        return currentSelectionMembers(db,selection,owner,ids);
+        const matched=reuse?new Set(saved.members):new Set();
+        if(dirty.length){
+          const current=currentSelectionMembers(db,selection,owner,dirty);
+          for(const id of dirty)if(current.has(id))matched.add(id);else matched.delete(id);
+        }
+        return matched;
       };
     }
     entry.identities.checkRevision(revision);
@@ -573,17 +570,18 @@ export function createSessionService({
       const previewId=direct?command.payload?.previewId:command.kind==='catalogue-action'&&command.payload?.selection?.previewId;
       if(!previewId)return service.command(who,grant,command);
       const prepared={changes:new Map()};
-      for(let attempt=0;attempt<5;attempt++){
+      for(let attempt=1;;attempt++){
         try{return service.command(who,grant,command,prepared);}
         catch(error){
           if(!(error instanceof AdmissionRefresh))throw error;
-          const members=new Set();
+          if(attempt===5)throw stalePreview();
           for(let i=0;i<error.ids.length;i+=192){
             await new Promise(resolve=>setImmediate(resolve));
             const ids=error.ids.slice(i,i+192);
             service.read(who,grant,db=>{
               if(error.membership){
-                for(const id of currentSelectionMembers(db,command.payload.selection,{who,grant},ids))members.add(id);
+                const current=currentSelectionMembers(db,command.payload.selection,{who,grant},ids);
+                for(const id of ids)if(current.has(id))error.membership.members.add(id);else error.membership.members.delete(id);
               }else{
                 const classified=downloads.admissionRows(db,ids),found=new Set();
                 for(const row of classified){prepared.changes.set(row.id,row);found.add(row.id);}
@@ -593,10 +591,9 @@ export function createSessionService({
               }
             });
           }
-          if(error.membership)prepared.membership={...error.membership,members};
+          if(error.membership)prepared.membership=error.membership;
         }
       }
-      throw stalePreview();
     },
     command(who, grant, command, prepared) {
       const receipt = library.write((db) => {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {randomUUID,X509Certificate} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {openLibrary} from '../../server/library.mjs';
 import {createDownloads} from '../../server/downloads.mjs';
@@ -45,7 +45,7 @@ function fixture(t,count=65){
     }});
     const sessions=createSessionService({library,source,downloads}),who={deviceId:'desktop',accountId};
     let grant,heartbeat;
-    const api={library,source,downloads,acquire(){grant=sessions.acquire(who,{deviceId:who.deviceId,instanceId:randomUUID(),operationId:randomUUID()});
+    const api={library,source,downloads,sessions,acquire(){grant=sessions.acquire(who,{deviceId:who.deviceId,instanceId:randomUUID(),operationId:randomUUID()});
       heartbeat=setInterval(()=>{grant=sessions.renew(who,grant);},3000);heartbeat.unref();},
       verify:()=>source.verifyAccount(sessions.sourceSession(who,grant)),release:()=>{clearInterval(heartbeat);return sessions.release(who,grant,randomUUID());},
       query:(kind,payload)=>sessions.query(who,grant,{kind,payload}),
@@ -335,4 +335,74 @@ test('large pending selection confirms during excluded media changes and observe
     assert.deepEqual([status.total,status.pending,status.skipped],[999,998,1]);
     assert.equal(s.library.read(db=>db.prepare("SELECT 1 FROM download_batch_items WHERE batch=? AND work_id='1001'").get(batchId)),undefined);
   }finally{clearInterval(timer);}
+});
+
+for(const change of ['epoch','dirty','churn'])test('large '+change+' membership refresh uses read slices and preserves clean members',async t=>{
+  const f=fixture(t,650),s=f.open();s.acquire();await s.verify();
+  s.command('control-download',{action:'pause',ids:null});
+  const view=s.query('list-works',{source:'total'}),selection={source:'total',all:true,ids:[],revision:view.revision,scope:view.scope};
+  const p=await s.interactive('download-selection',{...selection,admissionPreview:true});
+  s.library.write(db=>db.exec("UPDATE works SET title='initial edit' WHERE id='1000'"));
+  const refreshes=[],command=s.sessions.command.bind(s.sessions);
+  s.sessions.command=(...args)=>{
+    try{return command(...args);}catch(error){
+      if(error.membership){
+        refreshes.push(error.ids.length);
+        if(change==='churn')s.library.write(db=>db.exec("UPDATE works SET title=title||'x' WHERE id='1000'"));
+        else if(refreshes.length===1)s.library.write(db=>db.exec(change==='epoch'
+          ?"DELETE FROM source_members WHERE source_id='total' AND work_id='1001'"
+          :`INSERT INTO media_files SELECT 'asset-'||id,id,id||'.png',1,'${"1".repeat(64)}' FROM works WHERE id<'1250'`));
+      }
+      throw error;
+    }
+  };
+  const confirmation= s.interactiveCommand('catalogue-action',{action:'download',selection:{...selection,confirmedCount:p.selected,previewId:p.previewId}});
+  if(change==='churn'){
+    await assert.rejects(confirmation,{code:'STALE_SELECTION'});
+    assert.equal(refreshes.length,5);
+    assert.equal(s.library.read(db=>db.prepare('SELECT count(*) n FROM download_batches').get().n),0);
+    return;
+  }
+  const {batchId}=await confirmation;
+  assert.deepEqual(refreshes,[650,change==='epoch'?650:250]);
+  const status=s.query('download-batch',{id:batchId});
+  assert.equal(status.pending,change==='epoch'?649:400);
+});
+
+test('pinned HTTPS admission preview and both confirmations survive eight seconds and renew the lease',async t=>{
+  const {createHttpsService}=await import('../../server/http.mjs');
+  const {ServerClient}=await import('../../electron/server-client.mjs');
+  const {default:selfsigned}=await import('selfsigned');
+  const tls=await selfsigned.generate([{name:'commonName',value:'localhost'}],{keySize:2048,algorithm:'sha256'});
+  const s=fixture(t).open(),token='a'.repeat(48),credentials={desktop:{accountId:'owner',token}};
+  const server=createHttpsService({sessions:s.sessions,credentials,key:tls.private,cert:tls.cert});
+  let renewals=0;
+  server.on('request',req=>{if(req.url==='/v1/renew')renewals++;});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const client=new ServerClient();
+  t.after(()=>{client.lock();server.closeAllConnections();return new Promise(resolve=>server.close(resolve));});
+  await client.connect({url:'https://127.0.0.1:'+server.address().port,deviceId:'desktop',token,
+    fingerprint:new X509Certificate(tls.cert).fingerprint256});
+  await client.acquire();
+  await s.source.verifyAccount(s.sessions.sourceSession({deviceId:'desktop',accountId:'owner'},client.grant));
+  const command=(kind,payload)=>({kind,payload,operationId:randomUUID(),entityVersion:0});
+  await client.command(command('control-download',{action:'pause',ids:null}));
+  const view=await client.query('list-works',{source:'total'});
+  const selection={source:'total',all:true,ids:['1000'],revision:view.revision,scope:view.scope};
+  const subset=await client.query('download-selection',{...selection,admissionPreview:true});
+  const originalQuery=s.sessions.interactiveQuery.bind(s.sessions),originalCommand=s.sessions.interactiveCommand.bind(s.sessions);
+  const delay=()=>new Promise(resolve=>setTimeout(resolve,8200));
+  s.sessions.interactiveQuery=async(...args)=>{if(args[2].kind==='preview-download')await delay();return originalQuery(...args);};
+  const workIds=['1000'],preview=await client.query('preview-download',{admissionPreview:true,workIds});
+  const previous=renewals;
+  assert.ok(previous>0);
+  s.sessions.interactiveCommand=async(...args)=>{await delay();return originalCommand(...args);};
+  const commands=[command('enqueue-download',{workIds,selection:'unsaved',revision:preview.revision,previewId:preview.previewId}),
+    command('catalogue-action',{action:'download',selection:{...selection,previewId:subset.previewId,confirmedCount:subset.selected}})];
+  const receipts=await Promise.all(commands.map(value=>client.command(value)));
+  assert.deepEqual(receipts.map(value=>value.accepted),[1,64]);
+  assert.ok(renewals>previous);
+  assert.ok(client.state().owned);
+  s.sessions.interactiveCommand=originalCommand;
+  assert.deepEqual(await client.command(commands[0]),receipts[0]);
 });
