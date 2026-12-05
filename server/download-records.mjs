@@ -6,6 +6,10 @@ export function getJob(db, id) {
   return row ? JSON.parse(row.body) : null;
 }
 function writeJob(db, job, inventory) {
+  if (!['paused', 'pausing'].includes(job.state)) {
+    delete job.manualHold;
+    delete job.resumeAfterPause;
+  }
   if (job.state !== 'awaiting-registration') delete job.registrationAssets;
   const jobChanged=db.prepare(
     'INSERT INTO download_jobs VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state WHERE state<>excluded.state'

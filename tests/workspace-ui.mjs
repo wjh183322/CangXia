@@ -4,6 +4,7 @@ import {checkStorageSizeUI} from './storage-size-ui-checks.mjs';
 import {checkDeletionUI} from './deletion-ui-checks.mjs';
 import {checkNasCatalogueUI} from './nas-catalogue-ui-checks.mjs';
 import {checkLocalSizeUI} from './local-size-ui-checks.mjs';
+import {checkDownloadHoldUI} from './download-hold-ui-checks.mjs';
 import {checkReadHistoryUI} from './read-history-ui-checks.mjs';
 import {createRequire} from 'node:module';
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';
@@ -39,6 +40,7 @@ const aria=async label=>{await act(async()=>{const b=document.querySelector(`[ar
 const check=(name,value)=>{assert.ok(value,name);checks.push(name);};
 try{
  await act(async()=>{await import('../.test-output/dom-build/main.js');await settle();});
+ await checkDownloadHoldUI({notify,data,act,settle,click,aria,check});
  check('20 cards per page',document.querySelectorAll('.work-card').length===20);
  // Exercise the same renderer and IPC boundaries used by the Windows library.
  const catalogueRequests = [], cancellations = [];

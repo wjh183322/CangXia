@@ -26,6 +26,10 @@ export function registerCatalogueHandlers({ ipc, client }) {
   ipc('setDownloadConcurrency', 'workspace', (value) => control('concurrency', null, { value }));
   ipc('pause', 'workspace', () => control('pause'));
   ipc('resume', 'workspace', () => control('resume'));
+  ipc('setDownloadHold', 'workspace', (ids, held) => {
+    if (typeof held !== 'boolean') throw Error('下载任务暂停操作无效。');
+    return control(held ? 'hold' : 'release-hold', ids);
+  });
   ipc('retryDownloads', 'workspace', (ids) => control('retry', ids ?? null));
   ipc('cancelDownloads', 'workspace', (ids, options) =>
     control('cancel', ids ?? null, { state: options?.state })

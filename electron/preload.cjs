@@ -15,7 +15,7 @@ const methods = [
   'removalHistory', 'removalStatus', 'repairPage', 'repairVideoCover', 'reportCoverStatus', 'resolveSelection',
   'restoreRemoval', 'resume', 'resumeDefectRepair', 'resumeReconcile', 'retryDownloads', 'serverCommand',
   'serverConnect', 'serverGateReady', 'serverIdentity', 'serverReceipt', 'serverRelease', 'serverSession',
-  'setDownloadConcurrency', 'setTags', 'showQrExternalPage', 'sourceLoginView', 'sourceManualLogin', 'sourceQrShown',
+  'setDownloadHold', 'setDownloadConcurrency', 'setTags', 'showQrExternalPage', 'sourceLoginView', 'sourceManualLogin', 'sourceQrShown',
   'startDefectRepair', 'startQrLogin', 'startRead', 'startRepairs', 'startTrashProbe', 'startupReady',
   'state', 'stopDefectRepair', 'stopSync', 'stopWorkCreators', 'storageUsage', 'sync',
   'trashStatus', 'validateDefectSelection', 'validateDownloadSelection', 'verificationManual', 'verificationView', 'verifySources',

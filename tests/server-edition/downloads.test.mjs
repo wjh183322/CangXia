@@ -380,6 +380,108 @@ test('strong ETag resumes the saved prefix after restart; a changed response res
   assert.equal(f.job('32').state, 'complete');
 });
 
+test('holding selected jobs frees the running slot, keeps its checkpoint across restart and resumes only released jobs', async t => {
+  const a='6101', b='6102', c='6103', failed='6104', d='6105';
+  const calls=[];
+  const f=model(t,[album(a),...[b,c,failed,d].map(id=>album(id,1))],{
+    checkpointBytes:12,
+    fetchAsset:async (url,{headers,signal})=>{
+      const name=new URL(url).pathname.slice(1), range=new Headers(headers).get('range');
+      calls.push([name,range]);
+      if(name===failed+'-0')return response(png,503);
+      if(name!==a+'-1')return response();
+      if(range)return response(png.subarray(20),206,{'Content-Range':`bytes 20-${png.length-1}/${png.length}`});
+      return new Response(new ReadableStream({start(controller){
+        controller.enqueue(png.subarray(0,20));
+        signal.addEventListener('abort',()=>controller.error(signal.reason),{once:true});
+      }}),{headers:{'Content-Type':'image/png','Content-Length':String(png.length),etag:'"v1"'}});
+    }
+  });
+  f.control({action:'concurrency',value:1});
+  f.enqueue([failed]);await f.d.run();assert.equal(f.job(failed).state,'failed');
+  const failedAttempts=calls.length;
+  f.enqueue([a,b,c]);
+  const running=f.d.run();
+  for(let i=0;!f.d.store.fileCommits(a).some(commit=>commit.body.checkpoint?.offset===20);i++){
+    assert.ok(i<400,'running job creates a durable prefix');
+    await new Promise(resolve=>setTimeout(resolve,10));
+  }
+  assert.equal(f.control({action:'hold',ids:[a,b,b,failed]}).changed,2);
+  // An old client's global Continue may arrive while the selected socket is still stopping.
+  f.control({action:'resume',ids:null});
+  await f.d.run();await running;
+  assert.equal(f.job(c).state,'complete');
+  assert.deepEqual([a,b].map(id=>f.job(id).state),['paused','paused']);
+  assert.deepEqual(f.job(a).completedKeys,['image-0']);
+  const row=f.library.read(db=>f.d.page(db,{tab:'active'}).jobs.find(j=>j.id===a));
+  assert.equal(row.manualHold,true);assert.match(row.message,/已单独暂停/);assert.equal(row.bytes,20);assert.ok(row.progress>50);
+  f.enqueue([d]);
+  f.control({action:'pause',ids:null});
+  assert.equal(f.control({action:'hold',ids:[d]}).changed,1);
+  assert.equal(f.control({action:'release-hold',ids:[a,failed]}).changed,1);
+  await f.d.close();f.open();
+  const before=calls.length;
+  await f.d.run();
+  assert.equal(calls.length,before);assert.equal(f.library.read(f.d.state).paused,true);
+  assert.deepEqual([a,b,d].map(id=>!!f.job(id).manualHold),[false,true,true]);
+  f.control({action:'resume',ids:null});await f.d.run();
+  assert.deepEqual([a,b,d,failed].map(id=>f.job(id).state),['complete','paused','paused','failed']);
+  assert.deepEqual(calls.slice(before),[[a+'-1','bytes=20-']]);
+  assert.equal(calls.filter(([name])=>name===a+'-0').length,1);
+  assert.equal(f.control({action:'release-hold',ids:[b,d,failed]}).changed,2);
+  await f.d.run();
+  assert.deepEqual([b,d,failed].map(id=>f.job(id).state),['complete','complete','failed']);
+  assert.equal(calls.filter(([name])=>name===failed+'-0').length,failedAttempts);
+});
+
+test('rapid continue waits for the old writer and a later queue pause takes precedence', async t=>{
+  const a='6191', b='6192', started=Promise.withResolvers(), responseGate=Promise.withResolvers();
+  let attempts=0;
+  const f=model(t,[album(a,1),album(b,1)],{fetchAsset:async()=>{
+    if(++attempts===1){started.resolve();await responseGate.promise;}
+    return response();
+  }});
+  f.control({action:'concurrency',value:1});f.enqueue([a,b]);
+  const task=f.d.run();
+  await started.promise;
+  f.control({action:'hold',ids:[a,b]});f.d.run();
+  f.control({action:'release-hold',ids:[a]});
+  assert.equal(f.job(a).state,'pausing');
+  f.control({action:'pause',ids:null});
+  responseGate.resolve();
+  await task;
+  assert.equal(attempts,1);assert.equal(f.job(a).state,'paused');
+  f.control({action:'resume',ids:null});await f.d.run();
+  assert.deepEqual([f.job(a).state,f.job(b).state],['complete','paused']);
+});
+
+test('scoped hold actions require explicit jobs, preserve audio and enforce account and source fences', async t=>{
+  const normal='6201',other='6202',audio='audio:'+other;
+  let uid='42';
+  const f=model(t,[album(normal,1),{...album(other,1),music:{id:'6202'}}],{source:{account:()=>({uid})}});
+  f.enqueue([normal,other]);f.enqueue([other],'audio');
+  for(const ids of [null,[],[''],[false]])assert.throws(()=>f.control({action:'hold',ids}),{code:'INVALID_DOWNLOAD'});
+  assert.equal(f.control({action:'hold',ids:[normal,other,audio]}).changed,2);
+  assert.equal(f.job(audio).state,'queued');
+  uid='43';
+  f.library.write(db=>db.exec("UPDATE source_account SET uid='43'"));
+  assert.throws(()=>f.control({action:'release-hold',ids:[normal]}),{code:'LOGIN_REQUIRED'});
+  assert.equal(f.job(normal).manualHold,true);
+  uid='42';
+  f.library.write(db=>{
+    db.exec("UPDATE source_account SET uid='42'");
+    db.prepare("UPDATE works SET body=json_set(body,'$.remoteState','unavailable') WHERE id=?").run(normal);
+  });
+  assert.equal(f.control({action:'release-hold',ids:[normal]}).changed,0);
+  assert.equal(f.job(normal).state,'unavailable');
+  assert.equal(f.job(normal).sourceFence,1);
+  assert.equal(f.control({action:'release-hold',ids:[normal]}).changed,0);
+  assert.equal(f.job(other).state,'paused');
+  f.control({action:'cancel',ids:null});
+  assert.equal(f.job(other).state,'cancelled');
+  assert.equal(!!f.job(other).manualHold,false);
+});
+
 test('late callbacks respect cancellation, including retained unknown stage files; cleanup is retriable', async (t) => {
   let entered, unblock;
   const start = new Promise((r) => (entered = r)),

@@ -352,15 +352,17 @@ function publicJob(job) {
     job.phase === 'transferring' && job.bytes
       ? ' · 当前资源已传 ' + (job.bytes / 1048576).toFixed(1) + ' MiB'
       : '';
+  const verified = n + '/' + total + ' 项已校验' + detail;
+  const message = job.reason?.message || (job.audioOnly && job.state === 'paused' ? '已暂停' : verified);
   return {
     id: job.id,
     workId: job.workId,
     title: job.title,
     state,
     downloadState: job.state,
+    manualHold: !!job.manualHold,
     phase: job.phase,
-    message:
-      job.reason?.message || (job.state === 'paused' ? '已暂停' : n + '/' + total + ' 项已校验' + detail),
+    message: job.manualHold ? (job.state === 'pausing' ? '正在单独暂停' : '已单独暂停') + ' · ' + message : message,
     reason: job.reason,
     progress: job.state === 'complete' ? 100 : total ? Math.min(99, Math.floor((100 * (n + partial)) / total)) : 0,
     bytes: job.bytes || 0,
@@ -435,6 +437,7 @@ function queueState(db, audioOnly=false, rows=queueCounts(db)) {
   }
   return {
     summary: true,
+    ...(!audioOnly && { supportsJobHold: true }),
     batches,
     paused: audioOnly?(batches.some(b=>b.state==='paused')||rows.some(r=>r.audio && ['paused','pausing'].includes(r.state))):!!opts.paused,
     revision: opts.revision,
@@ -752,7 +755,7 @@ export function createDownloads({
       if(n)conn.exec('UPDATE download_options SET revision=revision+1');
       return n;
     }
-    const from={pause:"j.state='queued'",resume:"j.state='paused'",cancel:"j.state IN ('queued','paused')",
+    const from={pause:"j.state='queued'",resume:"j.state='paused' AND coalesce(json_extract(m.body,'$.manualHold'),0)=0",cancel:"j.state IN ('queued','paused')",
       retry:"j.state IN ('failed','review','waiting-auth','waiting-rate','finalization-pending')"}[action];
     if(!from)return 0;
     const resuming=action==='resume'||action==='retry';
@@ -772,13 +775,64 @@ export function createDownloads({
     if(!selected)return 0;
     const to={pause:'paused',resume:'queued',retry:'queued',cancel:'cancelled'}[action];
     const extra=resuming?",'$.auth',json(?),'$.reason',NULL":'';
-    conn.prepare(`UPDATE download_manifests SET body=json_set(body,'$.state',?${extra}) WHERE id IN cx_control_ids`)
+    const body = action === 'cancel' ? "json_remove(body,'$.manualHold','$.resumeAfterPause')" : 'body';
+    conn.prepare(`UPDATE download_manifests SET body=json_set(${body},'$.state',?${extra}) WHERE id IN cx_control_ids`)
       .run(to,...(resuming?[JSON.stringify(auth)]:[]));
     conn.prepare('UPDATE download_jobs SET state=? WHERE id IN cx_control_ids').run(to);
     conn.exec('UPDATE download_options SET revision=revision+1');
     return selected;
   }
+  function resumeJob(conn, job) {
+    const auth = interactiveAuth(conn);
+    if (auth.uid !== job.auth.uid) throw authRequired();
+    job.auth = auth;
+    // Let the previous writer settle its checkpoint before making this job runnable.
+    if (job.state === 'pausing') job.resumeAfterPause = true;
+    else job.state = 'queued';
+    job.reason = null;
+  }
+  function setJobHold(conn, ids, held) {
+    if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string' || !id)) throw invalid();
+    const queuePaused = !!conn.prepare('SELECT paused FROM download_options').get().paused;
+    let changed = 0;
+    for (const id of new Set(ids)) {
+      const job = getJob(conn, id);
+      if (!job || job.audioOnly || id.startsWith('audio:') ||
+          !['queued', 'running', 'paused', 'pausing'].includes(job.state)) continue;
+      if (held) {
+        if (job.manualHold) continue;
+        job.manualHold = true;
+        delete job.resumeAfterPause;
+        if (job.state === 'running' || active.has(id)) job.state = 'pausing';
+        else if (job.state === 'queued') job.state = 'paused';
+      } else {
+        if (!job.manualHold && (queuePaused || job.state !== 'paused')) continue;
+        delete job.manualHold;
+        if (!queuePaused) {
+          if (sourceState(conn, job.workId) === 'unavailable') {
+            fenceUnavailable(conn, job.workId);
+            continue;
+          }
+          if (removalOwnsFiles(conn, job.workId)) throw failure('NAS_REMOVAL_BUSY','请先处理此作品的删除或恢复回执。');
+          if (job.legacyTask) {
+            const converted = enqueue(conn, [job.workId], job.legacyTask.coverOnly ? 'repair-cover' : 'repair');
+            if (converted.jobId && converted.jobId !== id) {
+              job.state = 'cancelled';
+              put(conn, job);
+            }
+            changed += converted.queued + converted.existing;
+            continue;
+          }
+          resumeJob(conn, job);
+        }
+      }
+      put(conn, job);
+      changed++;
+    }
+    return { changed };
+  }
   function control(conn, { action, jobId, ids, value, state }) {
+    if (action === 'hold' || action === 'release-hold') return setJobHold(conn, ids, action === 'hold');
     if (action === 'concurrency') {
       if (!Number.isInteger(value) || value < 1 || value > 6) throw invalid();
       conn.prepare('UPDATE download_options SET concurrency=?,revision=revision+1').run(value);
@@ -795,7 +849,7 @@ export function createDownloads({
     if(!all && !jobId)ids=ids.filter(id=>!id.startsWith('batch:'));
     if(jobId?.startsWith('batch:'))return {changed:batchChanges,cancelled:batchChanges};
     const fast=all&&!state?simpleQueueControl(conn,action):0;
-    const relevant={pause:"j.state IN ('running','queued','awaiting-registration')",resume:"j.state='paused'",
+    const relevant={pause:"j.state IN ('running','queued','awaiting-registration','pausing')",resume:"j.state IN ('paused','pausing') AND coalesce(json_extract(m.body,'$.manualHold'),0)=0",
       clear:"j.state='complete'",cancel:"(j.state NOT IN ('complete','cancelled') OR json_extract(m.body,'$.cleanupPending')=1)"}[action];
     const keys = all && action==='retry'
       ? conn.prepare('SELECT j.id'+join+filterSql('failed')).all().map(row=>row.id)
@@ -812,6 +866,13 @@ export function createDownloads({
         continue;
       }
       if (state && publicJob(job).state !== state) continue;
+      if (action === 'resume' && job.manualHold) continue;
+      if (action === 'pause' && job.resumeAfterPause) {
+        delete job.resumeAfterPause;
+        put(conn, job);
+        changed++;
+        continue;
+      }
       if(['resume','retry'].includes(action)&&sourceState(conn,job.workId)==='unavailable'){
         fenceUnavailable(conn,job.workId);continue;
       }
@@ -837,17 +898,13 @@ export function createDownloads({
         continue;
       }
       if (action === 'pause' && ['running', 'queued','awaiting-registration'].includes(job.state))
-        job.state = job.state === 'running' ? 'pausing' : 'paused';
+        job.state = job.state === 'running' || active.has(id) ? 'pausing' : 'paused';
       else if (
-        (action === 'resume' && job.state === 'paused') ||
+        (action === 'resume' && (job.state === 'paused' || (all && job.state === 'pausing'))) ||
         (action==='retry'&&!all&&job.state==='unavailable'&&sourceState(conn,job.workId)==='available') ||
         (['resume', 'retry'].includes(action) && retryStates.has(job.state) && (!all || action === 'retry'))
       ) {
-        const auth = binding(conn);
-        if (auth.uid !== job.auth.uid || source?.account()?.uid !== auth.uid) throw authRequired();
-        job.auth = auth;
-        job.state = 'queued';
-        job.reason = null;
+        resumeJob(conn, job);
       } else if (
         action === 'cancel' &&
         ((job.state !== 'complete' && job.state !== 'cancelled') || job.cleanupPending)
@@ -1052,6 +1109,13 @@ export function createDownloads({
         handled.add(group);
         if (!cover) break;
       } catch (error) {
+        const saved = stage.commit.body.checkpoint;
+        if (saved?.offset && writerState.get(job.id)?.state === 'pausing')
+          change(job.id, current => {
+            current.phase = 'transferring';
+            current.bytes = saved.offset;
+            current.byteTotal = saved.total;
+          });
         if (error.code === 'CONTENT_DIGEST_MISMATCH') error = failure('NAS_HASH_MISMATCH', error.message);
         if (
           signal.aborted ||
@@ -1467,7 +1531,8 @@ export function createDownloads({
       const job = getJob(db, id);
       if (job.state === 'pausing')
         change(id, (j) => {
-          j.state = 'paused';
+          j.state = j.resumeAfterPause && !j.manualHold ? 'queued' : 'paused';
+          delete j.resumeAfterPause;
         });
       if (job.state === 'cancelling') {
         let reviewReason;
