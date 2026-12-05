@@ -346,7 +346,7 @@ export function catalogueChoices(db, input, owner, authorCache = {}) {
 }
 // Called inside the downstream command's write transaction. Materialize NAS-side only,
 // before mutating anything, because the command may change its own filter or revision.
-export function confirmedSelection(db, input, owner, { collect = false, paged = false, preview = false } = {}) {
+export function confirmedSelection(db, input, owner, { collect = false, paged = false, preview = false, ordered = false } = {}) {
   const { from, args, order, scope, revision } = context(db, input, owner);
   if (input.scope !== scope || input.revision !== revision || typeof input.all !== 'boolean') throw expired();
   const ids = strings(input.ids, 10000);
@@ -361,13 +361,19 @@ export function confirmedSelection(db, input, owner, { collect = false, paged = 
   const count = db.prepare('SELECT count(*) AS n' + selection).get(...params).n;
   if ((collect || (paged && !preview)) && (!Number.isSafeInteger(input.confirmedCount) || input.confirmedCount !== count))
     throw expired();
-  if(paged)return {count,revision,sql:'SELECT w.id'+selection+(preview?'':' ORDER BY '+order),params};
+  if(paged)return {count,revision,sql:'SELECT w.id'+selection+(preview && !ordered?'':' ORDER BY '+order),params};
   return collect
     ? db
         .prepare('SELECT w.id' + selection + ' ORDER BY ' + order)
         .all(...params)
         .map((r) => r.id)
     : { count, revision, scope };
+}
+
+// Recheck membership after a catalogue change; only original IDs can be admitted.
+export function currentSelectionMembers(db,selection,owner,ids) {
+  const {from,args}=context(db,{...selection,revision:undefined},owner);
+  return new Set(db.prepare('SELECT w.id'+from+' AND w.id IN (SELECT value FROM json_each(?))').all(...args,JSON.stringify(ids)).map(row=>row.id));
 }
 
 export function confirmedPage(db,query,offset) {

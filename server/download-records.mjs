@@ -7,12 +7,22 @@ export function getJob(db, id) {
 }
 function writeJob(db, job, inventory) {
   if (job.state !== 'awaiting-registration') delete job.registrationAssets;
-  db.prepare(
+  const jobChanged=db.prepare(
     'INSERT INTO download_jobs VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state WHERE state<>excluded.state'
-  ).run(job.id, job.workId, job.state);
+  ).run(job.id, job.workId, job.state).changes;
+  const body=JSON.stringify(job);
+  if(!jobChanged){
+    // State changes already advance the work version via SQLite. Same-state manifest edits
+    // can still alter legacy completion proof or whether this job can be reused.
+    db.prepare(`UPDATE download_work_versions SET revision=revision+1 WHERE work_id=? AND (
+      NOT EXISTS(SELECT 1 FROM download_manifests WHERE id=?) OR EXISTS(
+        SELECT 1 FROM download_manifests WHERE id=? AND (
+          (json_extract(body,'$.legacyTask') IS NOT NULL)<>? OR coalesce(json_extract(body,'$.cleanupPending'),0)<>?
+          OR (?='complete' AND body<>?))))`).run(job.workId,job.id,job.id,Number(!!job.legacyTask),Number(!!job.cleanupPending),job.state,body);
+  }
   db.prepare(
     'INSERT INTO download_manifests(id,work_id,body) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body,hidden=0'
-  ).run(job.id, job.workId, JSON.stringify(job));
+  ).run(job.id, job.workId, body);
   if (inventory) saveInventoryState(db, job.workId, inventory.issues);
   updateRepairJobs(db, job, inventory);
   db.exec('UPDATE download_options SET revision=revision+1');

@@ -106,10 +106,10 @@ export function DownloadAdmissions({queue,getPage,onCancel,onAuthorize,busy}) {
     return ()=>{current=false;};
   },[getPage,view,queue?.revision]);
   return (queue?.batches??[]).map(b=><section key={b.id} className="queue-actions" aria-label="所选作品入队进度">
-    <div><strong>已受理 {b.total} 个作品</strong><p role="status">待处理 {b.pending} · 已入队 {b.queued} · 已在队列 {b.existing} · 无需下载 {b.skipped} · 已移除旧任务 {b.removed} · 已取消 {b.cancelled} · 需重新确认 {b.changed+b.failed}</p></div>
-    {['waiting-auth','restore-auth'].includes(b.state)&&<div><p>待核验原抖音账号。其余 {b.pending} 项保留原确认范围与版本。</p>
+    <div><strong>本次选中 {b.total} 个作品</strong><p role="status">待入队 {b.pending} · 待请求移除旧任务 {b.pendingRemoval??0} · 已入队 {b.queued} · 已在队列 {b.existing} · 已跳过 {b.skipped} · 已请求移除旧任务 {b.removed} · 已取消 {b.cancelled} · 需重新确认 {b.changed+b.failed}</p></div>
+    {['waiting-auth','restore-auth'].includes(b.state)&&<div><p>待核验原抖音账号。其余 {b.pending+(b.pendingRemoval??0)} 项保留原确认范围与版本。</p>
       <button className="button secondary" disabled={busy} onClick={()=>onAuthorize(b.id)}>用已核验原账号继续这批入队</button></div>}
-    {b.pending>0&&<button className="text-button" disabled={busy} onClick={()=>onCancel(b.id)}>取消这批剩余作品</button>}
+    {(b.pending+(b.pendingRemoval??0))>0&&<button className="text-button" disabled={busy} onClick={()=>onCancel(b.id)}>取消这批剩余作品</button>}
     {b.changed+b.failed>0&&<button className="text-button" onClick={()=>setView(view?.id===b.id?null:{id:b.id,page:1})}>查看需确认的作品</button>}
     {view?.id===b.id&&data?.id===b.id&&<div>{data.error?<p role="alert">{data.error}</p>:<>
       {data.items.map(i=><p key={i.workId}>{i.workId} · {i.reason}</p>)}

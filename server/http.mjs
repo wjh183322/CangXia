@@ -109,7 +109,7 @@ export function createHttpsService(options) {
             result = await sessions.interactiveQuery(who, body.grant, body);
             break;
           case '/v1/command':
-            result = sessions.command(who, body.grant, body);
+            result = await sessions.interactiveCommand(who, body.grant, body);
             break;
           case '/v1/receipt':
             result = sessions.receipt(who, body.grant, body.operationId);

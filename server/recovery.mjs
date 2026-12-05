@@ -466,7 +466,7 @@ export async function restoreApproved(input) {
         db.exec(`CREATE TEMP TABLE matched_batch_items AS
           SELECT i.batch,i.work_id FROM download_batch_items i JOIN download_batches b ON b.id=i.batch
           JOIN download_work_versions v ON v.work_id=i.work_id AND v.revision=i.version
-          WHERE b.state='restore-auth' AND i.state='pending' AND EXISTS(
+          WHERE b.state='restore-auth' AND i.state IN ('pending','pending-removal') AND EXISTS(
             SELECT 1 FROM media_files m WHERE m.work_id=i.work_id)`);
         const rebound=rebindFiles(db,archive,guard);
         db.exec(`UPDATE download_batch_items AS i SET version=v.revision FROM matched_batch_items p

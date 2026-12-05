@@ -2,8 +2,8 @@ import {createRemovalService} from './removal.mjs';
 import {needsDownloadStatusScan} from '../shared/download-status-query.mjs';
 import {useCompletionCache, warmCompletionCache} from './download-resources.mjs';
 import {createMaintenance} from './maintenance.mjs';
-import {libraryOverview,visibleRecord,catalogueRevision,listWorks,catalogueChoices,cataloguePosition,catalogueDetail,confirmedSelection,confirmedPage} from './catalogue.mjs';
-import {admissionThreshold,controlBatches} from './download-batches.mjs';
+import {libraryOverview,visibleRecord,catalogueRevision,listWorks,catalogueChoices,cataloguePosition,catalogueDetail,currentSelectionMembers,confirmedSelection,confirmedPage} from './catalogue.mjs';
+import {AdmissionRefresh,admissionThreshold,controlBatches} from './download-batches.mjs';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { contentHash } from '../shared/backup-protocol.mjs';
 import { nasVersion } from './build-info.mjs';
@@ -97,6 +97,51 @@ export function createSessionService({
   const maintenance=createMaintenance({library,downloads});
   const discovery = createSourceOperations();
   const jobs = createReadJobs({ source, readDelay, archive: downloads?.archive });
+  const previews=new Map(),previewTtl=120000;
+  const stalePreview=()=>failure(409,'STALE_SELECTION','预览已失效，请重新选择并预览。');
+  async function previewAdmission(who,grant,kind,input){
+    const {admissionPreview,...selection}=input;
+    const owner={who,grant},read=fn=>service.read(who,grant,fn);
+    const direct=kind==='preview-download';
+    const {ids,revision,uid}=read(db=>{
+      const query=direct?downloads.explicitIds(selection.workIds):confirmedSelection(db,selection,owner,{paged:true,preview:true,ordered:true});
+      return {ids:db.prepare(query.sql).all(...query.params).map(row=>row.id),revision:catalogueRevision(db),uid:downloads.previewUid()};
+    });
+    const rows=[];
+    for(let i=0;i<ids.length;i+=192){
+      if(i)await new Promise(resolve=>setImmediate(resolve));
+      rows.push(...read(db=>{
+        if(catalogueRevision(db)!==revision)throw stalePreview();
+        return downloads.admissionRows(db,ids.slice(i,i+192));
+      }));
+    }
+    if(rows.length!==ids.length||downloads.previewUid()!==uid)throw stalePreview();
+    const previewId=randomUUID();
+    for(const [id,entry] of previews)if(entry.until<=now())previews.delete(id);
+    while(previews.size>=8)previews.delete(previews.keys().next().value);
+    previews.set(previewId,{kind,digest:contentHash(selection),generation:grant.generation,uid,revision,rows,until:now()+previewTtl});
+    setTimeout(()=>previews.delete(previewId),previewTtl).unref();
+    return {...downloads.admissionReport(rows),revision,previewId};
+  }
+  function confirmAdmission(db,command,owner,scope,direct){
+    const payload=command.payload;
+    const {previewId,confirmedCount,...selection}=direct?{previewId:payload.previewId,workIds:payload.workIds}:payload.selection;
+    const entry=previews.get(previewId);
+    if(!entry||entry.until<=now()||entry.generation!==owner.grant.generation||entry.uid!==downloads.previewUid()||
+       entry.kind!==(direct?'preview-download':'download-selection')||contentHash(selection)!==entry.digest||
+       !['unsaved','missing'].includes(scope)||(direct?payload.revision!==entry.revision:confirmedCount!==entry.rows.length))throw stalePreview();
+    const prepared=owner.prepared,revision=catalogueRevision(db);
+    let members=null;
+    if(!direct&&revision!==entry.revision){
+      if(prepared?.scopeRevision===revision)members=prepared.members;
+      else{
+        const ids=entry.rows.map(row=>row.id);
+        if(prepared&&ids.length>192)throw new AdmissionRefresh(ids,revision);
+        members=currentSelectionMembers(db,selection,owner,ids);
+      }
+    }
+    return downloads.admitPreview(db,entry.rows,scope,{uid:entry.uid,members,prepared,operationId:command.operationId,account:owner.who.accountId});
+  }
   const exportsByGrant = new Map();
   const completionCache = new Map();
   const statusScans = new Map();
@@ -150,8 +195,10 @@ export function createSessionService({
       },
       ...(downloads&&{
         'authorize-download-batch':downloads.authorizeBatch,
-        'enqueue-download':(db,{payload,operationId},{who})=>{
-          if(Object.keys(payload).some(k=>!['workIds','selection','revision'].includes(k)))throw invalid();
+        'enqueue-download':(db,command,owner)=>{
+          const {payload,operationId}=command,{who}=owner;
+          if(Object.keys(payload).some(k=>!['workIds','selection','revision','previewId'].includes(k)))throw invalid();
+          if(Object.hasOwn(payload,'previewId'))return confirmAdmission(db,command,owner,payload.selection,true);
           if(payload.revision!==undefined&&catalogueRevision(db)!==payload.revision)throw failure(409,'STALE_SELECTION','作品列表已更新，请重新确认。');
           return downloads.submitIds(db,payload.workIds,payload.selection??'unsaved',{operationId,account:who.accountId,selection:payload});
         },
@@ -168,6 +215,7 @@ export function createSessionService({
       'archive-author':archiveAuthor,
       'catalogue-action': (db,command,owner)=>{
         const {action,selection}=command.payload;
+        if(selection&&Object.hasOwn(selection,'previewId'))return confirmAdmission(db,command,owner,batchScopes.get(action),false);
         if(catalogueActions[action]===confirmExport){
           const query=confirmedSelection(db,selection,owner,{paged:true});
           return confirmExport(db,query,owner);
@@ -266,6 +314,7 @@ export function createSessionService({
   }
   function forget() {
     clearTimeout(timer);
+    previews.clear();
     exportsByGrant.clear();
     statusScans.clear();
     completionCache.clear();
@@ -436,9 +485,41 @@ export function createSessionService({
         }
         await scan;
       }
+      if(downloads && request.payload?.admissionPreview===true && ['download-selection','preview-download'].includes(request.kind))
+        return previewAdmission(who,grant,request.kind,request.payload);
       return service.query(who, grant, request);
     },
-    command(who, grant, command) {
+    async interactiveCommand(who,grant,command){
+      const direct=command.kind==='enqueue-download';
+      const previewId=direct?command.payload?.previewId:command.kind==='catalogue-action'&&command.payload?.selection?.previewId;
+      if(!previewId)return service.command(who,grant,command);
+      const prepared={changes:new Map()};
+      for(let attempt=0;attempt<5;attempt++){
+        try{return service.command(who,grant,command,prepared);}
+        catch(error){
+          if(!(error instanceof AdmissionRefresh))throw error;
+          const members=new Set();
+          for(let i=0;i<error.ids.length;i+=192){
+            await new Promise(resolve=>setImmediate(resolve));
+            const ids=error.ids.slice(i,i+192);
+            service.read(who,grant,db=>{
+              if(error.scopeRevision!==undefined){
+                for(const id of currentSelectionMembers(db,command.payload.selection,{who,grant},ids))members.add(id);
+              }else{
+                const classified=downloads.admissionRows(db,ids),found=new Set();
+                for(const row of classified){prepared.changes.set(row.id,row);found.add(row.id);}
+                const absent=ids.filter(id=>!found.has(id));
+                if(absent.length)for(const row of db.prepare('SELECT work_id,revision FROM download_work_versions WHERE work_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(absent)))
+                  prepared.changes.set(row.work_id,{version:row.revision});
+              }
+            });
+          }
+          if(error.scopeRevision!==undefined){prepared.members=members;prepared.scopeRevision=error.scopeRevision;}
+        }
+      }
+      throw stalePreview();
+    },
+    command(who, grant, command, prepared) {
       const receipt = library.write((db) => {
         checked(db, who, grant);
         const { operationId, kind, payload, entityVersion } = command;
@@ -462,11 +543,13 @@ export function createSessionService({
           discovery.busy(localGrant.controller.signal)
         )
           throw failure(409, 'READ_CONFLICT', '已有来源读取正在进行。');
-        const value = run(db, command, { who, grant });
+        const value = run(db, command, { who, grant, prepared });
         if (!value || typeof value.then === 'function') throw Error('Commands must commit synchronously.');
         checked(db, who, grant);
         return save(db, who.accountId, operationId, digest, { ...value, operationId, kind });
       });
+      const previewId=command.kind==='catalogue-action'?command.payload.selection?.previewId:command.kind==='enqueue-download'?command.payload.previewId:null;
+      if(previewId)previews.delete(previewId);
       removal.wake(receipt);
       if(command.kind==='mark-source-unavailable')downloads?.stopUnavailable(receipt.workId);
       if(['start-check','retry-repair','control-check'].includes(command.kind))maintenance.wake(receipt,service.sourceSession(who,grant));

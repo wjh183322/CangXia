@@ -12,7 +12,7 @@ export function registerCatalogueHandlers({ ipc, client }) {
   ipc('downloadBatch', 'workspace', (query) => client.query('download-batch', query));
   ipc('authorizeDownloadBatch','workspace',id=>command('authorize-download-batch',{id}));
   ipc('validateDownloadSelection','workspace',query=>client.query('validate-downloads',query));
-  ipc('previewDownloads', 'workspace', (workIds) => client.query('preview-download', { workIds }));
+  ipc('previewDownloads', 'workspace', (workIds) => client.query('preview-download', { workIds,admissionPreview:true }));
   ipc('repairVideoCover', 'workspace', (workIds, revision) =>
     command('enqueue-download', { workIds, selection: 'repair-cover', revision })
   );
@@ -20,7 +20,7 @@ export function registerCatalogueHandlers({ ipc, client }) {
     command('enqueue-download', {
       workIds,
       selection: options.scope || 'missing',
-      revision: options.revision
+      revision: options.revision,...(options.previewId?{previewId:options.previewId}:{})
     })
   );
   ipc('setDownloadConcurrency', 'workspace', (value) => control('concurrency', null, { value }));

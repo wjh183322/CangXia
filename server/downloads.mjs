@@ -1,6 +1,6 @@
 import { createDownloadScheduler } from './download-scheduling.mjs';
 import {getJob,putJob as put,fenceUnavailable} from './download-records.mjs';
-import {admitBatch,admissionThreshold,batchList,batchPage,controlBatches,dispatchBatches} from './download-batches.mjs';
+import {admitPreviewBatch,admitBatch,admissionThreshold,batchList,batchPage,controlBatches,dispatchBatches} from './download-batches.mjs';
 import {inspectInventory} from './maintenance-inventory.mjs';
 import {sharedRepairPeers,needsResourceWork} from './maintenance-queue.mjs';
 import {removalOwnsFiles} from './removal.mjs';
@@ -466,6 +466,49 @@ function previewQuery(db,query) {
   }
   return report;
 }
+function admissionRows(db,ids) {
+  installDownloadStatus(db);
+  const rows=db.prepare(`SELECT s.value AS id,v.revision,${downloadStatus} AS status,
+    j.state,m.id AS manifest,json_extract(m.body,'$.legacyTask') AS legacy,
+    json_extract(m.body,'$.cleanupPending') AS cleaning
+    FROM json_each(?) s JOIN works w ON w.id=s.value
+    JOIN download_work_versions v ON v.work_id=s.value LEFT JOIN download_jobs j ON j.id=w.id
+    LEFT JOIN download_manifests m ON m.id=j.id ORDER BY s.key`).all(JSON.stringify(ids)).map(row=>{
+      const existing=row.manifest&&!row.legacy&&(tabs.active.includes(row.state)||row.cleaning);
+      const remove=row.manifest&&!['complete','cancelled'].includes(row.state);
+      const eligible=existing?'existing':'pending';
+      return {id:row.id,version:row.revision,status:row.status,
+        unsaved:row.status==='unsaved'?eligible:remove?'remove':'skipped',
+        missing:['unsaved','partial'].includes(row.status)?eligible:'skipped'};
+    });
+  const pending=rows.filter(row=>row.missing==='pending');
+  if(pending.length){
+    // Bind both the source media and saved-file proofs. Title/tag edits alone do not expand download consent.
+    const inputs=db.prepare(`SELECT w.id,w.body,
+      (SELECT json_group_array(json_array(m.id,m.sha256,m.size,a.key,a.revision) ORDER BY m.id)
+       FROM media_files m LEFT JOIN archive_assets a ON a.id=m.id WHERE m.work_id=w.id) AS assets,
+      (SELECT json_group_array(json_array(f.id,f.revision) ORDER BY f.id) FROM file_commits f
+       WHERE f.work_id=w.id AND f.stage='registered') AS proofs
+      FROM json_each(?) s JOIN works w ON w.id=s.value ORDER BY s.key`).all(JSON.stringify(pending.map(row=>row.id)));
+    for(const [i,input] of inputs.entries()){
+      const work=JSON.parse(input.body);
+      pending[i].mediaDigest=contentHash([work.type,work.images,work.videoUrls,work.coverUrls,
+        work.coverVariants,work.mediaQuality,input.assets,input.proofs].map(value=>value??null));
+    }
+  }
+  return rows;
+}
+function admissionReport(rows){
+  const counts=()=>({pending:0,remove:0,existing:0,skipped:0});
+  const actions={unsaved:counts(),missing:counts()};
+  const report={selected:rows.length,unavailable:0,unsaved:0,partial:0,complete:0,checking:0,actions};
+  for(const row of rows){
+    report[row.status]++;
+    for(const scope of ['unsaved','missing'])actions[scope][row[scope]]++;
+  }
+  return {...report,existing:actions.unsaved.existing,excludedTasks:actions.unsaved.remove};
+}
+
 function explicitIds(ids) {
   if(!Array.isArray(ids)||ids.some(id=>typeof id!=='string'||!/^\d{1,40}$/.test(id)))throw invalid();
   const selected=[...new Set(ids)];
@@ -1511,13 +1554,19 @@ export function createDownloads({
   let dispatch;
   function run(){
     if(closing)return task??Promise.resolve();
-    if(!dispatch)dispatch=dispatchBatches(store,{enqueue:enqueueAuthorized,closed:()=>closing,wake:()=>void runJobs().catch(()=>{}),
+    if(!dispatch)dispatch=dispatchBatches(store,{enqueue:enqueueAuthorized,classify:admissionRows,closed:()=>closing,wake:()=>void runJobs().catch(()=>{}),
       authorized:backgroundAuth}).finally(()=>{dispatch=null;});
     return Promise.all([dispatch,runJobs()]).then(()=>{if(!closing)return runJobs();});
   }
   return {
     enqueue,
-    admit,submitIds,previewQuery,batchPage,authorizeBatch,
+    admit,submitIds,previewQuery,batchPage,authorizeBatch,explicitIds,admissionRows,admissionReport,
+    previewUid:()=>source?.account()?.uid??null,
+    admitPreview(conn,rows,scope,context){
+      const auth=interactiveAuth(conn);
+      if(auth.uid!==context.uid)throw failure('STALE_SELECTION','账号已变化，请重新预览。');
+      return admitPreviewBatch(conn,rows,scope,{...context,auth,classify:admissionRows});
+    },
     fenceUnavailable,stopUnavailable,
     fetchSourceMedia,
     sourceAuthorization: () => binding(db),

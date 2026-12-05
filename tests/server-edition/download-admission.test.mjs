@@ -14,11 +14,11 @@ import {preserveBeforeRollback,restoreApproved} from '../../server/recovery.mjs'
 const uid='42', fingerprint='synthetic-original-session-fingerprint-937551';
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==','base64');
 const address=(id,sig)=>'https://p3.douyinpic.com/batch/'+id+'?x-signature='+sig;
-function fixture(t){
+function fixture(t,count=65){
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cx-admission-auth-')),root=path.join(dir,'live');
   fs.mkdirSync(root);const first=openLibrary({root,mode:'init'});
   first.write(db=>{
-    for(let i=0;i<65;i++){
+    for(let i=0;i<count;i++){
       const id=String(1000+i),work={id,type:'images',name:id,images:[{index:0,urls:[address(id,'old')]}]};
       db.prepare('INSERT INTO works VALUES(?,?,?)').run(id,id,JSON.stringify(work));
       db.prepare("INSERT INTO source_members VALUES('total',?,?,0)").run(id,i);
@@ -49,7 +49,9 @@ function fixture(t){
       heartbeat=setInterval(()=>{grant=sessions.renew(who,grant);},3000);heartbeat.unref();},
       verify:()=>source.verifyAccount(sessions.sourceSession(who,grant)),release:()=>{clearInterval(heartbeat);return sessions.release(who,grant,randomUUID());},
       query:(kind,payload)=>sessions.query(who,grant,{kind,payload}),
-      command:(kind,payload)=>sessions.command(who,grant,{kind,payload,entityVersion:0,operationId:randomUUID()}),
+      interactive:(kind,payload)=>sessions.interactiveQuery(who,grant,{kind,payload}),
+      interactiveCommand:(kind,payload,operationId=randomUUID())=>sessions.interactiveCommand(who,grant,{kind,payload,operationId,entityVersion:0}),
+      command:(kind,payload,operationId=randomUUID())=>sessions.command(who,grant,{kind,payload,entityVersion:0,operationId}),
       admit(){const v=api.query('list-works',{source:'total'});
         return api.command('catalogue-action',{action:'download-missing',selection:{source:'total',all:true,ids:[],confirmedCount:65,revision:v.revision,scope:v.scope}});},
       state:id=>library.read(db=>({...db.prepare('SELECT state,auth FROM download_batches WHERE id=?').get(id),
@@ -118,4 +120,107 @@ test('missing source profile keeps accepted work pending and another account can
   const original=f.open();original.acquire();await original.verify();
   original.command('authorize-download-batch',{id:batchId});await original.downloads.run();
   assert.equal(original.state(batchId).queued,65);
+});
+
+test('preview confirms only its frozen work order and returns the same receipt on retry',async t=>{
+  const f=fixture(t),s=f.open();s.acquire();await s.verify();
+  s.command('control-download',{action:'pause',ids:null});
+  s.command('enqueue-download',{workIds:['1002'],selection:'unsaved'});
+  const view=s.query('list-works',{source:'total'});
+  const selection={source:'total',scope:view.scope,revision:view.revision,all:false,ids:['1004','1002','1001']};
+  const preview=await s.interactive('download-selection',{...selection,admissionPreview:true});
+  assert.ok(preview.previewId);
+  assert.deepEqual(preview.actions.unsaved,{pending:2,remove:0,existing:1,skipped:0});
+  const payload={action:'download',selection:{...selection,confirmedCount:3,previewId:preview.previewId}};
+  const op=randomUUID(),receipt=s.command('catalogue-action',payload,op);
+  assert.deepEqual(s.command('catalogue-action',payload,op),receipt);
+  const order=s.library.read(db=>db.prepare('SELECT work_id FROM download_batch_items WHERE batch=? ORDER BY rowid').all(op).map(r=>r.work_id));
+  assert.deepEqual(order,['1001','1004']);
+  assert.equal(s.query('download-batch',{id:op}).existing,1);
+  s.release();s.acquire();
+  assert.throws(()=>s.command('catalogue-action',payload),{code:'STALE_SELECTION'});
+});
+
+test('100 selected keep only five ordered work items, across a cold restart',async t=>{
+  const f=fixture(t,100);let s=f.open();s.acquire();await s.verify();
+  const ids=Array.from({length:100},(_,i)=>String(1000+i));
+  for(let start=0;start<90;start+=45)s.command('enqueue-download',{workIds:ids.slice(start,start+45),selection:'unsaved'});
+  await s.downloads.run();
+  s.command('control-download',{action:'pause',ids:null});
+  s.command('enqueue-download',{workIds:ids.slice(90,95),selection:'unsaved'});
+  const workIds=[...ids].reverse(),read=()=>s.interactive('preview-download',{workIds,admissionPreview:true});
+  const preview=await read(),counts={pending:5,remove:0,skipped:90,existing:5};
+  assert.deepEqual(preview.actions.unsaved,counts);assert.deepEqual(preview.actions.missing,counts);
+  const payload={workIds,selection:'missing',revision:preview.revision,previewId:preview.previewId};
+  const id=randomUUID(),receipt=s.command('enqueue-download',payload,id);
+  assert.equal(receipt.batchId,id);assert.deepEqual(s.command('enqueue-download',payload,id),receipt);
+  const items=()=>s.library.read(db=>db.prepare('SELECT work_id FROM download_batch_items WHERE batch=? ORDER BY rowid').all(id).map(r=>r.work_id));
+  assert.deepEqual(items(),workIds.slice(0,5));
+  const skipped=await s.interactive('preview-download',{workIds:ids.slice(0,4),admissionPreview:true});
+  const noBatch=s.command('enqueue-download',{workIds:ids.slice(0,4),selection:'unsaved',revision:skipped.revision,previewId:skipped.previewId});
+  assert.equal(noBatch.skipped,4);assert.equal(noBatch.batchId,undefined);
+  await s.close();s=f.open();s.acquire();await s.verify();
+  assert.deepEqual(items(),workIds.slice(0,5));
+  s.command('control-download',{action:'resume',ids:null});await s.downloads.run();
+  const status=s.query('download-batch',{id});assert.deepEqual([status.queued,status.skipped,status.existing],[5,90,5]);
+});
+
+test('scope shrink, new matches, enlarged action and cleanup-only consent',async t=>{
+  const f=fixture(t),s=f.open();s.acquire();await s.verify();
+  s.command('control-download',{action:'pause',ids:null});
+  const write=fn=>s.library.write(fn);
+  const remote=(id,state)=>write(db=>db.prepare("UPDATE works SET body=json_set(body,'$.remoteState',?) WHERE id=?").run(state,id));
+  remote('1000','unavailable');
+  const v=s.query('list-works',{source:'total'}),selection={source:'total',all:true,ids:[],revision:v.revision,scope:v.scope};
+  const preview=await s.interactive('download-selection',{...selection,admissionPreview:true});
+  remote('1000','unchecked');remote('1001','unavailable');
+  write(db=>{db.prepare("DELETE FROM source_members WHERE work_id='1002'").run();
+    db.prepare("INSERT INTO works SELECT '9999','extra',json_set(body,'$.id','9999') FROM works WHERE id='1000'").run();
+    db.prepare("INSERT INTO source_members VALUES('total','9999',99,0)").run();});
+  const payload={action:'download',selection:{...selection,confirmedCount:65,previewId:preview.previewId}};
+  assert.throws(()=>s.command('catalogue-action',{...payload,selection:{...payload.selection,ids:['1001']}}),{code:'STALE_SELECTION'});
+  const batch=s.command('catalogue-action',payload),status=s.query('download-batch',{id:batch.batchId});
+  assert.deepEqual([status.total,status.skipped,status.changed,status.pending],[65,2,1,62]);
+  assert.equal(status.items[0].workId,'1000');
+  s.command('control-download',{action:'cancel',ids:['batch:'+batch.batchId]});
+  s.command('enqueue-download',{workIds:['1003'],selection:'unsaved'});remote('1003','unavailable');
+  // A failed old ordinary job remains dormant while the admitted cleanup dispatches.
+  write(db=>db.exec("UPDATE download_jobs SET state='failed' WHERE id='1003'; UPDATE download_manifests SET body=json_set(body,'$.state','failed') WHERE id='1003'"));
+  const workIds=['1003'],cleanup=await s.interactive('preview-download',{workIds,admissionPreview:true});
+  assert.equal(cleanup.actions.unsaved.remove,1);assert.equal(cleanup.actions.missing.skipped,1);
+  const next=s.command('enqueue-download',{workIds,selection:'unsaved',revision:cleanup.revision,previewId:cleanup.previewId});
+  assert.equal(s.query('download-batch',{id:next.batchId}).pendingRemoval,1);
+  s.command('control-download',{action:'resume',ids:null});await s.downloads.run();
+  assert.equal(s.query('download-batch',{id:next.batchId}).removed,1);
+});
+
+test('natural completions narrow consent before confirmation and between confirmation and dispatch',async t=>{
+  const f=fixture(t),s=f.open();s.acquire();await s.verify();
+  const preview=id=>s.interactive('preview-download',{workIds:[id],admissionPreview:true});
+  const confirm=(id,p)=>s.command('enqueue-download',{workIds:[id],selection:'unsaved',revision:p.revision,previewId:p.previewId});
+  const before=await preview('1000'),between=await preview('1001'),leaseBound=await preview('1002');
+  const batch=confirm('1001',between);
+  s.command('control-download',{action:'pause',ids:['batch:'+batch.batchId]});
+  s.command('enqueue-download',{workIds:['1000','1001'],selection:'unsaved'});await s.downloads.run();
+  assert.equal(confirm('1000',before).skipped,1);
+  s.command('control-download',{action:'resume',ids:['batch:'+batch.batchId]});await s.downloads.run();
+  const ended=s.query('download-batch',{id:batch.batchId});assert.deepEqual([ended.queued,ended.skipped,ended.changed],[0,1,0]);
+  s.release();s.acquire();await s.verify();
+  assert.throws(()=>confirm('1002',leaseBound),{code:'STALE_SELECTION'});
+});
+
+test('mass title-only drift yields during confirmation and media expansion alone requires review',async t=>{
+  const f=fixture(t,513),s=f.open();s.acquire();await s.verify();
+  s.command('control-download',{action:'pause',ids:null});
+  const view=s.query('list-works',{source:'total'}),selection={source:'total',all:true,ids:[],scope:view.scope,revision:view.revision};
+  const p=await s.interactive('download-selection',{...selection,admissionPreview:true});
+  s.library.write(db=>{
+    db.exec("UPDATE works SET title='edited'; UPDATE works SET body=json_set(body,'$.images[1]',json_object('index',1)) WHERE id='1010'");
+  });
+  let ticks=0;const timer=setInterval(()=>ticks++,0);
+  try{
+    const {batchId}=await s.interactiveCommand('catalogue-action',{action:'download-missing',selection:{...selection,confirmedCount:513,previewId:p.previewId}});
+    const result=s.query('download-batch',{id:batchId});
+    assert.ok(ticks>0);assert.equal(result.pending,512);assert.equal(result.changed,1);assert.equal(result.items[0].workId,'1010');
+  }finally{clearInterval(timer);}
 });
