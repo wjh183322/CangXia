@@ -644,3 +644,38 @@ test('media registration during each text slice preserves the search, then appli
     assert.deepEqual(after.ids,[]);
   } finally {store.close();}
 });
+
+test('unpinned text page restarts after a title and tag change between slices while pinned pages expire', async t => {
+  const {library,who,grant,sessions,works}=fixture(t,800);
+  const options={source:'all',filter:{query:'mid-scan'}};
+  const page=payload=>sessions.interactiveQuery(who,grant,{kind:'list-works',payload});
+  const pending=page(options);
+  await new Promise(resolve=>setImmediate(resolve));
+  library.write(db=>{
+    db.prepare('UPDATE works SET title=? WHERE id=?').run('mid-scan',works[1].id);
+    db.prepare('INSERT INTO work_tags VALUES(?,?)').run(works[2].id,'mid-scan');
+  });
+  const result=await pending;
+  assert.deepEqual(result.ids,[works[1].id,works[2].id]);
+  const pinned=page({...options,filter:{query:'another term'},revision:result.revision});
+  await new Promise(resolve=>setImmediate(resolve));
+  library.write(db=>db.prepare('UPDATE works SET title=? WHERE id=?').run('another term',works[1].id));
+  await assert.rejects(pinned,{code:'CATALOGUE_CHANGED'});
+});
+
+test('persistent text churn returns a bounded retryable error and later search succeeds', async t => {
+  const {library,who,grant,sessions,works}=fixture(t,600);
+  const request={kind:'list-works',payload:{source:'all',filter:{query:'changing'}}};
+  let edits=0;
+  const edit=()=>library.write(db=>db.prepare('UPDATE works SET title=? WHERE id=?').run('changing '+(++edits),works[0].id));
+  const pending=sessions.interactiveQuery(who,grant,request);
+  const failed=assert.rejects(pending,{code:'CATALOGUE_CHANGED'});
+  // The scan captured the current text revision and yielded before its first slice.
+  // Force a new edit before each attempt resumes. Stop even if a regression loops.
+  for (let i=0;i<5;i++) {
+    edit();
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  await failed;
+  assert.deepEqual((await sessions.interactiveQuery(who,grant,request)).ids,[works[0].id]);
+});

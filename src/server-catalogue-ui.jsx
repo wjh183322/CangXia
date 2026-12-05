@@ -48,7 +48,7 @@ export function useCatalogue(api, enabled, options, page, revision, onError, rel
       .catch((error) => {
         if (current) {
           reading.current = null;
-          setResult({ key, viewKey, revision, report: null });
+          setResult({ key, viewKey, revision, report: null, error: error.message });
           onError(error.message);
         }
       });
@@ -78,6 +78,7 @@ export function useCatalogue(api, enabled, options, page, revision, onError, rel
   }
   return {
     report,
+    error: enabled && !stale && result?.key === key ? result.error : null,
     previousPage: result?.viewKey === viewKey ? result.report : null,
     pending: enabled && (stale || result?.key !== key),
     has: (id) => active && (all ? !ids.has(id) : ids.has(id)),

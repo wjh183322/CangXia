@@ -48,7 +48,7 @@ try{
  window.cangxia.cancelCatalogueSearch = async id => cancellations.push(id);
  window.cangxia.listWorks = (options,id) => new Promise((resolve,reject) => {
    catalogueRequests.push({options,id,reject,resolve:()=>resolve({ids:[],items:[],page:1,pages:1,total:0,
-     stats:{total:0,videos:0,images:0},revision:1,scope:'dom-test'})});
+     stats:{total:0,videos:0,images:0},revision:10,scope:'dom-test'})});
  });
  await act(async()=>{notify(data());await settle();});
  const searchInput=document.querySelector('.search-box input');
@@ -84,6 +84,12 @@ try{
    folderScope.options.source==='folder:9' && folderScope.options.filter.query==='water');
  await act(async()=>{folderScope.resolve();previousScope.reject(Error('stale-scope-error'));await settle();});
  check('late errors from the old scope stay hidden',!document.body.textContent.includes('stale-scope-error'));
+ await enterText('failure');await debounce();
+ await act(async()=>{catalogueRequests.at(-1).reject(Error('test read failure'));await settle();});
+ check('a failed search offers retry and is distinguishable from a verified zero',document.querySelector('.empty-state h2')?.textContent==='资料库查询失败');
+ await click('重新查询');
+ await act(async()=>{catalogueRequests.at(-1).resolve();await settle();});
+ check('successful retry with zero matches shows empty results',document.querySelector('.empty-state h2')?.textContent==='没有找到匹配的作品');
  await aria('清除搜索');
  await act(async()=>{document.querySelector('.collection-list button').click();await settle();});
  window.cangxia.windowRole=undefined;

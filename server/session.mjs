@@ -519,15 +519,24 @@ export function createSessionService({
         } else scan.waiters.add(signal);
         await scan.promise;
       }
-      let expectedRevision;
-      if (['list-works','catalogue-choices','catalogue-position','resolve-selection','download-selection'].includes(request.kind) &&
-          request.payload?.filter?.query) {
-        const input = request.kind === 'catalogue-choices' && request.payload.kind === 'myTags'
-          ? {source:'library', ...request.payload} : request.payload;
-        expectedRevision = await prepareTextSearch(fn => service.read(who, grant, fn), input, textSearches, signal, library.searchRevision);
-      }
       signal?.throwIfAborted();
-      return service.query(who, grant, request, expectedRevision);
+      if (!['list-works','catalogue-choices','catalogue-position','resolve-selection','download-selection'].includes(request.kind) ||
+          !request.payload?.filter?.query) return service.query(who, grant, request);
+      const input = request.kind === 'catalogue-choices' && request.payload.kind === 'myTags'
+        ? {source:'library', ...request.payload} : request.payload;
+      // Browse against the latest text after an edit. Selected scopes keep their
+      // original revision. Each attempt yields before evaluating its first slice.
+      const maxAttempts = request.kind === 'list-works' && input.revision == null ? 3 : 1;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const expectedRevision = await prepareTextSearch(fn => service.read(who, grant, fn), input, textSearches, signal, library.searchRevision);
+          signal?.throwIfAborted();
+          return service.query(who, grant, request, expectedRevision);
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (error.code !== 'CATALOGUE_CHANGED' || attempt >= maxAttempts) throw error;
+        }
+      }
     },
     async interactiveCommand(who,grant,command){
       const direct=command.kind==='enqueue-download';
