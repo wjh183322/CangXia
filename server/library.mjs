@@ -410,13 +410,47 @@ export function openLibrary({ root, expectedId, mode = 'open' }) {
     trackingText = true;
     return current === knownRevision ? textRevision : current;
   }
+  // Existing row updates (including UPSERT) retain identity. Only a real INSERT,
+  // including INSERT OR REPLACE, can revive an old ID. The observing table and
+  // trigger live on this write connection and roll back with the main write.
+  let lastWorkRevision,workEpoch=0,unknownSince=0,workObservers=0;
+  const insertedAt=new Map();
+  function workIdentityEpoch(current){
+    if(current!==lastWorkRevision){
+      unknownSince=++workEpoch;
+      insertedAt.clear();
+      lastWorkRevision=current;
+    }
+    return workEpoch;
+  }
+  function observeWorkIdentities(current){
+    const epoch=workIdentityEpoch(current);
+    workObservers++;
+    return {
+      checkRevision:workIdentityEpoch,
+      same:id=>epoch>=unknownSince && epoch>=(insertedAt.get(id)??0),
+      release(){
+        if(--workObservers===0){
+          insertedAt.clear();
+          lastWorkRevision=undefined;
+        }
+      }
+    };
+  }
   function commitWrite(db, fn) {
-    if (!trackingText) {
+    const trackWorks=lastWorkRevision!==undefined;
+    if (!trackingText&&!trackWorks) {
       const result = fn(db);
       db.exec('COMMIT');
       return result;
     }
     const before = revision(db);
+    if(trackWorks){
+      workIdentityEpoch(before);
+      db.exec(`CREATE TEMP TABLE IF NOT EXISTS cx_inserted_work(id TEXT PRIMARY KEY);
+        CREATE TEMP TRIGGER IF NOT EXISTS cx_observe_work_insert AFTER INSERT ON main.works
+        BEGIN INSERT INTO cx_inserted_work SELECT NEW.id WHERE NOT EXISTS(SELECT 1 FROM cx_inserted_work WHERE id=NEW.id); END;`);
+    }
     let touchesText = false;
     db.setAuthorizer((op, table) => {
       if (changes.has(op) && searchable.has(table)) touchesText = true;
@@ -425,9 +459,22 @@ export function openLibrary({ root, expectedId, mode = 'open' }) {
     try {
       const result = fn(db);
       const after = revision(db);
+      const inserted=trackWorks?db.prepare('SELECT id FROM temp.cx_inserted_work').all():[];
+      if(inserted.length)db.exec('DELETE FROM temp.cx_inserted_work');
       db.exec('COMMIT');
-      textRevision = touchesText && after !== before ? after : searchRevision(before);
-      knownRevision = after;
+      if(trackingText){
+        textRevision = touchesText && after !== before ? after : searchRevision(before);
+        knownRevision = after;
+      }
+      if(trackWorks){
+        lastWorkRevision=after;
+        if(inserted.length){
+          workEpoch++;
+          if(insertedAt.size+inserted.length>65536){
+            insertedAt.clear();unknownSince=workEpoch;
+          }else for(const {id} of inserted)insertedAt.set(id,workEpoch);
+        }
+      }
       return result;
     } finally {
       db.setAuthorizer(null);
@@ -462,7 +509,7 @@ export function openLibrary({ root, expectedId, mode = 'open' }) {
   }
   return Object.freeze({
     ...status,
-    searchRevision,
+    searchRevision,observeWorkIdentities,
     commitWrite,
     read: (fn) => access(false, fn),
     write: (fn) => access(true, fn),

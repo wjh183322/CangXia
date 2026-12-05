@@ -262,3 +262,44 @@ test('removal authorization follows the specific ordinary task through title edi
   s.command('control-download',{action:'resume',ids:null});await s.downloads.run();
   assert.equal(s.query('download-batch',{id:batchId}).removed,1);
 });
+
+test('two title edits retain consent while recreation of the identical work loses it',async t=>{
+  const f=fixture(t),s=f.open();s.acquire();await s.verify();s.command('control-download',{action:'pause',ids:null});
+  const workIds=['1001','1002'],p=await s.interactive('preview-download',{workIds,admissionPreview:true});
+  s.library.write(db=>{
+    const work=db.prepare("SELECT * FROM works WHERE id='1002'").get();
+    db.exec("UPDATE works SET title='first edit' WHERE id='1001'; UPDATE works SET title='second edit' WHERE id='1001'; DELETE FROM source_members WHERE work_id='1002'; DELETE FROM works WHERE id='1002'");
+    db.prepare("INSERT INTO works VALUES(?,?,?)").run(work.id,work.title,work.body);
+  });
+  const {batchId}=s.command('enqueue-download',{workIds,selection:'unsaved',revision:p.revision,previewId:p.previewId});
+  const status=s.query('download-batch',{id:batchId});
+  assert.deepEqual([status.pending,status.changed],[1,1]);assert.equal(status.items[0].workId,'1002');
+});
+
+test('pre-upgrade ordinary task can still be removed after the work title changes twice',async t=>{
+  const f=fixture(t),s=f.open();s.acquire();await s.verify();s.command('control-download',{action:'pause',ids:null});
+  const workIds=['1001','1002'];s.command('enqueue-download',{workIds,selection:'missing'});
+  s.library.write(db=>db.exec("UPDATE works SET body=json_set(body,'$.remoteState','unavailable') WHERE id IN ('1001','1002'); UPDATE download_jobs SET state='failed'; UPDATE download_manifests SET body=json_remove(json_set(body,'$.state','failed'),'$.instanceId')"));
+  const p=await s.interactive('preview-download',{workIds,admissionPreview:true});
+  s.library.write(db=>db.exec("UPDATE works SET title='first edit' WHERE id IN ('1001','1002'); UPDATE works SET title='second edit' WHERE id IN ('1001','1002'); UPDATE download_manifests SET body=json_set(body,'$.instanceId','replacement') WHERE id='1002'"));
+  const {batchId}=s.command('enqueue-download',{workIds,selection:'unsaved',revision:p.revision,previewId:p.previewId});
+  const status=s.query('download-batch',{id:batchId});
+  assert.deepEqual([status.pendingRemoval,status.changed],[1,1]);assert.equal(status.items[0].workId,'1002');
+  s.command('control-download',{action:'resume',ids:null});await s.downloads.run();
+  assert.equal(s.query('download-batch',{id:batchId}).removed,1);
+});
+
+test('an external write gap with a reused work ID cannot inherit its original media consent',async t=>{
+  const f=fixture(t),s=f.open();s.acquire();await s.verify();s.command('control-download',{action:'pause',ids:null});
+  const workIds=['1002'],p=await s.interactive('preview-download',{workIds,admissionPreview:true});
+  const external=openLibrary({root:f.root,expectedId:f.libraryId});
+  try{
+    external.write(db=>{
+      const work=db.prepare("SELECT * FROM works WHERE id='1002'").get();
+      db.exec("DELETE FROM source_members WHERE work_id='1002'; DELETE FROM works WHERE id='1002'");
+      db.prepare("INSERT INTO works VALUES(?,?,?)").run(work.id,work.title,work.body);
+    });
+  }finally{external.close();}
+  const {batchId}=s.command('enqueue-download',{workIds,selection:'unsaved',revision:p.revision,previewId:p.previewId});
+  assert.equal(s.query('download-batch',{id:batchId}).changed,1);
+});

@@ -24,7 +24,7 @@ export class AdmissionRefresh extends Error {
   constructor(ids,scopeRevision){super('Admission preview refresh');this.ids=ids;this.scopeRevision=scopeRevision;}
 }
 
-export function admitPreviewBatch(db,rows,scope,{operationId,account,auth,members,classify,prepared}) {
+export function admitPreviewBatch(db,rows,scope,{operationId,account,auth,members,classify,prepared,sameWork}) {
   const versions=db.prepare('SELECT work_id,revision FROM download_work_versions WHERE work_id IN (SELECT value FROM json_each(?))')
     .all(JSON.stringify(rows.map(row=>row.id)));
   const current=new Map(versions.map(row=>[row.work_id,row.revision]));
@@ -40,8 +40,8 @@ export function admitPreviewBatch(db,rows,scope,{operationId,account,auth,member
     else if(row.version!==current.get(row.id)){
       const updated=changes.get(row.id);
       state=updated?.[scope]??'skipped';
-      const sameDownload=state==='pending'&&row[scope]==='pending'&&row.mediaDigest===updated.mediaDigest&&updated.version-row.version===1;
-      const sameCleanup=state==='remove'&&row[scope]==='remove'&&row.cleanupId&&row.cleanupId===updated.cleanupId;
+      const sameDownload=state==='pending'&&row[scope]==='pending'&&row.mediaDigest===updated.mediaDigest&&sameWork(row.id);
+      const sameCleanup=state==='remove'&&row[scope]==='remove'&&row.cleanupId&&row.cleanupId===updated.cleanupId&&sameWork(row.id);
       if((state==='remove'&&!sameCleanup)||(state==='pending'&&!sameDownload)){
         state='changed';reason='作品、文件或旧任务在预览后变化，请重新确认。';
       }

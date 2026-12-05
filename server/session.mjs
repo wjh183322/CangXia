@@ -99,44 +99,58 @@ export function createSessionService({
   const jobs = createReadJobs({ source, readDelay, archive: downloads?.archive });
   const previews=new Map(),previewTtl=120000;
   const stalePreview=()=>failure(409,'STALE_SELECTION','预览已失效，请重新选择并预览。');
+  function discardPreview(id){
+    const entry=previews.get(id);
+    if(!entry)return;
+    clearTimeout(entry.timer);
+    entry.identities.release();
+    previews.delete(id);
+  }
   async function previewAdmission(who,grant,kind,input,signal){
     const {admissionPreview,...selection}=input;
     const owner={who,grant},read=fn=>service.read(who,grant,fn);
     const direct=kind==='preview-download';
-    const {selected,revision,uid}=read(db=>{
-      const query=direct?downloads.explicitIds(selection.workIds):confirmedSelection(db,selection,owner,{paged:true,preview:true,ordered:true});
-      const selected=direct?db.prepare(`SELECT s.value id,v.revision version FROM json_each(?) s
-        JOIN works w ON w.id=s.value JOIN download_work_versions v ON v.work_id=w.id ORDER BY s.key`).all(...query.params):
-        db.prepare(query.sql).all(...query.params);
-      if(selected.length!==query.count)throw stalePreview();
-      return {selected,revision:catalogueRevision(db),uid:downloads.previewUid()};
-    });
-    const rows=[];
-    for(let i=0;i<selected.length;i+=192){
-      if(i)await new Promise(resolve=>setImmediate(resolve));
-      signal?.throwIfAborted();
-      const slice=selected.slice(i,i+192);
-      rows.push(...read(db=>{
-        if(downloads.previewUid()!==uid)throw stalePreview();
-        const found=new Map(downloads.admissionRows(db,slice.map(row=>row.id)).map(row=>[row.id,row]));
-        return slice.map(original=>{
-          const current=found.get(original.id);
-          if(!current)return {...original,status:'absent',unsaved:'skipped',missing:'skipped'};
-          if(current.version-original.version>=2){
-            // A deletion and reinsertion under the same ID cannot inherit the original consent.
-            for(const action of ['unsaved','missing'])if(['pending','remove'].includes(current[action]))current[action]='changed';
-          }
-          return current;
-        });
-      }));
-    }
-    if(downloads.previewUid()!==uid)throw stalePreview();
-    const previewId=randomUUID();
-    for(const [id,entry] of previews)if(entry.until<=now())previews.delete(id);
-    while(previews.size>=8)previews.delete(previews.keys().next().value);
-    previews.set(previewId,{kind,digest:contentHash(selection),generation:grant.generation,uid,revision,rows,until:now()+previewTtl});
-    setTimeout(()=>previews.delete(previewId),previewTtl).unref();
-    return {...downloads.admissionReport(rows),revision,previewId};
+    let identities;
+    try{
+      const {selected,revision,uid}=read(db=>{
+        const query=direct?downloads.explicitIds(selection.workIds):confirmedSelection(db,selection,owner,{paged:true,preview:true,ordered:true});
+        const selected=direct?db.prepare(`SELECT s.value id,v.revision version FROM json_each(?) s
+          JOIN works w ON w.id=s.value JOIN download_work_versions v ON v.work_id=w.id ORDER BY s.key`).all(...query.params):
+          db.prepare(query.sql).all(...query.params);
+        if(selected.length!==query.count)throw stalePreview();
+        const revision=catalogueRevision(db);
+        identities=library.observeWorkIdentities(revision);
+        return {selected,revision,uid:downloads.previewUid()};
+      });
+      const rows=[];
+      for(let i=0;i<selected.length;i+=192){
+        if(i)await new Promise(resolve=>setImmediate(resolve));
+        signal?.throwIfAborted();
+        const slice=selected.slice(i,i+192);
+        rows.push(...read(db=>{
+          if(downloads.previewUid()!==uid)throw stalePreview();
+          identities.checkRevision(catalogueRevision(db));
+          const found=new Map(downloads.admissionRows(db,slice.map(row=>row.id)).map(row=>[row.id,row]));
+          return slice.map(original=>{
+            const current=found.get(original.id);
+            if(!current)return {...original,status:'absent',unsaved:'skipped',missing:'skipped'};
+            if(current.version!==original.version&&!identities.same(original.id)){
+              // A deletion and reinsertion under the same ID cannot inherit the original consent.
+              for(const action of ['unsaved','missing'])if(['pending','remove'].includes(current[action]))current[action]='changed';
+            }
+            return current;
+          });
+        }));
+      }
+      if(downloads.previewUid()!==uid)throw stalePreview();
+      const previewId=randomUUID();
+      for(const [id,entry] of previews)if(entry.until<=now())discardPreview(id);
+      while(previews.size>=8)discardPreview(previews.keys().next().value);
+      const timer=setTimeout(()=>discardPreview(previewId),previewTtl).unref();
+      previews.set(previewId,{kind,digest:contentHash(selection),generation:grant.generation,uid,revision,identities,rows,until:now()+previewTtl,timer});
+      identities=null;
+      return {...downloads.admissionReport(rows),revision,previewId};
+    }finally{identities?.release();}
   }
   function confirmAdmission(db,command,owner,scope,direct){
     const payload=command.payload;
@@ -155,7 +169,9 @@ export function createSessionService({
         members=currentSelectionMembers(db,selection,owner,ids);
       }
     }
-    return downloads.admitPreview(db,entry.rows,scope,{uid:entry.uid,members,prepared,operationId:command.operationId,account:owner.who.accountId});
+    entry.identities.checkRevision(revision);
+    return downloads.admitPreview(db,entry.rows,scope,{uid:entry.uid,members,prepared,
+      sameWork:entry.identities.same,operationId:command.operationId,account:owner.who.accountId});
   }
   const exportsByGrant = new Map();
   const completionCache = new Map();
@@ -331,7 +347,7 @@ export function createSessionService({
   }
   function forget() {
     clearTimeout(timer);
-    previews.clear();
+    for(const id of previews.keys())discardPreview(id);
     exportsByGrant.clear();
     textSearches.clear();
     statusScans.clear();
@@ -598,7 +614,7 @@ export function createSessionService({
         return save(db, who.accountId, operationId, digest, { ...value, operationId, kind });
       });
       const previewId=command.kind==='catalogue-action'?command.payload.selection?.previewId:command.kind==='enqueue-download'?command.payload.previewId:null;
-      if(previewId)previews.delete(previewId);
+      if(previewId)discardPreview(previewId);
       removal.wake(receipt);
       if(command.kind==='mark-source-unavailable')downloads?.stopUnavailable(receipt.workId);
       if(['start-check','retry-repair','control-check'].includes(command.kind))maintenance.wake(receipt,service.sourceSession(who,grant));
