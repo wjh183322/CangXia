@@ -449,7 +449,7 @@ function queueState(db, audioOnly=false, rows=queueCounts(db)) {
 }
 function selectionRows(query) {
   return `WITH selected AS (${query.sql}), statuses AS MATERIALIZED (
-    SELECT w.id,${downloadStatus} AS group_name,j.state AS job_state,m.body AS job_body
+    SELECT w.id,${downloadStatus} AS group_name,j.state AS job_state,m.id AS manifest_id
     FROM selected s JOIN works w ON w.id=s.id LEFT JOIN download_jobs j ON j.id=w.id
     LEFT JOIN download_manifests m ON m.id=j.id)`;
 }
@@ -458,7 +458,7 @@ function previewQuery(db,query) {
   const report={selected:0,unavailable:0,unsaved:0,partial:0,complete:0,checking:0,existing:0,excludedTasks:0};
   for(const row of db.prepare(selectionRows(query)+` SELECT group_name,count(*) AS n,
     count(*) FILTER(WHERE job_state IN ('queued','running','paused','pausing','awaiting-registration')) AS existing,
-    count(*) FILTER(WHERE job_state NOT IN ('complete','unavailable','cancelled') AND job_body IS NOT NULL) AS excluded
+    count(*) FILTER(WHERE job_state NOT IN ('complete','unavailable','cancelled') AND manifest_id IS NOT NULL) AS excluded
     FROM statuses GROUP BY group_name`).all(...query.params)){
     report.selected+=row.n;report[row.group_name]=row.n;
     if(row.group_name==='unsaved')report.existing+=row.existing;

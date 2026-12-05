@@ -90,6 +90,7 @@
 !shared/backup-protocol.mjs
 !shared/backup-scopes.mjs
 !shared/creators.mjs
+!shared/download-status-query.mjs
 !shared/douyin-web.mjs
 !shared/media-range.mjs
 !shared/music.mjs

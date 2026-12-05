@@ -1,4 +1,6 @@
 import {createRemovalService} from './removal.mjs';
+import {needsDownloadStatusScan} from '../shared/download-status-query.mjs';
+import {useCompletionCache, warmCompletionCache} from './download-resources.mjs';
 import {createMaintenance} from './maintenance.mjs';
 import {libraryOverview,visibleRecord,catalogueRevision,listWorks,catalogueChoices,cataloguePosition,catalogueDetail,confirmedSelection,confirmedPage} from './catalogue.mjs';
 import {admissionThreshold,controlBatches} from './download-batches.mjs';
@@ -96,6 +98,8 @@ export function createSessionService({
   const discovery = createSourceOperations();
   const jobs = createReadJobs({ source, readDelay, archive: downloads?.archive });
   const exportsByGrant = new Map();
+  const completionCache = new Map();
+  const statusScans = new Map();
   function sourceAccount(db) {
     const identity = connectedIdentity(db, source);
     return identity ? { uid: identity.uid, nickname: identity.nickname } : null;
@@ -257,11 +261,14 @@ export function createSessionService({
       !timingSafeEqual(Buffer.from(holder.digest, 'hex'), Buffer.from(hash(grant.proof), 'hex'))
     )
       throw stale();
+    useCompletionCache(db, completionCache);
     return holder;
   }
   function forget() {
     clearTimeout(timer);
     exportsByGrant.clear();
+    statusScans.clear();
+    completionCache.clear();
     localGrant?.controller.abort();
     localGrant = null;
   }
@@ -414,6 +421,22 @@ export function createSessionService({
         if (!run) throw failure(404, 'UNKNOWN_QUERY', '服务不支持此查询。');
         return run(db, payload, { who, grant });
       });
+    },
+    async interactiveQuery(who, grant, request) {
+      if (downloads && needsDownloadStatusScan(request.kind, request.payload)) {
+        service.signal(who, grant);
+        const source = request.payload?.source ?? 'total';
+        const read = fn => service.read(who, grant, fn);
+        let scan = statusScans.get(source);
+        if (!scan) {
+          scan = warmCompletionCache(read, completionCache, source).finally(() => {
+            if (statusScans.get(source) === scan) statusScans.delete(source);
+          });
+          statusScans.set(source, scan);
+        }
+        await scan;
+      }
+      return service.query(who, grant, request);
     },
     command(who, grant, command) {
       const receipt = library.write((db) => {

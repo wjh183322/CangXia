@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeFingerprint } from './backup-transport.mjs';
 import { serverIdentity } from '../shared/server-identity.mjs';
+import { needsDownloadStatusScan } from '../shared/download-status-query.mjs';
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 function validated(input) {
@@ -88,7 +89,9 @@ export async function pinnedMedia(config, grant, resource, {range,head=false,gua
 }
 export async function pinnedRequest(input, route, body, signal) {
   const config = validated(input);
-  const timeout = AbortSignal.timeout(route.startsWith('source/') || route.startsWith('identity/') || route==='media/refresh-audio' ? 45_000 : 8000);
+  const statusScan = route === 'query' && needsDownloadStatusScan(body.kind, body.payload);
+  const timeout = AbortSignal.timeout(statusScan ? 120_000 :
+    route.startsWith('source/') || route.startsWith('identity/') || route==='media/refresh-audio' ? 45_000 : 8000);
   const stop = signal ? AbortSignal.any([timeout, signal]) : timeout;
   const agent = pinnedAgent(config,stop);
   try {

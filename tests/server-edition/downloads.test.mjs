@@ -130,6 +130,53 @@ function model(t, works, options = {}) {
     file: (a) => path.join(d.layout.media, a.relative_path)
   };
 }
+test('account collection filters and select-all preview share a yielding, lease-checked completeness scan', async t => {
+  const ids = Array.from({ length: 215 }, (_, i) => String(2300 + i));
+  const f = model(t, ids.map(id => album(id, 1)));
+  const sha = 'a'.repeat(64);
+  f.library.write(db => {
+    const member = db.prepare('INSERT INTO source_members VALUES(?,?,?,0)');
+    const job = db.prepare("INSERT INTO download_jobs VALUES(?,?,'complete')");
+    const manifest = db.prepare('INSERT INTO download_manifests VALUES(?,?,?,0)');
+    const file = db.prepare('INSERT INTO media_files VALUES(?,?,?,?,?)');
+    const asset = db.prepare("INSERT INTO archive_assets VALUES(?,'image-0','image','image/png',1)");
+    const proof = db.prepare("INSERT INTO file_commits VALUES(?,?,?,'registered',?,1)");
+    for (const [i,id] of ids.entries()) {
+      member.run('total',id,i);
+      if (i<100) member.run('folder:88',id,i);
+      if (i===1) continue;
+      job.run(id,id); manifest.run(id,id,JSON.stringify({legacyArchive:{recordedKeys:['image-0']}}));
+      const key=id+':image-0';
+      file.run(key,id,id+'/image.png',12,sha); asset.run(key); proof.run(key,id,key,JSON.stringify({size:12,sha256:sha}));
+    }
+  });
+  const service = createSessionService({ library:f.library,downloads:f.d });
+  t.after(()=>service.close());
+  const who={deviceId:'pc',accountId:'fixture'};
+  const grant=service.acquire(who,{deviceId:'pc',instanceId:randomUUID(),operationId:randomUUID()});
+  const query=(kind,payload)=>service.interactiveQuery(who,grant,{kind,payload});
+  const folder={source:'folder:88'}, all=await query('list-works',folder);
+  const select={...folder,scope:all.scope,revision:all.revision,all:true,ids:[ids[0]]};
+  let renewed=false;
+  const heartbeat=new Promise((resolve,reject)=>setImmediate(()=>{
+    try { service.renew(who,grant); renewed=true; resolve(); } catch(e) { reject(e); }
+  }));
+  const [filtered,preview]=await Promise.all([query('list-works',{source:'total',filter:{downloaded:'complete'}}),
+    query('download-selection',select)]);
+  assert.equal(renewed,true); await heartbeat;
+  assert.equal(filtered.total,214); assert.equal(preview.selected,99);
+  assert.equal(preview.complete,98); assert.equal(preview.unsaved,1);
+  assert.equal(f.library.read(db=>db.prepare('SELECT count(*) n FROM download_batches').get().n),0);
+  // A manifest-only change can affect legacy coverage without advancing its work version.
+  f.library.write(db=>db.prepare("UPDATE download_manifests SET body='{}' WHERE id=?").run(ids[0]));
+  assert.equal((await query('list-works',{...folder,filter:{downloaded:'complete'}})).total,98);
+  f.library.write(db=>db.prepare("DELETE FROM file_commits WHERE work_id=?").run(ids[2]));
+  assert.equal((await query('list-works',{...folder,filter:{downloaded:'complete'}})).total,97);
+  await assert.rejects(query('download-selection',select),{code:'CATALOGUE_CHANGED'});
+  const pending=query('list-works',{...folder,filter:{downloaded:'missing'}});
+  service.release(who,grant,randomUUID());
+  await assert.rejects(pending,{code:'SESSION_LOST'});
+});
 test('active download pages show running jobs first and waiting jobs in dispatch order across pages', t => {
   const ids = Array.from({ length: 64 }, (_, i) => String(1700 + i));
   const f = model(t, ids.map(id => album(id, 1)));

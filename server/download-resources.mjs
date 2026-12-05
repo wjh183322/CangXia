@@ -1,4 +1,6 @@
 import {contentHash} from '../shared/backup-protocol.mjs';
+import {createHash} from 'node:crypto';
+import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {isMediaURL} from '../electron/model.mjs';
 import {SourceError} from './source-error.mjs';
 
@@ -170,16 +172,64 @@ const evidence=`(SELECT json_group_array(json_object('key',a.key,'kind',a.kind,'
  (SELECT f.body FROM file_commits f WHERE f.work_id=w.id AND f.resource_id=a.id AND f.stage='registered'
  AND json_extract(f.body,'$.sha256')=a.sha256 AND json_extract(f.body,'$.size')=a.size ORDER BY f.revision DESC LIMIT 1)))
  FROM archive_resources a WHERE a.work_id=w.id AND (a.key IN ('video','cover') OR a.key GLOB 'image-[0-9]*'))`;
+const manifestForWork=`(SELECT m.body FROM download_jobs d JOIN download_manifests m ON m.id=d.id
+ WHERE ${fullJob} ORDER BY (m.id=w.id) DESC LIMIT 1)`;
+const versionForWork='(SELECT revision FROM download_work_versions WHERE work_id=w.id)';
 export const complete=`CASE WHEN (${checking}) OR ${savedStatus}='partial' OR NOT EXISTS(SELECT 1 FROM download_jobs d WHERE ${fullJob}) THEN 0
- ELSE cx_complete(w.id,w.body,${evidence},(SELECT m.body FROM download_jobs d JOIN download_manifests m ON m.id=d.id
- WHERE ${fullJob} ORDER BY (m.id=w.id) DESC LIMIT 1)) END`;
+ ELSE coalesce(CASE WHEN cx_has_proof_cache() THEN cx_cached_complete(w.id,${versionForWork},${manifestForWork}) END,
+ cx_complete(w.id,w.body,${evidence},${manifestForWork})) END`;
 export const downloadStatus=`CASE WHEN json_extract(w.body,'$.remoteState')='unavailable' THEN 'unavailable'
  WHEN ${checking} THEN 'checking' WHEN NOT ${hasMedia} THEN 'unsaved'
  WHEN ${complete} THEN 'complete' ELSE 'partial' END`;
 
 const installed=new WeakSet();
+const cachesByConnection = new WeakMap();
+const manifestHash = body => body === null ? null : createHash('sha256').update(body).digest('base64');
+export function useCompletionCache(db, cache) {
+  cachesByConnection.set(db, cache);
+}
+
+// Open a fresh, grant-checked read for each slice. The lease can renew between
+// slices, and the final query checks each cached proof against its current inputs.
+export async function warmCompletionCache(read, cache, source) {
+  const scoped = source === 'total' || /^(?:folder|author):/.test(source);
+  const completed = read(db => db.prepare(`SELECT DISTINCT v.work_id,v.revision
+    FROM download_jobs d JOIN download_work_versions v ON v.work_id=d.work_id
+    WHERE d.state='complete' AND d.id NOT LIKE 'audio:%' AND d.id NOT LIKE 'hd:%'
+    ${scoped ? 'AND d.work_id IN (SELECT work_id FROM source_members WHERE source_id=?)' : ''}`).all(...(scoped ? [source] : [])));
+  if (!scoped) {
+    const liveIds = new Set(completed.map(row => row.work_id));
+    for (const id of cache.keys()) if (!liveIds.has(id)) cache.delete(id);
+  }
+  const todo = completed.filter(row => cache.get(row.work_id)?.revision !== row.revision);
+  const pageSize = 96;
+  for (let start = 0; start < todo.length; start += pageSize) {
+    await yieldTurn();
+    const ids = todo.slice(start, start + pageSize).map(row => row.work_id);
+    const rows = read(db => {
+      installDownloadStatus(db);
+      return db.prepare(`SELECT w.id,${versionForWork} AS revision,${manifestForWork} AS manifest,
+        cx_complete(w.id,w.body,${evidence},${manifestForWork}) AS value
+        FROM json_each(?) i CROSS JOIN works w ON w.id=i.value`).all(JSON.stringify(ids));
+    });
+    for (const row of rows) {
+      cache.set(row.id, {revision: row.revision, hash: manifestHash(row.manifest), value: row.value});
+    }
+  }
+}
 export function installDownloadStatus(db) {
   if(installed.has(db))return;
+  db.function('cx_has_proof_cache',()=>Number((cachesByConnection.get(db)?.size ?? 0) > 0));
+  db.function('cx_cached_complete',(id,revision,manifest)=>{
+    const cache=cachesByConnection.get(db);
+    const proof=cache?.get(id);
+    if (!proof || proof.revision!==revision) return null;
+    // Legacy completion can depend on the previous manifest even when only its
+    // body (not the queue state or version) changed.
+    if(proof.hash===manifestHash(manifest)) return proof.value;
+    cache.delete(id);
+    return null;
+  });
   db.function('cx_complete',{deterministic:true},(id,body,rows,manifest)=>{
     try{
       const work={...JSON.parse(body),id},old=manifest&&JSON.parse(manifest);

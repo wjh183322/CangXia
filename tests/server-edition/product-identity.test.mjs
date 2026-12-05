@@ -14,7 +14,7 @@ const read = file => readFileSync(path.join(root, file), 'utf8');
 const readJSON = file => JSON.parse(read(file));
 const expectedIdentity = {
   productName: '藏匣服务版',
-  version: '0.4.9',
+  version: '0.4.10',
   appId: 'local.cangxia.server',
   protocolVersion: 1
 };
@@ -43,7 +43,7 @@ test('product-identity exposes the independent Windows and protocol identity', a
   const manifest = readJSON('package.json');
   const lock = readJSON('package-lock.json');
   const backup = JSON.parse(baselineFile('package.json'));
-  assert.equal(info.version, '0.4.9');
+  assert.equal(info.version, '0.4.10');
   assert.deepEqual(info, expectedIdentity);
   assert.equal(manifest.version, info.version);
   assert.equal(manifest.build.productName, info.productName);
