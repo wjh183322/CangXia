@@ -361,7 +361,7 @@ export function confirmedSelection(db, input, owner, { collect = false, paged = 
   const count = db.prepare('SELECT count(*) AS n' + selection).get(...params).n;
   if ((collect || (paged && !preview)) && (!Number.isSafeInteger(input.confirmedCount) || input.confirmedCount !== count))
     throw expired();
-  if(paged)return {count,revision,sql:'SELECT w.id'+selection+(preview && !ordered?'':' ORDER BY '+order),params};
+  if(paged)return {count,revision,sql:'SELECT w.id'+(ordered?',(SELECT revision FROM download_work_versions v WHERE v.work_id=w.id) AS version':'')+selection+(preview && !ordered?'':' ORDER BY '+order),params};
   return collect
     ? db
         .prepare('SELECT w.id' + selection + ' ORDER BY ' + order)

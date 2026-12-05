@@ -18,7 +18,7 @@ function writeJob(db, job, inventory) {
       NOT EXISTS(SELECT 1 FROM download_manifests WHERE id=?) OR EXISTS(
         SELECT 1 FROM download_manifests WHERE id=? AND (
           (json_extract(body,'$.legacyTask') IS NOT NULL)<>? OR coalesce(json_extract(body,'$.cleanupPending'),0)<>?
-          OR (?='complete' AND body<>?))))`).run(job.workId,job.id,job.id,Number(!!job.legacyTask),Number(!!job.cleanupPending),job.state,body);
+          OR json_extract(body,'$.instanceId') IS NOT json_extract(?,'$.instanceId') OR (?='complete' AND body<>?))))`).run(job.workId,job.id,job.id,Number(!!job.legacyTask),Number(!!job.cleanupPending),body,job.state,body);
   }
   db.prepare(
     'INSERT INTO download_manifests(id,work_id,body) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body,hidden=0'
