@@ -105,9 +105,12 @@ export function createHttpsService(options) {
           case '/v1/release':
             result = sessions.release(who, body.grant, body.operationId);
             break;
-          case '/v1/query':
-            result = await sessions.interactiveQuery(who, body.grant, body);
+          case '/v1/query': {
+            const cancelled = new AbortController();
+            res.once('close', () => cancelled.abort());
+            result = await sessions.interactiveQuery(who, body.grant, body, cancelled.signal);
             break;
+          }
           case '/v1/command':
             result = await sessions.interactiveCommand(who, body.grant, body);
             break;

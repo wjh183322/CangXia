@@ -90,7 +90,8 @@ export async function pinnedMedia(config, grant, resource, {range,head=false,gua
 export async function pinnedRequest(input, route, body, signal) {
   const config = validated(input);
   const statusScan = route === 'query' && needsDownloadStatusScan(body.kind, body.payload);
-  const timeout = AbortSignal.timeout(statusScan ? 120_000 :
+  const textSearch = route === 'query' && !!body.payload?.filter?.query;
+  const timeout = AbortSignal.timeout(statusScan || textSearch ? 120_000 :
     route.startsWith('source/') || route.startsWith('identity/') || route==='media/refresh-audio' ? 45_000 : 8000);
   const stop = signal ? AbortSignal.any([timeout, signal]) : timeout;
   const agent = pinnedAgent(config,stop);
@@ -368,14 +369,18 @@ export class ServerClient {
       throw e;
     }
   }
-  async call(route, body) {
+  async call(route, body, cancelled) {
     this.assert();
     const epoch = this.epoch;
     try {
-      const value = await this.request(this.config, route, { ...body, grant: this.grant }, this.scope.signal);
+      const value = await this.request(this.config, route, { ...body, grant: this.grant },
+        cancelled ? AbortSignal.any([this.scope.signal, cancelled]) : this.scope.signal);
       this.assert(epoch);
+      cancelled?.throwIfAborted();
       return value;
     } catch (error) {
+      // Renderer cancellation is local. A genuine lease/authorization failure still locks below.
+      if (cancelled?.aborted && (error === cancelled.reason || error.code === 'ABORT_ERR')) throw error;
       if (
         epoch === this.epoch && route === 'query' && !error.status &&
         ['ABORT_ERR', 'ECONNRESET', 'ETIMEDOUT'].includes(error.code)
@@ -423,6 +428,20 @@ export class ServerClient {
     } catch (error) {
       if (epoch === this.epoch) this.lock(error.message);
       throw error;
+    }
+  }
+  cancelCatalogueSearch(id) {
+    if (this.catalogueSearch?.id === id) this.catalogueSearch.controller.abort();
+  }
+  async listCataloguePage(payload, id) {
+    if (!id) return this.query('list-works', payload);
+    this.catalogueSearch?.controller.abort();
+    const controller = new AbortController();
+    this.catalogueSearch = {id, controller};
+    try {
+      return await this.call('query', {kind:'list-works', payload}, controller.signal);
+    } finally {
+      if (this.catalogueSearch?.controller === controller) this.catalogueSearch = null;
     }
   }
   query(kind, payload = {}) {

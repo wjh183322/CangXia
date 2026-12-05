@@ -98,7 +98,51 @@ function installFunctions(db) {
   );
   db.function('cx_lower', { deterministic: true }, (s) => String(s ?? '').toLocaleLowerCase());
 }
-function build({ source, sort, filter: f }) {
+const personText = `SELECT group_concat(json_extract(person,'$.nickname')||' '||json_extract(person,'$.uniqueId')||' '||json_extract(person,'$.uid')||' '||json_extract(person,'$.secUid'),' ') FROM (${people})`;
+const textPredicate = `(w.id=? OR instr(cx_lower(concat_ws(' ',w.title,json_extract(w.body,'$.title'),json_extract(w.body,'$.description'),(${personText}),(SELECT group_concat(value,' ') FROM json_each(w.body,'$.tags')),(SELECT group_concat(tag,' ') FROM work_tags WHERE work_id=w.id))),?)>0)`;
+const dbSearches = new WeakMap();
+export function useSearchCache(db, cache, searchRevision) {
+  dbSearches.set(db, {cache, searchRevision});
+}
+// Membership-backed sources can seek within their own primary key instead of
+// walking the whole archive when the user is searching a small collection.
+function textSource(source) {
+  return source === 'total' || source === 'empty' || /^(?:media-folder|folder|author):/.test(source)
+    ? source.replace(/^media-folder:/, 'folder:') : '';
+}
+export async function prepareTextSearch(read, input, cache, signal, searchRevision) {
+  const {source, filter: {query}} = scopeOptions(input);
+  const member = textSource(source), key = JSON.stringify([member, query]);
+  if (!query) return;
+  const revision = read(catalogueRevision);
+  if (input.revision != null && input.revision !== revision) throw expired();
+  const textRevision = searchRevision(revision);
+  if (cache.get(key)?.revision === textRevision) return textRevision;
+  const ids = [];
+  let cursor;
+  do {
+    await new Promise(resolve => setImmediate(resolve));
+    signal?.throwIfAborted();
+    const chunk = read(db => {
+      if (searchRevision(catalogueRevision(db)) !== textRevision) throw expired();
+      installFunctions(db);
+      // Bound candidates before applying text matching, including for zero-hit terms.
+      const continuation = cursor === undefined ? '' : member ? ' AND work_id>?' : ' WHERE id>?';
+      const candidates = member
+        ? `SELECT work_id FROM source_members WHERE source_id=?${continuation} ORDER BY work_id LIMIT 256`
+        : `SELECT id AS work_id FROM works${continuation} ORDER BY id LIMIT 256`;
+      const rows = db.prepare(`SELECT c.work_id cursor, CASE WHEN ${textPredicate} THEN w.id END id
+        FROM (${candidates}) c CROSS JOIN works w ON w.id=c.work_id ORDER BY c.work_id`);
+      return rows.all(query, query, ...(member ? [member] : []), ...(cursor === undefined ? [] : [cursor]));
+    });
+    for (const row of chunk) if (row.id !== null) ids.push(row.id);
+    cursor = chunk.length === 256 ? chunk.at(-1).cursor : undefined;
+  } while (cursor !== undefined);
+  if (cache.size >= 8 && !cache.has(key)) cache.delete(cache.keys().next().value);
+  cache.set(key, {revision:textRevision, ids: JSON.stringify(ids)});
+  return textRevision;
+}
+function build({ source, sort, filter: f }, matches) {
   let from = ' FROM works w',
     order = 'w.rowid';
   const where = [], args = [];
@@ -149,12 +193,11 @@ function build({ source, sort, filter: f }) {
     );
   }
   if (f.query) {
-    const personText = `SELECT group_concat(json_extract(person,'$.nickname')||' '||json_extract(person,'$.uniqueId')||' '||json_extract(person,'$.uid')||' '||json_extract(person,'$.secUid'),' ') FROM (${people})`;
-    add(
-      `(w.id=? OR instr(cx_lower(concat_ws(' ',w.title,json_extract(w.body,'$.title'),json_extract(w.body,'$.description'),(${personText}),(SELECT group_concat(value,' ') FROM json_each(w.body,'$.tags')),(SELECT group_concat(tag,' ') FROM work_tags WHERE work_id=w.id))),?)>0)`,
-      f.query
-    );
-    args.push(f.query);
+    if (matches !== undefined) add('w.id IN (SELECT value FROM json_each(?))', matches);
+    else {
+      add(textPredicate, f.query);
+      args.push(f.query);
+    }
   }
   return { from: from + ' WHERE ' + where.join(' AND '), args, order };
 }
@@ -164,7 +207,9 @@ function context(db, input, { grant }) {
     revision = catalogueRevision(db);
   if (input.revision != null && input.revision !== revision) throw expired();
   const scope = createHmac('sha256', grant.proof).update(contentHash({ options, revision })).digest('hex');
-  return { ...build(options), options, revision, scope };
+  const searches = dbSearches.get(db);
+  const cached = options.filter.query && searches?.cache.get(JSON.stringify([textSource(options.source), options.filter.query]));
+  return { ...build(options, cached && cached.revision === searches.searchRevision(revision) ? cached.ids : undefined), options, revision, scope };
 }
 function summary(db, id) {
   const detail = readWorkDetail(db, { id });

@@ -2,7 +2,7 @@ import {createRemovalService} from './removal.mjs';
 import {needsDownloadStatusScan} from '../shared/download-status-query.mjs';
 import {useCompletionCache, warmCompletionCache} from './download-resources.mjs';
 import {createMaintenance} from './maintenance.mjs';
-import {libraryOverview,visibleRecord,catalogueRevision,listWorks,catalogueChoices,cataloguePosition,catalogueDetail,currentSelectionMembers,confirmedSelection,confirmedPage} from './catalogue.mjs';
+import {prepareTextSearch,useSearchCache,libraryOverview,visibleRecord,catalogueRevision,listWorks,catalogueChoices,cataloguePosition,catalogueDetail,currentSelectionMembers,confirmedSelection,confirmedPage} from './catalogue.mjs';
 import {AdmissionRefresh,admissionThreshold,controlBatches} from './download-batches.mjs';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { contentHash } from '../shared/backup-protocol.mjs';
@@ -144,6 +144,7 @@ export function createSessionService({
   }
   const exportsByGrant = new Map();
   const completionCache = new Map();
+  const textSearches = new Map();
   const statusScans = new Map();
   function sourceAccount(db) {
     const identity = connectedIdentity(db, source);
@@ -309,6 +310,7 @@ export function createSessionService({
       !timingSafeEqual(Buffer.from(holder.digest, 'hex'), Buffer.from(hash(grant.proof), 'hex'))
     )
       throw stale();
+    useSearchCache(db, textSearches, library.searchRevision);
     useCompletionCache(db, completionCache);
     return holder;
   }
@@ -316,6 +318,7 @@ export function createSessionService({
     clearTimeout(timer);
     previews.clear();
     exportsByGrant.clear();
+    textSearches.clear();
     statusScans.clear();
     completionCache.clear();
     localGrant?.controller.abort();
@@ -464,30 +467,45 @@ export function createSessionService({
       service.read(who, grant, () => null);
       return localGrant.controller.signal;
     },
-    query(who, grant, { kind, payload }) {
+    query(who, grant, { kind, payload }, expectedRevision) {
       return service.read(who, grant, (db) => {
+        if (expectedRevision !== undefined && library.searchRevision(catalogueRevision(db)) !== expectedRevision)
+          throw failure(409, 'CATALOGUE_CHANGED', '资料库已变化，请重新核对选择。');
         const run = reads.get(kind);
         if (!run) throw failure(404, 'UNKNOWN_QUERY', '服务不支持此查询。');
         return run(db, payload, { who, grant });
       });
     },
-    async interactiveQuery(who, grant, request) {
+    async interactiveQuery(who, grant, request, signal) {
       if (downloads && needsDownloadStatusScan(request.kind, request.payload)) {
         service.signal(who, grant);
         const source = request.payload?.source ?? 'total';
-        const read = fn => service.read(who, grant, fn);
         let scan = statusScans.get(source);
         if (!scan) {
-          scan = warmCompletionCache(read, completionCache, source).finally(() => {
+          scan = {waiters:new Set([signal])};
+          statusScans.set(source, scan);
+          const read = fn => {
+            // A preview sharing this warm-up has its own signal and still needs it.
+            if ([...scan.waiters].every(waiter => waiter?.aborted)) throw failure(409, 'QUERY_CANCELLED', '查询已取消。');
+            return service.read(who, grant, fn);
+          };
+          scan.promise = warmCompletionCache(read, completionCache, source).finally(() => {
             if (statusScans.get(source) === scan) statusScans.delete(source);
           });
-          statusScans.set(source, scan);
-        }
-        await scan;
+        } else scan.waiters.add(signal);
+        await scan.promise;
       }
+      let expectedRevision;
+      if (['list-works','catalogue-choices','catalogue-position','resolve-selection','download-selection'].includes(request.kind) &&
+          request.payload?.filter?.query) {
+        const input = request.kind === 'catalogue-choices' && request.payload.kind === 'myTags'
+          ? {source:'library', ...request.payload} : request.payload;
+        expectedRevision = await prepareTextSearch(fn => service.read(who, grant, fn), input, textSearches, signal, library.searchRevision);
+      }
+      signal?.throwIfAborted();
       if(downloads && request.payload?.admissionPreview===true && ['download-selection','preview-download'].includes(request.kind))
         return previewAdmission(who,grant,request.kind,request.payload);
-      return service.query(who, grant, request);
+      return service.query(who, grant, request, expectedRevision);
     },
     async interactiveCommand(who,grant,command){
       const direct=command.kind==='enqueue-download';

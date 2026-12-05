@@ -40,6 +40,54 @@ const check=(name,value)=>{assert.ok(value,name);checks.push(name);};
 try{
  await act(async()=>{await import('../.test-output/dom-build/main.js');await settle();});
  check('20 cards per page',document.querySelectorAll('.work-card').length===20);
+ // Exercise the same renderer and IPC boundaries used by the Windows library.
+ const catalogueRequests = [], cancellations = [];
+ window.cangxia.serverSession=async()=>({});
+ window.cangxia.onServerSession=()=>()=>{};
+ window.cangxia.windowRole = 'library';
+ window.cangxia.cancelCatalogueSearch = async id => cancellations.push(id);
+ window.cangxia.listWorks = (options,id) => new Promise((resolve,reject) => {
+   catalogueRequests.push({options,id,reject,resolve:()=>resolve({ids:[],items:[],page:1,pages:1,total:0,
+     stats:{total:0,videos:0,images:0},revision:1,scope:'dom-test'})});
+ });
+ await act(async()=>{notify(data());await settle();});
+ const searchInput=document.querySelector('.search-box input');
+ const enterText=async text=>act(async()=>{
+   Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(searchInput,text);
+   searchInput.dispatchEvent(new Event('input',{bubbles:true}));await settle();
+ });
+ const composition=async type=>act(async()=>{
+   searchInput.dispatchEvent(new dom.window.CompositionEvent(type,{bubbles:true}));await settle();
+ });
+ const debounce=()=>act(async()=>{await new Promise(resolve=>setTimeout(resolve,240));});
+ const initialSearches=catalogueRequests.length;
+ await composition('compositionstart');await enterText('sh');await debounce();
+ check('IME composition sends no intermediate library searches',catalogueRequests.length===initialSearches);
+ await enterText('山');await composition('compositionend');await debounce();
+ const composed=catalogueRequests.at(-1);
+ await act(async()=>{notify({...data(),libraryRevision:10});await settle();});
+ check('background revisions do not cancel an in-flight text search',!cancellations.includes(composed.id));
+ check('IME commit issues one final keyword',catalogueRequests.length===initialSearches+1 && composed.options.filter.query==='山');
+ await enterText('山水');await enterText('山水画');await debounce();
+ const changed=catalogueRequests.at(-1);
+ check('typing coalesces and cancels the previous request',catalogueRequests.length===initialSearches+2 &&
+   changed.options.filter.query==='山水画' && cancellations.includes(composed.id));
+ await aria('清除搜索');
+ check('clearing immediately reads the empty query',catalogueRequests.at(-1).options.filter.query==='' && cancellations.includes(changed.id));
+ await act(async()=>{catalogueRequests.at(-1).resolve();changed.reject(Error('stale-query-error'));composed.resolve();await settle();});
+ check('late results and errors leave the cleared search intact',searchInput.value===''&&!document.body.textContent.includes('stale-query-error'));
+ await enterText('water');await debounce();
+ const previousScope=catalogueRequests.at(-1);
+ await act(async()=>{document.querySelector('.collection-list button[title="测试收藏夹"]').click();await settle();});
+ const folderScope=catalogueRequests.at(-1);
+ check('scope change cancels the old page and reapplies the entered keyword',cancellations.includes(previousScope.id) &&
+   folderScope.options.source==='folder:9' && folderScope.options.filter.query==='water');
+ await act(async()=>{folderScope.resolve();previousScope.reject(Error('stale-scope-error'));await settle();});
+ check('late errors from the old scope stay hidden',!document.body.textContent.includes('stale-scope-error'));
+ await aria('清除搜索');
+ await act(async()=>{document.querySelector('.collection-list button').click();await settle();});
+ window.cangxia.windowRole=undefined;
+ await act(async()=>{notify(data());await settle();});
  // An empty, selected folder must offer reading when the account is connected.
  const emptyFolder=store.collection('9');store.put('collections','10',{...emptyFolder,id:'10',name:'空收藏夹',count:0});
  await act(async()=>{notify({...data(),collector:{phase:'done',connected:true,message:'已连接'}});await settle();});

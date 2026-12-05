@@ -218,6 +218,50 @@ test('an eight-second HTTPS catalogue timeout leaves a healthy NAS lease usable'
   assert.equal((await client.query('catalogue-choices', {kind:'authors'})).items.length, 0);
 });
 
+test('long HTTPS text search keeps its lease and cancels only the superseded catalogue page', async t => {
+  const {createHttpsService} = await import('../../server/http.mjs');
+  const {ServerClient} = await import('../../electron/server-client.mjs');
+  const {sessions} = await fixture(t, {queries:{'download-selection':()=>({count:1})}});
+  const initial = sessions.interactiveQuery.bind(sessions);
+  const oldStarted = Promise.withResolvers(), oldClosed = Promise.withResolvers();
+  const previewStarted = Promise.withResolvers(), finishPreview = Promise.withResolvers();
+  let renewals = 0;
+  sessions.interactiveQuery = async (who, grant, request, signal) => {
+    if (request.payload?.filter?.query === 'obsolete') {
+      oldStarted.resolve();
+      await new Promise(resolve => signal.addEventListener('abort', resolve, {once:true}));
+      oldClosed.resolve();
+    } else if (request.kind === 'download-selection') {
+      previewStarted.resolve();
+      await finishPreview.promise;
+    } else if (request.payload?.filter?.query === 'synthetic') {
+      await new Promise(resolve => setTimeout(resolve, 8100));
+    }
+    return initial(who, grant, request, signal);
+  };
+  const tls = await cert;
+  const server = createHttpsService({sessions, credentials, key:tls.private, cert:tls.cert});
+  server.on('request', req => { if (req.url === '/v1/renew') renewals++; });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const client = new ServerClient();
+  t.after(() => { client.lock(); server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  await client.connect({url:'https://127.0.0.1:' + server.address().port, deviceId:'A', token,
+    fingerprint:new X509Certificate(tls.cert).fingerprint256});
+  await client.acquire();
+  const run = query => client.listCataloguePage({source:'all', filter:{query}}, randomUUID());
+  const obsolete = assert.rejects(run('obsolete'), {code:'ABORT_ERR'});
+  const preview = client.query('download-selection', {});
+  await Promise.all([oldStarted.promise, previewStarted.promise]);
+  const latest = run('synthetic');
+  await obsolete;
+  await oldClosed.promise;
+  finishPreview.resolve();
+  assert.deepEqual(await preview, {count:1});
+  assert.equal((await latest).total, 1);
+  assert.ok(renewals >= 1);
+  assert.ok(client.state().owned);
+});
+
 test('locked client discards delayed data and invalidates media scope even when a transport ignores abort', async () => {
   const { ServerClient } = await import('../../electron/server-client.mjs');
   let resolveRead;

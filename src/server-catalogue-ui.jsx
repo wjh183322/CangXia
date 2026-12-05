@@ -1,32 +1,69 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ChoiceList, TagChoices } from './library-ui.jsx';
 
+export function useSearchInput(delayed, scope) {
+  const [draft, setDraft] = useState('');
+  const [query, setQuery] = useState('');
+  const [composing, setComposing] = useState(false);
+  const previousScope = useRef(scope);
+  useEffect(() => {
+    const changed = previousScope.current !== scope;
+    previousScope.current = scope;
+    if (composing || draft === query) return;
+    if (!delayed || !draft || changed) { setQuery(draft); return; }
+    const timer = setTimeout(() => setQuery(draft), 200);
+    return () => clearTimeout(timer);
+  }, [draft, query, composing, delayed, scope]);
+  const clear = () => { setComposing(false); setDraft(''); setQuery(''); };
+  return {draft, query, clear, pending: composing || draft !== query, bindings: {
+    value: draft,
+    onChange: e => { const value = e.target.value; if (!value) clear(); else setDraft(value); },
+    onCompositionStart: () => setComposing(true),
+    onCompositionEnd: e => { setComposing(false); setDraft(e.currentTarget.value); setQuery(e.currentTarget.value); }
+  }};
+}
+
 export function useCatalogue(api, enabled, options, page, revision, onError, reload) {
   const selectionKey = JSON.stringify([enabled, options, revision]);
   const viewKey = JSON.stringify([enabled, options, page, reload]);
-  const key = JSON.stringify([selectionKey, page, reload]);
+  const searching = !!options.filter?.query;
+  // Let an in-flight text scan finish across background download revisions.
+  // Its response carries the revision of its final, grant-checked page read.
+  const [refresh, setRefresh] = useState(0);
+  const reading = useRef(null);
+  const key = JSON.stringify([viewKey, searching ? refresh : revision]);
   const [result, setResult] = useState(null),
     [choice, setChoice] = useState(null);
   useEffect(() => setChoice(null), [selectionKey]);
   useEffect(() => {
     if (!enabled) return;
     let current = true;
+    const requestId = crypto.randomUUID();
+    reading.current = requestId;
     api
-      .listWorks({ ...options, page })
+      .listWorks({ ...options, page }, requestId)
       .then((report) => {
-        if (current) setResult({ key, viewKey, report });
+        if (current) { reading.current = null; setResult({ key, viewKey, report }); }
       })
       .catch((error) => {
         if (current) {
-          setResult({ key, report: null });
+          reading.current = null;
+          setResult({ key, viewKey, revision, report: null });
           onError(error.message);
         }
       });
     return () => {
       current = false;
+      reading.current = null;
+      api.cancelCatalogueSearch?.(requestId).catch(() => {});
     };
   }, [enabled, key]);
-  const report = result?.key === key ? result.report : null;
+  const stale = searching && result?.viewKey === viewKey &&
+    (result.report?.revision ?? result.revision) < revision;
+  useEffect(() => {
+    if (enabled && stale && !reading.current) setRefresh(value => value + 1);
+  }, [enabled, stale, revision, result]);
+  const report = !stale && result?.key === key ? result.report : null;
   const active = !!report && choice?.scope === report.scope;
   const all = active && choice.all;
   const ids = active ? choice.ids : new Set();
@@ -42,7 +79,7 @@ export function useCatalogue(api, enabled, options, page, revision, onError, rel
   return {
     report,
     previousPage: result?.viewKey === viewKey ? result.report : null,
-    pending: enabled && result?.key !== key,
+    pending: enabled && (stale || result?.key !== key),
     has: (id) => active && (all ? !ids.has(id) : ids.has(id)),
     count: active ? (all ? report.total - ids.size : ids.size) : 0,
     mark,

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import {openDownloadStore} from '../../server/download-store.mjs';
 import { openLibrary } from '../../server/library.mjs';
 import { discoveryReads } from '../../server/read-sources.mjs';
 import { createSessionService } from '../../server/session.mjs';
@@ -57,6 +58,7 @@ function fixture(t, n = 55, catalogueActions = {}, source, customize = work => w
   const query = (kind, payload) => sessions.query(who, grant, { kind, payload });
   return {
     library,
+    root,
     works,
     profile,
     query,
@@ -581,4 +583,64 @@ test('NAS catalogue includes records and retained media once and only attributes
   assert.deepEqual(query('catalogue-choices',{kind:'library-folders'}).items.map(r=>[r.id,r.count]),[['__all__',22],['77',22]]);
   const selection = {source:'library',filter:{content:'records'},scope:list('library','records').scope,revision:report.revision,all:true,ids:[]};
   assert.equal(query('resolve-selection',selection).count,23);
+});
+
+test('interactive text search yields to cancellation and preserves legacy selection and order', async t => {
+  const {sessions, who, grant, query, works} = fixture(t, 540);
+  const options = {source: 'folder:77', filter: {query: '新猫'}, page: 2};
+  const request = {kind: 'list-works', payload: options};
+  const expected = query(request.kind, options);
+  const stop = new AbortController();
+  const cancelled = sessions.interactiveQuery(who, grant, request, stop.signal);
+  stop.abort();
+  await assert.rejects(cancelled);
+  const result = await sessions.interactiveQuery(who, grant, request);
+  assert.deepEqual(result, expected);
+  assert.equal(query('catalogue-position', {...options, id: result.ids[0]}).position, 20);
+  assert.equal(query('resolve-selection', {...options, scope: result.scope, revision: result.revision,
+    all: true, ids: [result.ids[0]]}).count, result.total-1);
+  await assert.rejects(sessions.interactiveQuery(who, grant, {kind:'resolve-selection', payload:{
+    ...options, scope:result.scope, all:true, ids:[]}}), {code:'CATALOGUE_CHANGED'});
+  const pending = sessions.interactiveQuery(who, grant, {...request, payload: {...options, filter:{query:works[3].id}}});
+  sessions.release(who, grant, randomUUID());
+  await assert.rejects(pending);
+});
+
+test('media registration during each text slice preserves the search, then applies live visibility and revision', async t => {
+  const {library,root,who,grant,sessions,works,query}=fixture(t,800);
+  const store=openDownloadStore({root,library});
+  const options={source:'media', filter:{query:'春'}};
+  const run=()=>sessions.interactiveQuery(who,grant,{kind:'list-works',payload:options});
+  const writes=[library.write,store.withWrite,library.write];
+  const search=run();
+  try {
+    for (const [i,write] of writes.entries()) {
+      await new Promise(resolve=>setImmediate(resolve));
+      write(db=>{
+        db.prepare('INSERT INTO media_files VALUES(?,?,?,?,?)').run('test-'+i,works[i].id,'test-'+i,4,'a'.repeat(64));
+        db.prepare('INSERT INTO archive_assets VALUES(?,?,?,?,?)').run('test-'+i,'video','video','video/mp4',1);
+      });
+    }
+    const result=await search;
+    assert.equal(result.revision,library.read(db=>db.prepare('SELECT revision FROM catalogue_version').get().revision));
+    assert.deepEqual(result.ids,works.slice(0,3).map(work=>work.id));
+    assert.deepEqual(result.ids,query('list-works',options).ids);
+    const oldOptions={...options,scope:result.scope,revision:result.revision,all:true,ids:[]};
+    const textRequest={kind:'list-works',payload:{source:'all',filter:{query:'text-cache-test'}}};
+    assert.equal((await sessions.interactiveQuery(who,grant,textRequest)).total,0);
+    const insertTag=store.db.prepare('INSERT INTO work_tags VALUES(?,?)');
+    store.withWrite(()=>insertTag.run(works[0].id,'text-cache-test'));
+    await assert.rejects(sessions.interactiveQuery(who,grant,{kind:'resolve-selection',payload:oldOptions}),{code:'CATALOGUE_CHANGED'});
+    const fresh=await sessions.interactiveQuery(who,grant,textRequest);
+    assert.deepEqual(fresh.ids,[works[0].id]);
+    // A separately opened writer has its own observation history. Its revision
+    // gap must invalidate a cached negative/positive even after a local media write.
+    const external=openLibrary({root});
+    try {
+      external.write(db=>db.prepare('DELETE FROM work_tags WHERE work_id=?').run(works[0].id));
+    } finally { external.close(); }
+    store.withWrite(db=>db.prepare('UPDATE media_files SET size=size+1 WHERE id=?').run('test-1'));
+    const after=await sessions.interactiveQuery(who,grant,textRequest);
+    assert.deepEqual(after.ids,[]);
+  } finally {store.close();}
 });
