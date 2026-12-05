@@ -39,9 +39,10 @@ export function registerCatalogueHandlers({ ipc, client }) {
       payload: { action, selection }
     })
   );
+  ipc('cancelCatalogueSearch', 'workspace', id => client.cancelCatalogueSearch(id));
+  ipc('listWorks', 'workspace', (payload, id) => client.listCataloguePage(payload, id));
   for (const [method, query] of Object.entries({
     previewDownloadSelection: 'download-selection',
-    listWorks: 'list-works',
     cataloguePosition: 'catalogue-position',
     catalogueChoices: 'catalogue-choices',
     resolveSelection: 'resolve-selection'

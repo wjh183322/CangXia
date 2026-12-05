@@ -3,7 +3,7 @@ const methods = [
   'addAuthor', 'addCollections', 'archiveAuthor', 'audioCancel', 'audioPage', 'audioPause',
   'audioPrepare', 'audioRefresh', 'audioRelease', 'audioRenew', 'audioResume', 'audioSave',
   'audioStatus', 'cacheClear', 'cacheSettings', 'cacheStop', 'cancelBackup', 'cancelDownloads',
-  'cancelFileCheck', 'cancelQrLogin', 'cancelRepairs', 'cancelStorageSize', 'catalogueAction', 'catalogueChoices',
+  'cancelCatalogueSearch', 'cancelFileCheck', 'cancelQrLogin', 'cancelRepairs', 'cancelStorageSize', 'catalogueAction', 'catalogueChoices',
   'cataloguePosition', 'checkRepairs', 'checkSource', 'clearCompleted', 'clearReadHistory', 'confirmCollectionRead',
   'confirmRemoval', 'controlRead', 'controlRemoval', 'controlTrashProbe', 'defectOverview', 'defectPage',
   'download', 'downloadPage', 'exportWorkDiagnostic', 'finishLogin', 'flatCancel', 'flatClear',

@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, constants } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { serverIdentity } from '../shared/server-identity.mjs';
 
@@ -400,6 +400,39 @@ export function openLibrary({ root, expectedId, mode = 'open' }) {
   } finally {
     check.close();
   }
+  // Only bridge revisions whose complete write transaction we observed. A
+  // revision gap (another connection/process) invalidates all text matches.
+  let trackingText = false, knownRevision, textRevision;
+  const searchable = new Set(['works','work_tags','source_creator_profiles','catalogue_people','source_members']);
+  const changes = new Set([constants.SQLITE_INSERT, constants.SQLITE_UPDATE, constants.SQLITE_DELETE]);
+  const revision = db => db.prepare('SELECT revision FROM catalogue_version WHERE id=1').get().revision;
+  function searchRevision(current) {
+    trackingText = true;
+    return current === knownRevision ? textRevision : current;
+  }
+  function commitWrite(db, fn) {
+    if (!trackingText) {
+      const result = fn(db);
+      db.exec('COMMIT');
+      return result;
+    }
+    const before = revision(db);
+    let touchesText = false;
+    db.setAuthorizer((op, table) => {
+      if (changes.has(op) && searchable.has(table)) touchesText = true;
+      return constants.SQLITE_OK;
+    });
+    try {
+      const result = fn(db);
+      const after = revision(db);
+      db.exec('COMMIT');
+      textRevision = touchesText && after !== before ? after : searchRevision(before);
+      knownRevision = after;
+      return result;
+    } finally {
+      db.setAuthorizer(null);
+    }
+  }
   let closed = false;
   function access(writable, callback) {
     if (closed) throw Error('Library is closed.');
@@ -410,8 +443,13 @@ export function openLibrary({ root, expectedId, mode = 'open' }) {
     try {
       db.exec(writable ? 'BEGIN IMMEDIATE' : 'BEGIN');
       if (verifyIdentity(db, layout.libraryId) !== CURRENT_SCHEMA) throw foreign();
-      const value = callback(db);
-      if (value && typeof value.then === 'function') throw Error('Library transactions must be synchronous.');
+      const invoke = () => {
+        const value = callback(db);
+        if (value && typeof value.then === 'function') throw Error('Library transactions must be synchronous.');
+        return value;
+      };
+      if (writable) return commitWrite(db, invoke);
+      const value = invoke();
       db.exec('COMMIT');
       return value;
     } finally {
@@ -424,6 +462,8 @@ export function openLibrary({ root, expectedId, mode = 'open' }) {
   }
   return Object.freeze({
     ...status,
+    searchRevision,
+    commitWrite,
     read: (fn) => access(false, fn),
     write: (fn) => access(true, fn),
     close() {

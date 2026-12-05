@@ -75,9 +75,7 @@ export function openDownloadStore({ root, library, fileHook = () => {} }) {
     if (db.isTransaction) return fn(db);
     db.exec('BEGIN IMMEDIATE');
     try {
-      const result = fn(db);
-      db.exec('COMMIT');
-      return result;
+      return library.commitWrite(db, fn);
     } finally {
       if (db.isTransaction) db.exec('ROLLBACK');
     }
