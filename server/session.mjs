@@ -99,23 +99,38 @@ export function createSessionService({
   const jobs = createReadJobs({ source, readDelay, archive: downloads?.archive });
   const previews=new Map(),previewTtl=120000;
   const stalePreview=()=>failure(409,'STALE_SELECTION','预览已失效，请重新选择并预览。');
-  async function previewAdmission(who,grant,kind,input){
+  async function previewAdmission(who,grant,kind,input,signal){
     const {admissionPreview,...selection}=input;
     const owner={who,grant},read=fn=>service.read(who,grant,fn);
     const direct=kind==='preview-download';
-    const {ids,revision,uid}=read(db=>{
+    const {selected,revision,uid}=read(db=>{
       const query=direct?downloads.explicitIds(selection.workIds):confirmedSelection(db,selection,owner,{paged:true,preview:true,ordered:true});
-      return {ids:db.prepare(query.sql).all(...query.params).map(row=>row.id),revision:catalogueRevision(db),uid:downloads.previewUid()};
+      const selected=direct?db.prepare(`SELECT s.value id,v.revision version FROM json_each(?) s
+        JOIN works w ON w.id=s.value JOIN download_work_versions v ON v.work_id=w.id ORDER BY s.key`).all(...query.params):
+        db.prepare(query.sql).all(...query.params);
+      if(selected.length!==query.count)throw stalePreview();
+      return {selected,revision:catalogueRevision(db),uid:downloads.previewUid()};
     });
     const rows=[];
-    for(let i=0;i<ids.length;i+=192){
+    for(let i=0;i<selected.length;i+=192){
       if(i)await new Promise(resolve=>setImmediate(resolve));
+      signal?.throwIfAborted();
+      const slice=selected.slice(i,i+192);
       rows.push(...read(db=>{
-        if(catalogueRevision(db)!==revision)throw stalePreview();
-        return downloads.admissionRows(db,ids.slice(i,i+192));
+        if(downloads.previewUid()!==uid)throw stalePreview();
+        const found=new Map(downloads.admissionRows(db,slice.map(row=>row.id)).map(row=>[row.id,row]));
+        return slice.map(original=>{
+          const current=found.get(original.id);
+          if(!current)return {...original,status:'absent',unsaved:'skipped',missing:'skipped'};
+          if(current.version-original.version>=2){
+            // A deletion and reinsertion under the same ID cannot inherit the original consent.
+            for(const action of ['unsaved','missing'])if(['pending','remove'].includes(current[action]))current[action]='changed';
+          }
+          return current;
+        });
       }));
     }
-    if(rows.length!==ids.length||downloads.previewUid()!==uid)throw stalePreview();
+    if(downloads.previewUid()!==uid)throw stalePreview();
     const previewId=randomUUID();
     for(const [id,entry] of previews)if(entry.until<=now())previews.delete(id);
     while(previews.size>=8)previews.delete(previews.keys().next().value);
@@ -477,6 +492,15 @@ export function createSessionService({
       });
     },
     async interactiveQuery(who, grant, request, signal) {
+      const tokenPreview = downloads && request.payload?.admissionPreview === true &&
+        ['download-selection','preview-download'].includes(request.kind);
+      if (tokenPreview) {
+        if (request.kind === 'download-selection' && request.payload.filter?.query) {
+          await prepareTextSearch(fn => service.read(who, grant, fn), request.payload, textSearches, signal, library.searchRevision);
+        }
+        signal?.throwIfAborted();
+        return previewAdmission(who,grant,request.kind,request.payload,signal);
+      }
       if (downloads && needsDownloadStatusScan(request.kind, request.payload)) {
         service.signal(who, grant);
         const source = request.payload?.source ?? 'total';
@@ -503,8 +527,6 @@ export function createSessionService({
         expectedRevision = await prepareTextSearch(fn => service.read(who, grant, fn), input, textSearches, signal, library.searchRevision);
       }
       signal?.throwIfAborted();
-      if(downloads && request.payload?.admissionPreview===true && ['download-selection','preview-download'].includes(request.kind))
-        return previewAdmission(who,grant,request.kind,request.payload);
       return service.query(who, grant, request, expectedRevision);
     },
     async interactiveCommand(who,grant,command){

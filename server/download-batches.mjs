@@ -33,25 +33,27 @@ export function admitPreviewBatch(db,rows,scope,{operationId,account,auth,member
   const todo=drifted.filter(id=>changes.get(id)?.version!==current.get(id));
   if(prepared&&todo.length>192)throw new AdmissionRefresh(todo);
   for(const updated of classify(db,todo))changes.set(updated.id,updated);
-  const fixed={skipped:0,existing:0},items=[];
+  const fixed={skipped:0,existing:0},items=[],cleanupIds={};
   for(const row of rows){
-    let state=row[scope],reason=null;
+    let state=row[scope],reason=state==='changed'?'作品在预览期间多次变更，请重新确认。':null;
     if(members&&!members.has(row.id))state='skipped';
     else if(row.version!==current.get(row.id)){
       const updated=changes.get(row.id);
       state=updated?.[scope]??'skipped';
-      const sameDownload=state==='pending'&&row[scope]==='pending'&&row.mediaDigest===updated.mediaDigest;
-      if(state==='remove'||(state==='pending'&&!sameDownload)){
+      const sameDownload=state==='pending'&&row[scope]==='pending'&&row.mediaDigest===updated.mediaDigest&&updated.version-row.version===1;
+      const sameCleanup=state==='remove'&&row[scope]==='remove'&&row.cleanupId&&row.cleanupId===updated.cleanupId;
+      if((state==='remove'&&!sameCleanup)||(state==='pending'&&!sameDownload)){
         state='changed';reason='作品、文件或旧任务在预览后变化，请重新确认。';
       }
     }
+    if(state==='remove'&&row.cleanupId)cleanupIds[row.id]=row.cleanupId;
     if(state==='skipped'||state==='existing')fixed[state]++;
     else items.push({id:row.id,version:current.get(row.id)??row.version,state:state==='remove'?'pending-removal':state,reason});
   }
   if(!items.length)return {accepted:rows.length,queued:0,...fixed};
   const active=items.some(row=>row.state!=='changed');
   db.prepare('INSERT INTO download_batches VALUES(?,?,?,?,?,?,?,?)').run(operationId,account,scope,
-    JSON.stringify({admission:fixed}),JSON.stringify(auth),rows.length,active?'pending':'finished',Date.now());
+    JSON.stringify({admission:fixed,cleanupIds}),JSON.stringify(auth),rows.length,active?'pending':'finished',Date.now());
   db.prepare(`INSERT INTO download_batch_items(batch,work_id,version,state,reason)
     SELECT ?,value->>'$.id',value->>'$.version',value->>'$.state',value->>'$.reason'
     FROM json_each(?) ORDER BY key`).run(operationId,JSON.stringify(items));
@@ -111,7 +113,7 @@ export async function dispatchBatches(store,{enqueue,classify,authorized,closed,
     const batch=store.db.prepare(`SELECT * FROM download_batches WHERE state='pending'
       AND NOT (SELECT paused FROM download_options) ORDER BY rowid LIMIT 1`).get();
     if(!batch)return;
-    const original=JSON.parse(batch.auth),compact=JSON.parse(batch.selection).admission;
+    const original=JSON.parse(batch.auth),{admission:compact,cleanupIds}=JSON.parse(batch.selection);
     store.withWrite(db=>{
       const auth=authorized(db,original);
       if(!auth){
@@ -127,7 +129,8 @@ export async function dispatchBatches(store,{enqueue,classify,authorized,closed,
         let state='changed',reason='作品、文件或已有任务的版本已变化，请重新选择。';
         let dispatch=row.version===row.revision;
         if(compact){
-          const next=classify(db,[row.work_id])[0]?.[batch.scope]??'skipped';
+          const current=classify(db,[row.work_id])[0],next=current?.[batch.scope]??'skipped';
+          if(row.state==='pending-removal'&&cleanupIds?.[row.work_id])dispatch=current?.cleanupId===cleanupIds[row.work_id];
           if(['skipped','existing'].includes(next)){state=next;reason=null;}
           dispatch=dispatch&&next===(row.state==='pending-removal'?'remove':'pending');
         }

@@ -224,3 +224,41 @@ test('mass title-only drift yields during confirmation and media expansion alone
     assert.ok(ticks>0);assert.equal(result.pending,512);assert.equal(result.changed,1);assert.equal(result.items[0].workId,'1010');
   }finally{clearInterval(timer);}
 });
+
+test('a multi-slice preview freezes IDs before yielding and isolates disappearance, recreation and new matches',async t=>{
+  const f=fixture(t,420),s=f.open();s.acquire();await s.verify();
+  s.command('control-download',{action:'pause',ids:null});
+  const v=s.query('list-works',{source:'total'}),selection={source:'total',all:true,ids:[],scope:v.scope,revision:v.revision};
+  const scan=s.downloads.admissionRows;
+  let first=true;
+  s.downloads.admissionRows=(db,ids)=>{
+    if(first){first=false;setImmediate(()=>s.library.write(conn=>{
+      conn.exec("DELETE FROM source_members WHERE work_id IN ('1300','1301'); DELETE FROM works WHERE id IN ('1300','1301')");
+      for(const id of ['1301','9000']){
+        conn.prepare("INSERT INTO works SELECT ?,?,json_set(body,'$.id',?) FROM works WHERE id='1000'").run(id,id,id);
+        conn.prepare("INSERT INTO source_members VALUES('total',?,450,0)").run(id);
+      }
+      conn.exec("UPDATE works SET title='unrelated earlier edit' WHERE id='1000'");
+    }));}
+    return scan(db,ids);
+  };
+  const p=await s.interactive('download-selection',{...selection,admissionPreview:true});
+  assert.equal(p.selected,420);assert.equal(p.absent,1);assert.equal(p.actions.unsaved.changed,1);
+  const receipt=await s.interactiveCommand('catalogue-action',{action:'download',selection:{...selection,confirmedCount:420,previewId:p.previewId}});
+  const status=s.query('download-batch',{id:receipt.batchId});
+  assert.deepEqual([status.pending,status.skipped,status.changed],[418,1,1]);assert.equal(status.items[0].workId,'1301');
+  assert.equal(s.library.read(db=>db.prepare("SELECT count(*) n FROM download_batch_items WHERE work_id='9000'").get().n),0);
+});
+
+test('removal authorization follows the specific ordinary task through title edits and rejects a replacement',async t=>{
+  const f=fixture(t),s=f.open();s.acquire();await s.verify();s.command('control-download',{action:'pause',ids:null});
+  const workIds=['1001','1002'];s.command('enqueue-download',{workIds,selection:'missing'});
+  s.library.write(db=>db.exec("UPDATE works SET body=json_set(body,'$.remoteState','unavailable') WHERE id IN ('1001','1002'); UPDATE download_jobs SET state='failed'; UPDATE download_manifests SET body=json_set(body,'$.state','failed')"));
+  const p=await s.interactive('preview-download',{workIds,admissionPreview:true});
+  s.library.write(db=>db.exec("UPDATE works SET title='renamed' WHERE id IN ('1001','1002'); UPDATE download_manifests SET body=json_set(body,'$.instanceId','replacement') WHERE id='1002'"));
+  const {batchId}=s.command('enqueue-download',{workIds,selection:'unsaved',revision:p.revision,previewId:p.previewId});
+  const before=s.query('download-batch',{id:batchId});assert.deepEqual([before.pendingRemoval,before.changed],[1,1]);
+  s.library.write(db=>db.exec("UPDATE works SET title='renamed again' WHERE id='1001'"));
+  s.command('control-download',{action:'resume',ids:null});await s.downloads.run();
+  assert.equal(s.query('download-batch',{id:batchId}).removed,1);
+});

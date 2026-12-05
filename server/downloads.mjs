@@ -7,7 +7,7 @@ import {removalOwnsFiles} from './removal.mjs';
 import { createArchive } from './archive.mjs';
 import { assessCover } from './covers.mjs';
 import { comparableResolution } from '../electron/hd-cover.mjs';
-import { createHash } from 'node:crypto';
+import { createHash,randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import path from 'node:path';
@@ -470,14 +470,14 @@ function admissionRows(db,ids) {
   installDownloadStatus(db);
   const rows=db.prepare(`SELECT s.value AS id,v.revision,${downloadStatus} AS status,
     j.state,m.id AS manifest,json_extract(m.body,'$.legacyTask') AS legacy,
-    json_extract(m.body,'$.cleanupPending') AS cleaning
+    json_extract(m.body,'$.cleanupPending') AS cleaning,json_extract(m.body,'$.instanceId') AS instanceId
     FROM json_each(?) s JOIN works w ON w.id=s.value
     JOIN download_work_versions v ON v.work_id=s.value LEFT JOIN download_jobs j ON j.id=w.id
     LEFT JOIN download_manifests m ON m.id=j.id ORDER BY s.key`).all(JSON.stringify(ids)).map(row=>{
       const existing=row.manifest&&!row.legacy&&(tabs.active.includes(row.state)||row.cleaning);
       const remove=row.manifest&&!['complete','cancelled'].includes(row.state);
       const eligible=existing?'existing':'pending';
-      return {id:row.id,version:row.revision,status:row.status,
+      return {id:row.id,version:row.revision,status:row.status,cleanupId:remove?row.instanceId:null,
         unsaved:row.status==='unsaved'?eligible:remove?'remove':'skipped',
         missing:['unsaved','partial'].includes(row.status)?eligible:'skipped'};
     });
@@ -503,8 +503,8 @@ function admissionReport(rows){
   const actions={unsaved:counts(),missing:counts()};
   const report={selected:rows.length,unavailable:0,unsaved:0,partial:0,complete:0,checking:0,actions};
   for(const row of rows){
-    report[row.status]++;
-    for(const scope of ['unsaved','missing'])actions[scope][row[scope]]++;
+    report[row.status]=(report[row.status]??0)+1;
+    for(const scope of ['unsaved','missing']){const key=row[scope];actions[scope][key]=(actions[scope][key]??0)+1;}
   }
   return {...report,existing:actions.unsaved.existing,excludedTasks:actions.unsaved.remove};
 }
@@ -690,6 +690,7 @@ export function createDownloads({
       }
       put(conn, {
         id: jobId,
+        instanceId:randomUUID(),
         workId,
         sourceFence:old?.sourceFence??0,
         title: work.name,
