@@ -460,7 +460,7 @@ export function openLibrary({ root, expectedId, mode = 'open' }) {
       const result = fn(db);
       const after = revision(db);
       const inserted=trackWorks?db.prepare('SELECT id FROM temp.cx_inserted_work').all():[];
-      if(inserted.length)db.exec('DELETE FROM temp.cx_inserted_work');
+      if(trackWorks)db.exec('DROP TRIGGER temp.cx_observe_work_insert; DROP TABLE temp.cx_inserted_work');
       db.exec('COMMIT');
       if(trackingText){
         textRevision = touchesText && after !== before ? after : searchRevision(before);
