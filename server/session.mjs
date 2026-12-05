@@ -160,17 +160,31 @@ export function createSessionService({
        entry.kind!==(direct?'preview-download':'download-selection')||contentHash(selection)!==entry.digest||
        !['unsaved','missing'].includes(scope)||(direct?payload.revision!==entry.revision:confirmedCount!==entry.rows.length))throw stalePreview();
     const prepared=owner.prepared,revision=catalogueRevision(db);
-    let members=null;
+    let resolveMembers;
     if(!direct&&revision!==entry.revision){
-      if(prepared?.scopeRevision===revision)members=prepared.members;
-      else{
-        const ids=entry.rows.map(row=>row.id);
-        if(prepared&&ids.length>192)throw new AdmissionRefresh(ids,revision);
-        members=currentSelectionMembers(db,selection,owner,ids);
-      }
+      resolveMembers=(ids,versions)=>{
+        const epoch=library.searchRevision(revision);
+        const saved=prepared?.membership;
+        if(saved?.epoch===epoch){
+          // Text, author and source membership stayed unchanged. Media/queue/proof
+          // changes only invalidate their own work version.
+          const dirty=ids.filter(id=>!saved.versions.has(id)||saved.versions.get(id)!==versions.get(id));
+          const matched=new Set(saved.members);
+          if(dirty.length){
+            const current=currentSelectionMembers(db,selection,owner,dirty);
+            for(const id of dirty)if(current.has(id))matched.add(id);else matched.delete(id);
+          }
+          return matched;
+        }
+        if(!saved&&prepared&&ids.length>192)
+          throw new AdmissionRefresh(ids,{epoch,versions:new Map(ids.map(id=>[id,versions.get(id)]))});
+        // When a text/author/membership edit overlaps the sliced check, resolve
+        // the candidate IDs once under this write lock instead of restarting.
+        return currentSelectionMembers(db,selection,owner,ids);
+      };
     }
     entry.identities.checkRevision(revision);
-    return downloads.admitPreview(db,entry.rows,scope,{uid:entry.uid,members,prepared,
+    return downloads.admitPreview(db,entry.rows,scope,{uid:entry.uid,resolveMembers,prepared,
       sameWork:entry.identities.same,operationId:command.operationId,account:owner.who.accountId});
   }
   const exportsByGrant = new Map();
@@ -568,7 +582,7 @@ export function createSessionService({
             await new Promise(resolve=>setImmediate(resolve));
             const ids=error.ids.slice(i,i+192);
             service.read(who,grant,db=>{
-              if(error.scopeRevision!==undefined){
+              if(error.membership){
                 for(const id of currentSelectionMembers(db,command.payload.selection,{who,grant},ids))members.add(id);
               }else{
                 const classified=downloads.admissionRows(db,ids),found=new Set();
@@ -579,7 +593,7 @@ export function createSessionService({
               }
             });
           }
-          if(error.scopeRevision!==undefined){prepared.members=members;prepared.scopeRevision=error.scopeRevision;}
+          if(error.membership)prepared.membership={...error.membership,members};
         }
       }
       throw stalePreview();

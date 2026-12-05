@@ -1,4 +1,6 @@
 import {setImmediate as yieldTurn} from 'node:timers/promises';
+import {randomUUID} from 'node:crypto';
+import {contentHash} from '../shared/backup-protocol.mjs';
 import {failure} from './service-error.mjs';
 
 export const admissionThreshold=64;
@@ -21,10 +23,36 @@ export function admitBatch(db,query,scope,{operationId,account,selection,auth}) 
 
 // Only the HTTPS wrapper catches this internal signal. No write is committed before prefetch.
 export class AdmissionRefresh extends Error {
-  constructor(ids,scopeRevision){super('Admission preview refresh');this.ids=ids;this.scopeRevision=scopeRevision;}
+  constructor(ids,membership){super('Admission preview refresh');this.ids=ids;this.membership=membership;}
 }
 
-export function admitPreviewBatch(db,rows,scope,{operationId,account,auth,members,classify,prepared,sameWork}) {
+export const legacyCleanupProof=`CASE WHEN json_type(m.body,'$.expected')='array' AND json_extract(m.body,'$.auth.uid') IS NOT NULL
+  THEN json_array(m.id,json_extract(m.body,'$.auth.uid'),json_extract(m.body,'$.expected')) END`;
+export const legacyCleanupKey=proof=>proof?'legacy:'+contentHash(proof):null;
+
+function bindLegacyCleanup(db,items,cleanupIds){
+  const old=items.filter(item=>item.state==='pending-removal'&&(!cleanupIds[item.id]||cleanupIds[item.id].startsWith('legacy:')));
+  if(!old.length)return;
+  const proofs=new Map(db.prepare(`SELECT m.id,${legacyCleanupProof} AS proof
+    FROM json_each(?) s JOIN download_manifests m ON m.id=s.value JOIN download_jobs j ON j.id=m.id
+    WHERE json_extract(m.body,'$.instanceId') IS NULL AND j.state NOT IN ('complete','cancelled')`)
+    .all(JSON.stringify(old.map(item=>item.id))).map(row=>[row.id,legacyCleanupKey(row.proof)]));
+  const assigned={};
+  for(const item of old){
+    if(!proofs.has(item.id)||proofs.get(item.id)!==(cleanupIds[item.id]??null)){
+      item.state='changed';item.reason='旧任务已替换，请重新确认。';delete cleanupIds[item.id];
+    }else{
+      assigned[item.id]=cleanupIds[item.id]=randomUUID();
+      item.version++;
+    }
+  }
+  const bindings=JSON.stringify(assigned);
+  db.prepare(`UPDATE download_manifests AS m SET body=json_set(m.body,'$.instanceId',a.value)
+    FROM json_each(?) a WHERE m.id=a.key`).run(bindings);
+  db.prepare('UPDATE download_work_versions SET revision=revision+1 WHERE work_id IN (SELECT key FROM json_each(?))').run(bindings);
+}
+
+export function admitPreviewBatch(db,rows,scope,{operationId,account,auth,resolveMembers,classify,prepared,sameWork}) {
   const versions=db.prepare('SELECT work_id,revision FROM download_work_versions WHERE work_id IN (SELECT value FROM json_each(?))')
     .all(JSON.stringify(rows.map(row=>row.id)));
   const current=new Map(versions.map(row=>[row.work_id,row.revision]));
@@ -33,6 +61,8 @@ export function admitPreviewBatch(db,rows,scope,{operationId,account,auth,member
   const todo=drifted.filter(id=>changes.get(id)?.version!==current.get(id));
   if(prepared&&todo.length>192)throw new AdmissionRefresh(todo);
   for(const updated of classify(db,todo))changes.set(updated.id,updated);
+  const candidates=resolveMembers&&rows.filter(row=>row[scope]!=='skipped'||row.version!==current.get(row.id)).map(row=>row.id);
+  const members=resolveMembers?.(candidates,current);
   const fixed={skipped:0,existing:0},items=[],cleanupIds={};
   for(const row of rows){
     let state=row[scope],reason=state==='changed'?'作品在预览期间多次变更，请重新确认。':null;
@@ -51,6 +81,7 @@ export function admitPreviewBatch(db,rows,scope,{operationId,account,auth,member
     else items.push({id:row.id,version:current.get(row.id)??row.version,state:state==='remove'?'pending-removal':state,reason});
   }
   if(!items.length)return {accepted:rows.length,queued:0,...fixed};
+  bindLegacyCleanup(db,items,cleanupIds);
   const active=items.some(row=>row.state!=='changed');
   db.prepare('INSERT INTO download_batches VALUES(?,?,?,?,?,?,?,?)').run(operationId,account,scope,
     JSON.stringify({admission:fixed,cleanupIds}),JSON.stringify(auth),rows.length,active?'pending':'finished',Date.now());

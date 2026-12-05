@@ -1,6 +1,6 @@
 import { createDownloadScheduler } from './download-scheduling.mjs';
 import {getJob,putJob as put,fenceUnavailable} from './download-records.mjs';
-import {admitPreviewBatch,admitBatch,admissionThreshold,batchList,batchPage,controlBatches,dispatchBatches} from './download-batches.mjs';
+import {legacyCleanupProof,legacyCleanupKey,admitPreviewBatch,admitBatch,admissionThreshold,batchList,batchPage,controlBatches,dispatchBatches} from './download-batches.mjs';
 import {inspectInventory} from './maintenance-inventory.mjs';
 import {sharedRepairPeers,needsResourceWork} from './maintenance-queue.mjs';
 import {removalOwnsFiles} from './removal.mjs';
@@ -472,9 +472,7 @@ function admissionRows(db,ids) {
     j.state,m.id AS manifest,json_extract(m.body,'$.legacyTask') AS legacy,
     json_extract(m.body,'$.cleanupPending') AS cleaning,json_extract(m.body,'$.instanceId') AS instanceId,
     CASE WHEN m.id IS NOT NULL AND j.state NOT IN ('complete','cancelled') AND
-      json_extract(m.body,'$.instanceId') IS NULL AND json_type(m.body,'$.expected')='array' AND
-      json_extract(m.body,'$.auth.uid') IS NOT NULL
-      THEN json_array(m.id,json_extract(m.body,'$.auth.uid'),json_extract(m.body,'$.expected')) END AS legacyIdentity
+      json_extract(m.body,'$.instanceId') IS NULL THEN ${legacyCleanupProof} END AS legacyIdentity
     FROM json_each(?) s JOIN works w ON w.id=s.value
     JOIN download_work_versions v ON v.work_id=s.value LEFT JOIN download_jobs j ON j.id=w.id
     LEFT JOIN download_manifests m ON m.id=j.id ORDER BY s.key`).all(JSON.stringify(ids)).map(row=>{
@@ -482,7 +480,7 @@ function admissionRows(db,ids) {
       const remove=row.manifest&&!['complete','cancelled'].includes(row.state);
       // New admissions always get a UUID. An older manifest remains distinguishable
       // from its replacement even when the ordinary queue ID is reused.
-      const cleanupId=remove?(row.instanceId??(row.legacyIdentity?'legacy:'+contentHash(row.legacyIdentity):null)):null;
+      const cleanupId=remove?(row.instanceId??legacyCleanupKey(row.legacyIdentity)):null;
       const eligible=existing?'existing':'pending';
       return {id:row.id,version:row.revision,status:row.status,cleanupId,
         unsaved:row.status==='unsaved'?eligible:remove?'remove':'skipped',

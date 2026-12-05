@@ -303,3 +303,36 @@ test('an external write gap with a reused work ID cannot inherit its original me
   const {batchId}=s.command('enqueue-download',{workIds,selection:'unsaved',revision:p.revision,previewId:p.previewId});
   assert.equal(s.query('download-batch',{id:batchId}).changed,1);
 });
+
+test('replacing a legacy job after cleanup confirmation cannot cancel the replacement',async t=>{
+  const f=fixture(t),s=f.open();s.acquire();await s.verify();s.command('control-download',{action:'pause',ids:null});
+  const workIds=['1001'];s.command('enqueue-download',{workIds,selection:'missing'});
+  s.library.write(db=>db.exec("UPDATE works SET body=json_set(body,'$.remoteState','unavailable') WHERE id='1001'; UPDATE download_jobs SET state='failed'; UPDATE download_manifests SET body=json_remove(json_set(body,'$.state','failed'),'$.instanceId')"));
+  const prior=s.library.read(db=>db.prepare("SELECT body FROM download_manifests WHERE id='1001'").get().body);
+  const p=await s.interactive('preview-download',{workIds,admissionPreview:true});
+  assert.equal(s.library.read(db=>db.prepare("SELECT body FROM download_manifests WHERE id='1001'").get().body),prior);
+  const {batchId}=s.command('enqueue-download',{workIds,selection:'unsaved',revision:p.revision,previewId:p.previewId});
+  s.library.write(db=>db.prepare("UPDATE download_manifests SET body=? WHERE id='1001'").run(prior));
+  s.command('control-download',{action:'resume',ids:null});await s.downloads.run();
+  const status=s.query('download-batch',{id:batchId});assert.deepEqual([status.changed,status.removed],[1,0]);
+  assert.equal(s.library.read(db=>db.prepare("SELECT state FROM download_jobs WHERE id='1001'").get().state),'failed');
+});
+
+test('large pending selection confirms during excluded media changes and observes a late membership removal',async t=>{
+  const f=fixture(t,1000),s=f.open();s.acquire();await s.verify();
+  s.command('control-download',{action:'pause',ids:null});
+  s.library.write(db=>db.prepare("INSERT INTO media_files VALUES('unrelated','1000','outside.png',1,?)").run('1'.repeat(64)));
+  const view=s.query('list-works',{source:'total'}),selection={source:'total',all:true,ids:['1000'],revision:view.revision,scope:view.scope};
+  const p=await s.interactive('download-selection',{...selection,admissionPreview:true});
+  const bump=()=>s.library.write(db=>db.exec("UPDATE media_files SET size=size+1 WHERE id='unrelated'"));
+  bump();
+  const timer=setInterval(bump,1);
+  try{
+    const accepted=s.interactiveCommand('catalogue-action',{action:'download',selection:{...selection,confirmedCount:p.selected,previewId:p.previewId}});
+    await new Promise(resolve=>setImmediate(resolve));
+    s.library.write(db=>db.exec("DELETE FROM source_members WHERE source_id='total' AND work_id='1001'"));
+    const {batchId}=await accepted,status=s.query('download-batch',{id:batchId});
+    assert.deepEqual([status.total,status.pending,status.skipped],[999,998,1]);
+    assert.equal(s.library.read(db=>db.prepare("SELECT 1 FROM download_batch_items WHERE batch=? AND work_id='1001'").get(batchId)),undefined);
+  }finally{clearInterval(timer);}
+});
