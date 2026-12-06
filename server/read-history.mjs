@@ -39,8 +39,10 @@ export function stepSummary(db, step, started) {
     .prepare('SELECT id FROM read_steps WHERE source_id=? AND mode=? ORDER BY rowid DESC LIMIT 1')
     .get(step.source_id, step.mode);
   const restored = db.prepare('SELECT count(*) n FROM membership_restorations WHERE job_id=?').get(step.id).n;
+  // Only uncommitted requests can be abandoned. State the predicate explicitly
+  // so SQLite can seek through this run's live cursor index when polling.
   const pages = db
-    .prepare('SELECT count(*) n FROM source_page_operations WHERE job_id=? AND result IS NOT NULL')
+    .prepare('SELECT count(*) n FROM source_page_operations WHERE job_id=? AND abandoned=0 AND result IS NOT NULL')
     .get(step.id).n;
   const scope =
     step.source_id === 'total'

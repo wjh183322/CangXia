@@ -14,6 +14,7 @@ import { createSessionService } from '../../server/session.mjs';
 import { openLibrary } from '../../server/library.mjs';
 import { parseSourcePage, parseSourceDetail } from '../../server/source-parser.mjs';
 import { ServerClient } from '../../electron/server-client.mjs';
+import { publishMemberships } from '../../server/memberships.mjs';
 
 const total = { kind: 'total', id: '__all__' },
   folder = { kind: 'collection', id: '77' },
@@ -242,6 +243,65 @@ test('HTTPS linked batch restores each relation and reports one unique work, wit
     assert.equal(result.items[0].name, '标题 ' + A);
   }
 });
+test('final ordering only writes members whose position or generation needs correction', async t => {
+  const f = await fixture(t);
+  f.rows(() => ({ids:['100','200','300']}));
+  const job = await f.done((await f.start(total)).jobId);
+  f.library.write(db => {
+    const run = db.prepare('SELECT * FROM source_read_runs WHERE job_id=?').get(job.steps[0].token);
+    db.prepare('UPDATE source_read_items SET baseline=observed WHERE job_id=?').run(run.job_id);
+    db.prepare("UPDATE source_members SET order_generation=? WHERE source_id='total' AND work_id='200'").run(run.generation - 1);
+    db.exec("UPDATE source_members SET position=1 WHERE source_id='total' AND work_id='300'");
+    db.exec(`CREATE TEMP TABLE repositioned(id TEXT);
+      CREATE TEMP TRIGGER observe_reorder AFTER UPDATE ON main.source_members
+      BEGIN INSERT INTO repositioned VALUES(NEW.work_id); END`);
+    const finish = () => publishMemberships(db, run, {}, {refs:[],terminal:true}, new Map());
+    finish();
+    assert.deepEqual(db.prepare('SELECT id FROM repositioned ORDER BY id').all().map(r => r.id), ['200','300']);
+    assert.deepEqual(db.prepare("SELECT work_id FROM source_members WHERE source_id='total' AND order_generation=? ORDER BY position")
+      .all(run.generation).map(r => r.work_id), ['100','200','300']);
+    db.exec('DELETE FROM repositioned');
+    finish();
+    assert.equal(db.prepare('SELECT count(*) n FROM repositioned').get().n, 0);
+  });
+});
+
+test('page counters preserve front and fill across duplicates and a resumed full read', async t => {
+  const f = await fixture(t);
+  f.rows(() => ({ids:['101','102','103']}));
+  await f.done((await f.start(total)).jobId);
+  f.rows((_source,cursor) => {
+    if(cursor==='0') return {ids:['901','902'],next:'20'};
+    if(cursor==='20') return {ids:['902','101','903'],next:'40'};
+    throw Error('fixture pause after committed pages');
+  });
+  const {jobId}=await f.start(total);
+  const stopped=await f.done(jobId);
+  assert.equal(stopped.steps[0].checked,4);
+  f.rows((_source,cursor) => {assert.equal(cursor,'40');return {ids:['903','102','904','103']};});
+  await f.cmd('control-read',{jobId,action:'resume'});
+  const {steps:[done]}=await f.done(jobId);
+  assert.deepEqual([done.checked,done.rawCount,done.frontAdded,done.filled,done.existing,done.pages],[7,9,2,2,3,3]);
+});
+
+test('page publication keeps the minimum source response interval before the next request', async t => {
+  const readDelay = 100;
+  const f = await fixture(t, {readDelay});
+  let firstResponse;
+  let gap;
+  f.rows((_source, cursor) => {
+    if (cursor === '0') {
+      firstResponse = performance.now();
+      return {ids:['701'], next:'30'};
+    }
+    gap = performance.now() - firstResponse;
+    return {ids:['702']};
+  });
+  const job = await f.done((await f.start(total)).jobId);
+  assert.equal(job.steps[0].checked, 2);
+  assert.ok(gap >= readDelay, `next request after ${gap} ms`);
+});
+
 test('quick requires consent without an anchor, then stops after two contiguous history pages', async (t) => {
   const f = await fixture(t),
     size = 19 * 30;

@@ -58,6 +58,10 @@ function adoptable(db, source, uid) {
 function observedCount(db, id) {
   return db.prepare('SELECT count(observed) n FROM source_read_items WHERE job_id=?').get(id).n;
 }
+function matchesCheckpoint(stats, run) {
+  return stats?.id === run.job_id && stats.epoch === run.job_epoch &&
+    stats.cursor === run.cursor && stats.received === run.received;
+}
 function boundedPage(db, step, ticket, page, budget) {
   if (ticket.source.kind === 'author') {
     const person = JSON.parse(adoptable(db, step.source_id, runRow(db, step.id).uid).body);
@@ -68,6 +72,7 @@ function boundedPage(db, step, ticket, page, budget) {
   const cursor = page.inputCursor,
     offset = saved?.offset ?? 0;
   if (!saved) validatePage(ticket, page);
+  if (!saved && budget == null) return page;
   const known = db.prepare('SELECT observed FROM source_read_items WHERE job_id=? AND work_id=?');
   let remaining = budget ?? Infinity,
     end = page.receivedCount;
@@ -109,28 +114,23 @@ function boundedPage(db, step, ticket, page, budget) {
   };
 }
 function publishAnchors(db, step) {
-  const add = db.prepare('INSERT OR IGNORE INTO read_anchors VALUES(?,?,?)');
-  let pos = 0;
-  for (const item of db
-    .prepare(
-      'SELECT work_id FROM source_read_items WHERE job_id=? AND observed IS NOT NULL ORDER BY observed'
-    )
-    .iterate(step.id))
-    add.run(step.id, item.work_id, pos++);
+  db.prepare(`INSERT OR IGNORE INTO read_anchors
+    SELECT ?,work_id,row_number() OVER (ORDER BY observed,work_id)-1
+    FROM source_read_items WHERE job_id=? AND observed IS NOT NULL`).run(step.id, step.id);
   if (step.outcome === 'matched' && step.anchor_run)
-    for (const item of db
-      .prepare('SELECT work_id FROM read_anchors WHERE run_id=? AND position>? ORDER BY position')
-      .iterate(step.anchor_run, step.last_anchor))
-      add.run(step.id, item.work_id, pos++);
+    db.prepare(`INSERT OR IGNORE INTO read_anchors
+      SELECT ?,work_id,?+row_number() OVER (ORDER BY position,work_id)-1
+      FROM read_anchors WHERE run_id=? AND position>?`)
+      .run(step.id, observedCount(db, step.id), step.anchor_run, step.last_anchor);
 }
 // Task 09 retires this exact operation only after verified archive placement
 // and JSON persistence. A later observation invalidates earlier completion.
-function queueArchiveFinalizer(db, runId, workId, operationId) {
+function queueArchiveFinalizers(db, runId, workIds, operationId) {
   db.prepare(
     `INSERT INTO read_finalizers(run_id,work_id,operation_id)
-    SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM media_files WHERE work_id=?)
+    SELECT ?,i.value,? FROM json_each(?) i WHERE EXISTS(SELECT 1 FROM media_files WHERE work_id=i.value)
     ON CONFLICT(run_id,work_id) DO UPDATE SET operation_id=excluded.operation_id,status='pending'`
-  ).run(runId, workId, operationId, workId);
+  ).run(runId, operationId, JSON.stringify(workIds));
 }
 function unfinishedArchive(db, step) {
   return db
@@ -448,7 +448,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
     stepStatus(db, step.id, 'running');
     return { jobId: job.id };
   }
-  function prepare(db, job) {
+  function prepare(db, job, stats) {
     let step = currentStep(db, job.id);
     if (!step) {
       settleBatch(db, job);
@@ -496,7 +496,8 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
       );
       ticket.removalRevision = buffer.removal_revision;
     }
-    const budget = step.goal === null ? null : step.goal - observedCount(db, step.id);
+    const budget = step.goal === null ? null :
+      step.goal - (matchesCheckpoint(stats, run) ? stats.checked : observedCount(db, step.id));
     return {
       ticket,
       count: budget === null ? 30 : Math.min(30, budget),
@@ -504,7 +505,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
       page: buffer ? JSON.parse(buffer.page) : null
     };
   }
-  function commit(db, ticket, page) {
+  function commit(db, ticket, page, previous) {
     const step = findStep(db, ticket.jobId),
       run = runRow(db, step.id);
     const sample = step.mode === 'sample';
@@ -518,6 +519,13 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
         WHERE m.source_id=? AND m.work_id=ids.value AND m.order_generation<?`)
         .run(step.id, JSON.stringify(page.refs.map(ref => ref.workId)), step.source_id, run.generation);
     }
+    // Only reuse counts from the exact committed cursor. A resumed worker rebuilds
+    // from durable observations, including runs created by earlier versions.
+    const stats = matchesCheckpoint(previous, run) ? previous : db.prepare(`
+      SELECT count(observed) checked,count(baseline) old,
+        min(CASE WHEN baseline IS NOT NULL THEN observed END) first
+      FROM source_read_items WHERE job_id=?`).get(step.id);
+    let historical = stats.first;
     const old = db.prepare('SELECT 1 FROM works WHERE id=?'),
       duplicate = db.prepare('SELECT observed,baseline FROM source_read_items WHERE job_id=? AND work_id=?');
     const ref = db.prepare('SELECT position FROM read_anchors WHERE run_id=? AND work_id=?');
@@ -532,6 +540,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
       if (!already) unique++;
       const position = ref.get(step.anchor_run, r.workId)?.position;
       if (!already) {
+        if (historical === null && prior?.baseline != null) historical = run.received + r.rank;
         const scopeNew = prior?.baseline == null && !tombstone.get(step.source_id, r.workId);
         const returned = prior?.baseline != null && step.baseline_known && position === undefined;
         if (scopeNew || returned) events.push({ ...r, returned, newWork: old.get(r.workId) ? 0 : 1 });
@@ -563,12 +572,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
     localStore(db, source, sample ? step.id : undefined).commitSourcePage({ ...ticket, page, sampleHadHistory: hadHistory });
     const added = db.prepare('INSERT INTO read_differences VALUES(?,?,?,?,?,?)'),
       title = db.prepare('SELECT title FROM works WHERE id=?');
-    const historical = db
-      .prepare('SELECT min(observed) first FROM source_read_items WHERE job_id=? AND baseline IS NOT NULL')
-      .get(step.id).first;
-    const oldCount = sample ? Number(hadHistory) : db
-      .prepare('SELECT count(*) n FROM source_read_items WHERE job_id=? AND baseline IS NOT NULL')
-      .get(step.id).n;
+    const oldCount = sample ? Number(hadHistory) : stats.old;
     for (const r of events) {
       const position = run.received + r.rank;
       added.run(
@@ -586,8 +590,8 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
         r.newWork
       );
     }
-    for (const r of page.refs) queueArchiveFinalizer(db, step.id, r.workId, ticket.operationId);
-    const count = observedCount(db, step.id);
+    queueArchiveFinalizers(db, step.id, page.refs.map(r => r.workId), ticket.operationId);
+    const count = stats.checked + unique;
     const outcome = step.mode === 'sample'
       ? (count >= step.goal ? 'sample-limit' : page.terminal ? 'sample-end' : null)
       : page.terminal
@@ -616,8 +620,11 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
       stepStatus(db, step.id, 'paused', '本次限定读取已完成，可继续读取。');
       batchStatus(db, step.batch_id, 'paused', '已达到本次读取数量。');
     }
+    return { id: step.id, epoch: run.job_epoch, cursor: page.nextCursor,
+      received: run.received + page.receivedCount, checked: count, old: stats.old, first: historical };
   }
   async function execute(session, grant, id, stop) {
+    let stats;
     function owned(db) {
       const job = jobRow(db, id);
       if (
@@ -656,7 +663,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
           });
           if (!resumed) return;
         }
-        work = session.write((db) => prepare(db, owned(db)));
+        work = session.write((db) => prepare(db, owned(db), stats));
         if (!work) {
           if (!session.read(db => ['running', ...(archive ? ['finalizing'] : [])].includes(jobRow(db,id).status))) return;
           continue;
@@ -691,7 +698,7 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
                 work.workId,
                 titles.get(work.workId)
               );
-            queueArchiveFinalizer(db, work.stepId, work.workId, work.stepId);
+            queueArchiveFinalizers(db, work.stepId, [work.workId], work.stepId);
             db.prepare("UPDATE read_steps SET outcome='imported' WHERE id=?").run(work.stepId);
             finishStep(db, findStep(db, work.stepId));
           });
@@ -711,18 +718,20 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
             stop
           ));
         stop.throwIfAborted();
-        session.write((db) => {
+        const pageReadyAt = performance.now();
+        stats = session.write((db) => {
           owned(db);
           const step = findStep(db, ticket.jobId);
           const scopePage =
             ticket.source.kind === 'author' || step.mode === 'sample'
               ? boundedPage(db, step, ticket, page, work.budget)
               : page;
-          commit(db, ticket, scopePage);
+          return commit(db, ticket, scopePage, stats);
         });
-        // Even a zero-delay reader must yield between commits so views and stop requests can run.
+        // Count local publication toward the interval after the source response.
+        // No next request starts before commit; even a zero remainder yields for stop/lease events.
         if (session.read(db => jobRow(db, id).status === 'running' && !!currentStep(db,id)))
-          await delay(readDelay, undefined, { signal: stop });
+          await delay(Math.max(0, Math.ceil(pageReadyAt + readDelay - performance.now())), undefined, { signal: stop });
       } catch (e) {
         if (stop.aborted) return;
         try {

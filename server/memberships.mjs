@@ -87,7 +87,7 @@ export function publishMemberships(db, run, ticket, page, titles, preserveNewerO
     // accepted response can establish the restored member's display position.
     const returned = db
       .prepare(
-        `SELECT work_id FROM source_members WHERE source_id=? AND order_generation=? ORDER BY position,work_id`
+        `SELECT work_id,position FROM source_members WHERE source_id=? AND order_generation=? ORDER BY position,work_id`
       )
       .all(run.source_id, run.generation);
     const order = mergeReadOrder(
@@ -97,7 +97,10 @@ export function publishMemberships(db, run, ticket, page, titles, preserveNewerO
     const update = db.prepare(
       'UPDATE source_members SET order_generation=?,position=? WHERE source_id=? AND work_id=?'
     );
-    for (const [position, id] of order.entries()) update.run(run.generation, position, run.source_id, id);
+    const published = new Map(returned.map(row => [row.work_id, row.position]));
+    for (const [position, id] of order.entries()) {
+      if (published.get(id) !== position) update.run(run.generation, position, run.source_id, id);
+    }
   }
   return restoredIds;
 }
