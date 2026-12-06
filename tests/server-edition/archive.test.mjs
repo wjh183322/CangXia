@@ -10,7 +10,7 @@ import { openLibrary } from '../../server/library.mjs';
 import { ensureHome, withWorkFiles } from '../../server/files.mjs';
 import { saveWorks } from '../../server/read-store.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { parseSourceDetail } from '../../server/source-parser.mjs';
+import { parseSourceDetail, parseSourcePage } from '../../server/source-parser.mjs';
 import { createDownloads } from '../../server/downloads.mjs';
 import { createSessionService } from '../../server/session.mjs';
 import { registerCatalogueHandlers } from '../../electron/server-ipc.mjs';
@@ -93,11 +93,46 @@ function fixture(t, work, options = {}) {
   };
 }
 
+test('a combined read publishes the total JSON before the folder and finishes with its latest JSON', async t => {
+  const times = ['2026-12-01T12:00:00.000Z', '2026-12-02T12:00:00.000Z'];
+  const reads = [], randomEpoch = randomUUID();
+  const f = fixture(t, album, { source: {
+    account: () => ({ uid: '42', authEpoch: randomEpoch }),
+    async readSourcePage({ source, cursor }) {
+      const folder = source.kind === 'collection';
+      if (folder) assert.equal(f.info().checkedAt, times[0]);
+      reads.push(source.kind);
+      return parseSourcePage({
+        source, inputCursor: cursor, status: 200, observedAt: times[Number(folder)],
+        text: JSON.stringify({ aweme_list: [{ aweme_id: album.id, desc: album.name }], has_more: 0, cursor: '0' })
+      });
+    }
+  } });
+  f.library.write(db => db.exec("INSERT INTO read_sources VALUES('folder:88','42','自建夹','{}',1,0)"));
+  f.ipc.download([album.id], { scope: 'missing' });
+  await f.d.run();
+  const { jobId } = f.command('start-read', { source: { kind: 'total', id: '__all__' }, mode: 'full', followFolders: ['88'] });
+  const deadline = Date.now() + 15000;
+  let summary = f.query('read-job', { jobId });
+  while ((summary.running || summary.organizing) && Date.now() < deadline) {
+    await delay(20);
+    summary = f.query('read-job', { jobId });
+  }
+  assert.deepEqual(summary.steps.map(step => step.status), ['complete', 'complete']);
+  assert.deepEqual(reads, ['total', 'collection']);
+  assert.equal(f.info().checkedAt, times[1]);
+  assert.equal(f.info().collectionId, '88');
+  assert.deepEqual(fs.readFileSync(f.file('image-0')), small);
+});
+
 test('a busy work does not block its neighbour, and a superseding read ticket survives until retry', async t => {
   const f = fixture(t, album);
-  f.library.write(db => db.prepare('INSERT INTO works VALUES(?,?,?)').run('72', '第二件',
-    JSON.stringify({ ...album, id: '72', name: '第二件' })));
-  f.ipc.download(['71', '72'], { scope: 'missing' });
+  const neighbours = ['72','73','74','75'];
+  f.library.write(db => {
+    const add = db.prepare('INSERT INTO works VALUES(?,?,?)');
+    for (const id of neighbours) add.run(id, id, JSON.stringify({ ...album, id, name: id }));
+  });
+  f.ipc.download(['71', ...neighbours], { scope: 'missing' });
   await f.d.run();
   f.library.write(db => db.exec(`
     INSERT INTO read_batches(id,uid,auth_epoch,owner_boot,owner_generation,status,started)
@@ -105,7 +140,7 @@ test('a busy work does not block its neighbour, and a superseding read ticket su
     INSERT INTO read_steps(id,batch_id,ordinal,source_id,name,mode,status)
       VALUES ('step','batch',0,'total','总收藏','quick','finalizing');
     INSERT INTO read_finalizers(run_id,work_id,operation_id)
-      VALUES ('step','71','first'), ('step','72','first');
+      VALUES ('step','71','first'), ('step','72','first'), ('step','73','first'), ('step','74','first'), ('step','75','first');
   `));
   const status = id => f.library.read(db => db.prepare(
     "SELECT status FROM read_finalizers WHERE run_id='step' AND work_id=?").get(id).status);
@@ -115,8 +150,8 @@ test('a busy work does not block its neighbour, and a superseding read ticket su
   const run = f.d.archive.run('total');
   try {
     const deadline = Date.now() + 10000;
-    while (status('72') !== 'complete' && Date.now() < deadline) await delay(20);
-    assert.equal(status('72'), 'complete');
+    while (neighbours.some(id => status(id) !== 'complete') && Date.now() < deadline) await delay(20);
+    assert.deepEqual(neighbours.map(status), neighbours.map(() => 'complete'));
     assert.equal(status('71'), 'pending');
     f.library.write(db => db.exec("UPDATE read_finalizers SET operation_id='new' WHERE work_id='71'"));
   } finally {
@@ -155,6 +190,11 @@ test('quick reads reuse only stamped media; full, mixed and legacy tickets hash 
   assert.equal(f.info().caption, '新说明');
   assert.ok(verified.includes('metadata'));
   assert.ok(!verified.includes('image-0'));
+  const metadataBefore = fs.statSync(f.file('metadata'), { bigint: true });
+  ticket('same-json','quick');
+  assert.equal(await finish(true), 0);
+  assert.equal(verified.filter(key => key === 'metadata').length, 1);
+  assert.equal(fs.statSync(f.file('metadata'), { bigint: true }).mtimeNs, metadataBefore.mtimeNs);
   ticket('full','full');
   assert.equal(await finish(false), 0);
   assert.ok(verified.includes('image-0'));
@@ -169,6 +209,19 @@ test('quick reads reuse only stamped media; full, mixed and legacy tickets hash 
     assert.equal(await finish(true), 0);
     assert.ok(verified.includes('image-0'));
   }
+  ticket('missing-json','quick');
+  fs.unlinkSync(f.file('metadata'));
+  assert.equal(await finish(true), 0);
+  assert.equal(f.info().caption, '新说明');
+  const jsonFile = f.file('metadata');
+  const original = jsonFile + '.original';
+  fs.renameSync(jsonFile, original);
+  fs.copyFileSync(original, jsonFile);
+  ticket('replaced-json','quick');
+  assert.equal(await finish(true), 1);
+  fs.unlinkSync(jsonFile);
+  fs.renameSync(original, jsonFile);
+  assert.equal(await finish(true), 0);
   ticket('missing','quick');
   fs.unlinkSync(f.file('image-0'));
   assert.equal(await finish(true), 1);

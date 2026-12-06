@@ -1206,8 +1206,8 @@ function permitsResource(store, workId) {
 
 function assertResourceRegistration(store, resource) {
   const row = store.db
-    .prepare("SELECT * FROM archive_resources WHERE work_id=? AND key=? AND state='complete'")
-    .get(resource.work_id, resource.key);
+    .prepare("SELECT * FROM archive_resources WHERE id=? AND work_id=? AND key=? AND state='complete'")
+    .get(resource.id, resource.work_id, resource.key);
   if (
     !row ||
     ['id', 'revision', 'relative_path', 'size', 'sha256', 'mime', 'kind'].some(
@@ -1235,19 +1235,17 @@ export function assertResourceCurrent({ store, resource, stat }) {
     throw review();
 }
 
-export async function resolveResource({
-  store,
-  layout,
-  workId,
-  key,
-  verify = false,
-  allowMissing = false,
-  signal
-}) {
-  if (!permitsResource(store, workId)) return null;
-  const row = store.resources(workId).find((asset) => asset.key === key && asset.state === 'complete');
+export async function resolveResource(options) {
+  const { store, workId, key } = options;
+  const row = store.db
+    .prepare("SELECT * FROM archive_resources WHERE work_id=? AND key=? AND state='complete' ORDER BY id LIMIT 1")
+    .get(workId, key);
   if (!row) return null;
-  const proof = registeredAssetProof(store.db, workId, row);
+  return resolveRegisteredResource(options, row, registeredAssetProof(store.db, workId, row));
+}
+
+async function resolveRegisteredResource({ store, layout, workId, verify, allowMissing, signal }, row, proof) {
+  if (!permitsResource(store, workId)) return null;
   if (!proof) throw review();
   const { media } = await roots(layout);
   const located = await fileAt(media.file, row.relative_path);
@@ -1636,7 +1634,7 @@ async function applyMove({ store, layout, commit, recoverOnly = false, guard }) 
   return { id: commit.id, workId, stage: commit.stage };
 }
 
-async function writeMetadata({ store, layout, work, home, jobId, signal, guard, reuseMediaProof }) {
+async function writeMetadata({ store, layout, work, home, jobId, signal, guard, reuseMediaProof, verificationLane }) {
   guard();
   const { id: workId } = work;
   const hdCover = currentHDCover(store.db, workId);
@@ -1648,8 +1646,24 @@ async function writeMetadata({ store, layout, work, home, jobId, signal, guard, 
         (row.key !== 'cover-hd' || (hdCover?.key === row.key && hdCover.sha256 === row.sha256))
     );
   if (!assets.length) return;
-  for (const asset of assets)
-    await resolveResource({ store, layout, workId, key: asset.key, verify: reuseMediaProof ? 'if-changed' : true, signal });
+  const mediaInfo = [];
+  const verifyMedia = async () => {
+    guard();
+    for (const row of assets) {
+      const proof = registeredAssetProof(store.db, workId, row);
+      const resource = await resolveRegisteredResource({
+        store, layout, workId, verify: reuseMediaProof ? 'if-changed' : true, signal
+      }, row, proof);
+      if (!resource) throw review();
+      mediaInfo.push({
+        key: row.key, file: path.posix.basename(row.relative_path), kind: row.kind,
+        size: row.size, sha256: row.sha256, mime: row.mime, ...proof.dimensions
+      });
+    }
+  };
+  if (!reuseMediaProof && verificationLane !== undefined)
+    await withWorkFiles(layout, '\0read-media-' + verificationLane, verifyMedia);
+  else await verifyMedia();
   const previous = await resolveResource({
     store,
     layout,
@@ -1695,19 +1709,11 @@ async function writeMetadata({ store, layout, work, home, jobId, signal, guard, 
     remoteState: work.remoteState,
     sourceStatus: work.sourceStatus,
     checkedAt: work.checkedAt,
-    assets: assets.map((row) => ({
-      key: row.key,
-      file: path.posix.basename(row.relative_path),
-      kind: row.kind,
-      size: row.size,
-      sha256: row.sha256,
-      mime: row.mime,
-      ...registeredAssetProof(store.db, workId, row)?.dimensions
-    }))
+    assets: mediaInfo
   };
   const bytes = Buffer.from(JSON.stringify(info, null, 2), 'utf8');
   const sha256 = createHash('sha256').update(bytes).digest('hex');
-  if (!previous?.missing && previous?.sha256 === sha256) return;
+  if (!previous?.missing && previous?.sha256 === sha256) return true;
   const stage = await openFileStage({
     store,
     layout,
@@ -1749,6 +1755,7 @@ async function writeMetadata({ store, layout, work, home, jobId, signal, guard, 
     signal,
     guard
   });
+  return true;
 }
 
 const success = () => ({ ok: true, pending: false, errors: [] });
@@ -1759,6 +1766,7 @@ export async function finalizeWorkFiles({
   workId,
   jobId = 'reconcile',
   reuseMediaProof = false,
+  verificationLane,
   signal,
   guard: assertWriter
 }) {
@@ -1805,9 +1813,9 @@ export async function finalizeWorkFiles({
       }
       return after;
     });
-    await writeMetadata({ store, layout, work, home: after, jobId, signal, guard, reuseMediaProof });
+    const verifiedMetadata = await writeMetadata({ store, layout, work, home: after, jobId, signal, guard, reuseMediaProof, verificationLane });
     guard();
-    return { ...success(), home: after.home };
+    return { ...success(), home: after.home, verifiedMetadata };
   } catch (error) {
     return { ok: false, pending: true, errors: [{ workId, ...fileReason(error) }] };
   }

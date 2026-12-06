@@ -26,7 +26,8 @@ export function createArchive(store) {
     expectedRevision = archiveRevision(store, workId),
     guard: owner,
     signal,
-    quickRead = false
+    quickRead = false,
+    verificationLane
   }) {
     const jobId = 'archive:' + workId;
     const tickets = archived.all(workId);
@@ -64,6 +65,7 @@ export function createArchive(store) {
           workId,
           jobId,
           reuseMediaProof: quickRead && tickets.length > 0 && tickets.every(t => t.mode === 'quick'),
+          verificationLane,
           signal: stopping.signal,
           guard
         });
@@ -74,7 +76,8 @@ export function createArchive(store) {
             layout,
             workId,
             key: 'metadata',
-            verify: true,
+            // The writer has just hashed the existing JSON or verified its newly placed bytes.
+            verify: result.verifiedMetadata ? 'if-changed' : true,
             signal: stopping.signal
           }))
         )
@@ -121,16 +124,19 @@ export function createArchive(store) {
           )
           .all(sourceId)
       : db.prepare('SELECT work_id,revision FROM archive_state WHERE revision<>completed').all();
-    // Two independent works can overlap disk and metadata operations; a source still
-    // waits for all its tickets, and publication for the same work remains serialized.
-    const width = sourceId ? 2 : 1;
-    for (let i = 0; i < rows.length; i += width) {
-      if (stopping.signal.aborted || signal?.aborted) return;
-      const results = await Promise.allSettled(rows.slice(i, i + width).map(row =>
-        reconcileArchive({ workId: row.work_id, expectedRevision: row.revision, signal, quickRead })
-      ));
-      for (const result of results) if (result.status === 'rejected') throw result.reason;
+    const limit = sourceId ? 4 : 1;
+    const queue = rows.values();
+    async function drain(_, worker) {
+      // Four JSON writers share two lanes for reading full media from disk.
+      const verificationLane = sourceId ? worker % 2 : undefined;
+      for (const row of queue) {
+        if (stopping.signal.aborted || signal?.aborted) return;
+        await reconcileArchive({ workId: row.work_id, expectedRevision: row.revision, signal, quickRead, verificationLane });
+      }
     }
+    // A slow file must not hold the other workers at a batch boundary.
+    const results = await Promise.allSettled(Array.from({ length: Math.min(limit, rows.length) }, drain));
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
   }
   return {
     reconcileArchive,
