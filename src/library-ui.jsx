@@ -96,7 +96,17 @@ export function TagEditor({work,allTags,onSave,onFilter,busy,lookup}) {
   useEffect(()=>{if(!lookup)return;let current=true;lookup({source:'all',kind:'myTags',query,page:tagPage}).then(report=>{if(current)setRemote(report);}).catch(()=>{if(current)setRemote(null);});return ()=>{current=false;};},[lookup,query,tagPage,work.entityVersion]);
   return <div className="local-tag-editor"><label>我的标签</label><div className="detail-tags">{(work.localTags||[]).map(t=><button key={t} onClick={()=>onFilter(t)}>#{t}</button>)}</div><p className="muted small">点击上方标签筛选；在下方勾选标注后保存。</p><input className="choice-search" placeholder="搜索已有的我的标签" value={query} onChange={e=>{setQuery(e.target.value);setTagPage(1);}}/><div className="tag-options quick-tags">{[...new Set([...draft,...(lookup?remote?.items.map(([id])=>id)||[]:allTags)])].filter(t=>t.toLowerCase().includes(query.toLowerCase())).slice(0,150).map(t=><button key={t} className={draft.includes(t)?'selected':''} onClick={()=>setDraft(draft.includes(t)?draft.filter(x=>x!==t):[...draft,t])}>{draft.includes(t)&&<Check size={12}/>}#{t}</button>)}</div>{lookup&&(tagPage>1||remote?.hasMore)&&<div className="pagination"><button disabled={tagPage===1} onClick={()=>setTagPage(tagPage-1)}>上一页</button><button disabled={!remote?.hasMore} onClick={()=>setTagPage(tagPage+1)}>下一页</button></div>}<form onSubmit={e=>{e.preventDefault();const t=input.trim().replace(/^#/,'');if(t){setDraft([...new Set([...draft,t])]);setInput('');}}}><input value={input} onChange={e=>setInput(e.target.value)} placeholder="新建我的标签" maxLength={80}/><button type="submit">添加</button></form><button className="button secondary" disabled={busy||JSON.stringify(draft)===JSON.stringify(work.localTags||[])} onClick={()=>onSave(draft)}>保存标注</button></div>;
 }
-export function DownloadAdmissions({queue,getPage,onCancel,onAuthorize,busy}) {
+export function DownloadBatchHistory({queue,audioQueue,...actions}) {
+  const groups=[['普通下载',queue],['图文配乐',audioQueue]].filter(([,family])=>family?.batches?.length);
+  return <div className="modal-content download-batch-history">
+    {groups.length===0&&<p className="picker-empty">暂无批量下载记录</p>}
+    {groups.map(([name,family])=><section key={name} aria-label={name+'批次'}>
+      <h3>{name}</h3>
+      <DownloadAdmissions queue={family} {...actions}/>
+    </section>)}
+  </div>;
+}
+function DownloadAdmissions({queue,getPage,onCancel,onAuthorize,busy}) {
   const [view,setView]=useState(null),[data,setData]=useState(null);
   useEffect(()=>{
     if(!view)return;

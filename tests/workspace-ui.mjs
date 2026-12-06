@@ -38,6 +38,33 @@ const settle=()=>new Promise(r=>setTimeout(r,15));
 const click=async text=>{let b;for(let attempt=0;attempt<100;attempt++){const root=document.querySelector('.modal')||document;b=[...root.querySelectorAll('button')].find(b=>b.textContent.trim()===text);if(b&&!b.disabled)break;await act(async()=>{await settle();});}assert.ok(b,'button: '+text);assert.equal(b.disabled,false,'enabled: '+text);await act(async()=>{b.click();await settle();});};
 const aria=async label=>{await act(async()=>{const b=document.querySelector(`[aria-label="${label}"]`);assert.ok(b,label);b.click();await settle();});};
 const check=(name,value)=>{assert.ok(value,name);checks.push(name);};
+async function checkDownloadHistory() {
+  const api=window.cangxia, original={state:api.state,downloadBatch:api.downloadBatch,cancelDownloads:api.cancelDownloads,authorizeDownloadBatch:api.authorizeDownloadBatch};
+  const base=data(), batch={id:'normal-batch',total:41816,state:'pending',pending:2,queued:437,existing:4,skipped:41372,removed:1,cancelled:0,changed:0,failed:0};
+  let normal=[batch],audio=[{...batch,id:'audio-batch',total:17,pending:1,changed:1,state:'waiting-auth'}];
+  const calls=[];
+  const snapshot=()=>({...base,queue:{...base.queue,batches:normal},audioQueue:{jobs:[],batches:audio}});
+  api.state=async()=>snapshot();
+  api.downloadBatch=async view=>{calls.push(['details',view.id]);return {page:1,changed:1,failed:0,items:[{workId:'99',reason:'归属已变更'}]};};
+  api.authorizeDownloadBatch=async id=>calls.push(['authorize',id]);
+  api.cancelDownloads=async ids=>calls.push(['cancel',...ids]);
+  try{
+    await act(async()=>{notify(snapshot());document.querySelector('.downloads-nav').click();await settle();});
+    const dialog=()=>document.querySelector('.modal');
+    check('ordinary queue opens without admission history above the jobs',!dialog().textContent.includes('本次选中')&&dialog().textContent.includes('正在下载'));
+    await click('图文配乐');
+    check('audio queue also keeps the job list separate from batch history',!dialog().textContent.includes('本次选中'));
+    await click('下载记录');
+    check('history shows NAS ordinary and audio batches in their respective sections',dialog().querySelector('[aria-label="普通下载批次"]')?.textContent.includes('41816')&&dialog().querySelector('[aria-label="图文配乐批次"]')?.textContent.includes('17'));
+    await click('查看需确认的作品');await click('用已核验原账号继续这批入队');
+    check('history detail and authorization use the audio batch ID',dialog().textContent.includes('归属已变更')&&JSON.stringify(calls)===JSON.stringify([['details','audio-batch'],['authorize','audio-batch']]));
+    await act(async()=>{dialog().querySelector('[aria-label="普通下载批次"] button').click();await settle();});
+    check('history cancellation targets only its displayed batch',calls.at(-1).join('/')==='cancel/batch:normal-batch');
+    normal=[];audio=[];await act(async()=>{notify(snapshot());await settle();});
+    check('empty download history has a clear state',dialog().textContent.includes('暂无批量下载记录'));
+    await aria('关闭弹窗');
+  }finally{Object.assign(api,original);await act(async()=>{notify(base);await settle();});}
+}
 try{
  await act(async()=>{await import('../.test-output/dom-build/main.js');await settle();});
  await checkDownloadHoldUI({notify,data,act,settle,click,aria,check});
@@ -94,6 +121,7 @@ try{
  check('successful retry with zero matches shows empty results',document.querySelector('.empty-state h2')?.textContent==='没有找到匹配的作品');
  await aria('清除搜索');
  await act(async()=>{document.querySelector('.collection-list button').click();await settle();});
+ await checkDownloadHistory();
  window.cangxia.windowRole=undefined;
  await act(async()=>{notify(data());await settle();});
  // An empty, selected folder must offer reading when the account is connected.
