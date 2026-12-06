@@ -26,6 +26,7 @@ jobs:
         run: bash scripts/promote-server-image.sh authorize
   registry:
     needs: approval
+    if: needs.approval.outputs.component != 'windows'
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     permissions: {contents: read, actions: read, packages: write, statuses: read}
@@ -54,7 +55,11 @@ jobs:
           if-no-files-found: error
           retention-days: 90
   public-windows:
-    if: needs.approval.outputs.action == 'candidate' && needs.approval.outputs.visibility == 'public' && needs.approval.outputs.component == 'both'
+    if: >-
+      always() && !cancelled() && needs.approval.result == 'success' &&
+      needs.approval.outputs.action == 'candidate' && needs.approval.outputs.visibility == 'public' &&
+      ((needs.approval.outputs.component == 'both' && needs.registry.result == 'success') ||
+       (needs.approval.outputs.component == 'windows' && needs.registry.result == 'skipped'))
     needs: [approval, registry]
     runs-on: windows-2025
     permissions: {contents: read}
@@ -81,7 +86,7 @@ jobs:
 
   candidate-ready:
     needs: [approval, registry, public-windows]
-    if: always() && !cancelled() && needs.approval.outputs.action == 'candidate'
+    if: always() && !cancelled() && needs.approval.outputs.action == 'candidate' && needs.approval.outputs.component != 'windows'
     runs-on: ubuntu-24.04
     permissions: {contents: read, statuses: write}
     steps:
@@ -99,6 +104,35 @@ jobs:
         run: |
           gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=success -f description="$DIGEST" \
             -f context="$STATUS_CONTEXT" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+
+  windows-release:
+    needs: [approval, public-windows]
+    if: >-
+      always() && !cancelled() && needs.approval.result == 'success' && needs.public-windows.result == 'success' &&
+      needs.approval.outputs.component == 'windows' && needs.approval.outputs.visibility == 'public'
+    runs-on: ubuntu-24.04
+    permissions: {contents: write, actions: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with:
+          name: owner-approved-public-windows-${{ github.sha }}
+          path: release/files
+      - name: Publish the verified Windows client
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          set -euo pipefail
+          node scripts/verify-server-release-files.mjs release/files
+          w=$(jq -er '.version' package.json)
+          v=$(jq -er '.version' server/package.json)
+          cd release/files
+          files=("CangXia-Server-$w-Setup-x64.exe" "CangXia-Server-$w-Windows-x64.exe")
+          jq '.files |= with_entries(select(.key | endswith(".exe")))' candidate.json > windows-candidate.json
+          sha256sum "${files[@]}" windows-candidate.json > SHA256SUMS.txt
+          printf '日常安装和覆盖升级请选择 Setup-x64.exe。退出客户端后运行安装包。NAS 可继续使用 %s。\n' "$v" > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" windows-candidate.json SHA256SUMS.txt --verify-tag --prerelease --latest=false \
+            --title "藏匣 Windows $w（公开候选）" --notes-file "$RUNNER_TEMP/notes.md"
 
   github-release:
     needs: [approval, registry, public-windows, candidate-ready]

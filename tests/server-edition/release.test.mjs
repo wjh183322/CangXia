@@ -96,6 +96,16 @@ test('ordinary verification only uploads exact JSON records and owner approval s
 });
 
 import {completedCandidate} from '../../scripts/server-distribution-ready.mjs';
+test('public Windows-only candidate verifies its binaries and neither publishes nor certifies a NAS image',()=>{
+  const approval=readFileSync(new URL('../../.github/workflows/server-edition-approval.yml',import.meta.url),'utf8');
+  const job=(name)=>approval.split('\n  '+name+':\n')[1].split(/\n  [\w-]+:\n/)[0];
+  assert.match(job('registry'),/component != 'windows'/);
+  assert.match(job('candidate-ready'),/component != 'windows'/);
+  assert.match(job('public-windows'),/component == 'windows' && needs.registry.result == 'skipped'/);
+  assert.match(job('windows-release'),/needs.public-windows.result == 'success'/);
+  assert.match(job('windows-release'),/verify-server-release-files\.mjs/);
+  assert.doesNotMatch(job('windows-release'),/packages: write|UGOS\.zip|NAS\.zip/);
+});
 test('promotable status requires the completed public Windows delivery and the matching registered attempt',()=>{
   const revision='a'.repeat(40), run='9';
   function needs(visibility,windows,component='both'){

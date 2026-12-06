@@ -49,6 +49,8 @@ Windows 用户选 `CangXia-Server-0.4.1-Setup-x64.exe` 安装，或直接运行 
 
 ## 编号候选与正式发布
 
+Windows 单端公开候选使用 `server-candidate-windows-public-<成功分支构建运行编号>-<40位提交>`。发布流程校验安装与启动、源码提交和文件摘要，分发 Windows 安装版与便携版。现有 NAS 镜像继续使用原版本。
+
 单独发布 NAS 修复时，使用 `server-candidate-nas-<private或public>-<成功分支构建运行编号>-<40位提交>`。该流程以 NAS 自身版本标记镜像、校验注册表回执，并跳过 Windows 二进制分发。在 GitHub Pre-release 标题中写明 NAS 版本，在说明中链接已验证兼容的 Windows 版本。项目名称、存储路径及 Compose 端口独立于产品版本。
 
 

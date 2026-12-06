@@ -6,9 +6,9 @@ pkg=users/wjh183322/packages/container/cangxia-server
 [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag && "$GITHUB_REPOSITORY" == "$repo" &&
    "$GITHUB_ACTOR" == wjh183322 && "$GITHUB_TRIGGERING_ACTOR" == wjh183322 ]]
 component=both
-if [[ "$GITHUB_REF_NAME" =~ ^server-candidate-(nas-)?(private|public)-([0-9]+)-([0-9a-f]{40})$ ]]; then
-  action=candidate visibility=${BASH_REMATCH[2]} run=${BASH_REMATCH[3]} revision=${BASH_REMATCH[4]}
-  if [[ -n "${BASH_REMATCH[1]}" ]]; then component=nas; fi
+if [[ "$GITHUB_REF_NAME" =~ ^server-candidate-((nas|windows)-)?(private|public)-([0-9]+)-([0-9a-f]{40})$ ]]; then
+  action=candidate component=${BASH_REMATCH[2]:-both} visibility=${BASH_REMATCH[3]} run=${BASH_REMATCH[4]} revision=${BASH_REMATCH[5]}
+  [[ "$component" != windows || "$visibility" == public ]]
 elif [[ "$GITHUB_REF_NAME" =~ ^server-stable-(private|public)-([0-9]+)-([0-9]+)-([0-9a-f]{64})-([0-9a-f]{40})$ ]]; then
   action=stable visibility=${BASH_REMATCH[1]} run=${BASH_REMATCH[2]} attempt=${BASH_REMATCH[3]} approved="sha256:${BASH_REMATCH[4]}" revision=${BASH_REMATCH[5]}
 else echo 'Approval ref has an invalid scope, run, manifest or source.' >&2; exit 1; fi
@@ -30,7 +30,7 @@ fi
 if [[ "$1" == authorize ]]; then
   printf 'action=%s\nvisibility=%s\ncomponent=%s\n' "$action" "$visibility" "$component" >> "$GITHUB_OUTPUT"; exit
 fi
-[[ "$1" == publish ]]
+[[ "$1" == publish && "$component" != windows ]]
 if ! command -v skopeo >/dev/null; then
   apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
   sudo apt-get "${apt_sources[@]}" update
