@@ -167,11 +167,13 @@ function App() {
   useEffect(() => { (preview && import.meta.env.DEV && new URLSearchParams(location.search).get('fixture')==='1' ? fetch('/__test__/snapshot').then(r=>r.json()) : api.state()).then(value=>{setData(value);setLoading(false);}).catch(e=>{setToast(e.message);setLoading(false);}); return window.cangxia?.onChange(update=>setData(previous=>mergeState(previous,update))); }, []);
   useEffect(()=>{if(!loading&&api.startupReady){let sent=false;const ready=()=>{if(sent)return;sent=true;void api.startupReady().catch(()=>{});};const id=window.requestAnimationFrame(ready),fallback=setTimeout(ready,500);return()=>{window.cancelAnimationFrame(id);clearTimeout(fallback);};}},[loading]);
   useEffect(()=>{
-    if(!serverCatalogue || !(modal==='downloads'||detailId||viewerId||data.queue.running||data.queue.counts?.waiting))return;
+    // The active read publishes its own progress and catalogue revisions. A queue
+    // snapshot only carries a busy flag and would briefly collapse the batch panel.
+    if(!serverCatalogue || readLaunch || !(modal==='downloads'||detailId||viewerId||data.queue.running||data.queue.counts?.waiting))return;
     let closed=false,timer;
     async function poll(){try{const next=await api.state();if(!closed)setData(next);}catch{}finally{if(!closed)timer=setTimeout(poll,1000);}}
     timer=setTimeout(poll,250);return()=>{closed=true;clearTimeout(timer);};
-  },[serverCatalogue,modal,detailId,viewerId,data.queue.running,!!data.queue.counts?.waiting]);
+  },[serverCatalogue,readLaunch,modal,detailId,viewerId,data.queue.running,!!data.queue.counts?.waiting]);
   useEffect(()=>{if(data.needsFullState)api.state().then(setData).catch(e=>setToast(e.message));},[data.needsFullState]);
   useEffect(()=>{if(modal!=='login'||preview||api.windowRole==='library')return;api.startQrLogin().catch(e=>setToast(e.message));return()=>{api.cancelQrLogin().catch(()=>{});};},[modal]);
   useEffect(()=>{if(modal==='login'&&data.qr?.phase==='success'){setModal(null);setToast('登录成功，可以同步收藏');}},[modal,data.qr?.phase]);
@@ -213,7 +215,7 @@ function App() {
   const viewerKey=JSON.stringify([catalogueOptions,data.libraryRevision,detailId,modal]);
   if(viewerKey!==viewerContext.current){viewerContext.current=viewerKey;viewerRequest.current++;}
   const catalogue=useCatalogue(api,serverCatalogue&&!searchInput.pending&&!loading,catalogueOptions,page,data.libraryRevision,setToast,catalogueReload);
-  const progress = data.collector.readProgress ?? readLaunch;
+  const progress = (data.collector.busy ? data.collector.readProgress : null) ?? readLaunch;
   const liveCollection = !!((readLaunch || data.collector.busy) && serverCatalogue && mode==='account' && ['quick','full','sample'].includes(progress?.mode));
   const report=catalogue.report ?? (liveCollection ? catalogue.previousPage : null);
   const byId = useMemo(()=>new Map((serverCatalogue?report?.items||[]:data.works).map(w=>[w.id,w])),[serverCatalogue,report,data.works]);
@@ -280,7 +282,7 @@ function App() {
   function filterTag(tag,custom=false){const set=custom?setMyTags:setTags;set(old=>old.includes(tag)?old:[...old,tag]);setDetailId(null);setViewerId(null);setModal(null);}
   async function beginRead(options){
     const organizingSample = options.mode==='sample' && options.resume;
-    setAccountMenu(false);setStoppingRead(false);setReadLaunch({mode:options.discoverOnly?'folders':options.mode||'quick',name:options.syncCollections?'总收藏与自建收藏夹':options.allAdded?'全部自建收藏夹':options.discoverOnly?'收藏夹目录':current.name,goal:null,checked:0,added:0,stage:organizingSample?'organizing':'preparing',startedAt:Date.now()});
+    setAccountMenu(false);setStoppingRead(false);setReadLaunch({batch:serverCatalogue&&!!(options.syncCollections||options.allAdded),mode:options.discoverOnly?'folders':options.mode||'quick',name:options.syncCollections?'总收藏与自建收藏夹':options.allAdded?'全部自建收藏夹':options.discoverOnly?'收藏夹目录':current.name,goal:null,checked:0,added:0,stage:organizingSample?'organizing':'preparing',startedAt:Date.now()});
     if(options.discoverOnly)setFolderMessage('');
     else setModal(null);
     try {
@@ -470,7 +472,7 @@ function App() {
     {modal==='sourceFilter'&&<Modal title="按原作品状态筛选" onClose={()=>setModal(null)}><div className="modal-content"><ChoiceList values={[['all','全部原作品状态'],['unchecked','未核对'],['available','可访问'],['unavailable','已失效（包括已下载作品）'],['unknown','暂无法确认']]} selected={sourceFilter} onChange={value=>{setSourceFilter(value);setModal(null);}}/></div></Modal>}
     {modal==='confirmSourceUnavailable'&&<Modal title="确认原作品已失效" onClose={()=>setModal(null)}><div className="modal-content"><p>请在抖音确认该作品已经失效后再标记。标记后停止该作品的自动下载与补齐，收藏、本地文件和 NAS 副本保留。</p><p>将记录为“用户确认失效”；以后可以再次核验，确认恢复后手动下载。</p></div><footer className="modal-footer"><button className="button secondary" disabled={pending} onClick={()=>setModal(null)}>取消</button><button className="button primary" disabled={pending} onClick={()=>act(async()=>{await api.markSourceUnavailable(manualSourceId,data.libraryRevision);await refreshSourceDetail(manualSourceId);setModal(null);setManualSourceId(null);setToast('已标记原作品失效，已有文件与备份保留');})}>确认标记已失效</button></footer></Modal>}
     {modal==='readLogs'&&<Modal title="读取日志" className="read-history-dialog" wide onClose={()=>setModal(null)}><ReadHistoryPanel api={api} onClose={()=>setModal(null)} onWork={(id,run)=>act(()=>openStoredDetail(id,{source:run?.scope}))} onLocate={(run,id)=>act(()=>locateReadWork(run,id))} onOriginal={id=>act(()=>api.openOriginal(id))}/></Modal>}
-    {(readLaunch||data.collector.busy)&&<Modal dismissible={false} title={`读取「${data.collector.collectionBatch?.running?(data.collector.collectionBatch.includeTotal?'总收藏与自建收藏夹':'全部自建收藏夹'):(data.collector.busy?data.collector.readProgress:readLaunch)?.name||'收藏'}」`} description="正在读取期间，请等候或使用下方的停止按钮。" onClose={()=>{}}><ReadProgress progress={data.collector.busy?data.collector.readProgress:readLaunch} batch={data.collector.collectionBatch} onStop={stopReading} stopping={stoppingRead} stopDisabled={liveCollection&&(!data.collector.jobId||progress.stage==='organizing')}/></Modal>}
+    {(readLaunch||data.collector.busy)&&<Modal dismissible={false} title={`读取「${data.collector.collectionBatch?.running?(data.collector.collectionBatch.includeTotal?'总收藏与自建收藏夹':'全部自建收藏夹'):progress?.name||'收藏'}」`} description="正在读取期间，请等候或使用下方的停止按钮。" onClose={()=>{}}><ReadProgress progress={progress??undefined} batch={data.collector.collectionBatch} preparingBatch={readLaunch?.batch} onStop={stopReading} stopping={stoppingRead} stopDisabled={liveCollection&&(!data.collector.jobId||progress.stage==='organizing')}/></Modal>}
     {loggingOut&&<Modal dismissible={false} title="正在退出登录" onClose={()=>{}}><div className="logout-working"><LoaderCircle size={28} className="spin"/><p>正在保存下载进度并清理登录信息…</p><small>本地资料和媒体文件会保留</small></div></Modal>}
     {toast&&<Toast message={toast} onClose={()=>setToast('')}/>}
   </div>;

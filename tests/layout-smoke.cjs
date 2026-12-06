@@ -75,6 +75,7 @@ app.whenReady().then(async()=>{
   await js(`[...document.querySelectorAll('.main-nav>button')].find(b=>b.textContent.includes('账号收藏')).click()`);await sleep();await js(`[...document.querySelectorAll('.heading-actions button')].find(b=>b.textContent.includes('同步收藏')).click()`);await sleep();
   for(const expanded of [false,true]){if(expanded){await js(`document.querySelector('.collection-read-full').open=true`);await sleep();}const m=await js(`(()=>{const r=s=>document.querySelector(s).getBoundingClientRect(),m=r('.modal'),f=r('.modal-footer'),b=r('.modal-footer .primary');return {top:m.top,bottom:m.bottom,footerBottom:f.bottom,buttonBottom:b.bottom,height:innerHeight}})()`);assert.ok(m.top>=0&&m.bottom<=m.height&&m.buttonBottom<=m.height&&m.footerBottom<=m.height);checks.push({name:expanded?'expanded full-check option remains reachable':'quick-check dialog fits small window',...m});}
   await capture('.test-output/collection-read-setup.png');
+  checks.push(await require('./read-progress-layout.cjs').checkReadProgressLayout());
   fs.writeFileSync('.test-output/layout-smoke.json',JSON.stringify({ok:true,checks},null,2));await capture('.test-output/layout-smoke.png');app.exit(0);
  }catch(e){
   let renderer=null;
