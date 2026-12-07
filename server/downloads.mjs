@@ -1534,28 +1534,28 @@ export function createDownloads({
           j.state = j.resumeAfterPause && !j.manualHold ? 'queued' : 'paused';
           delete j.resumeAfterPause;
         });
-      if (job.state === 'cancelling') {
-        let reviewReason;
-        const pending = await withWorkFiles(layout, workId, () =>
-          cleanFileStages({
-            store,
-            layout,
-            workId,
-            jobId: id,
-            onReview(reason) {
-              reviewReason = reason;
-            }
-          })
-        );
-        change(id, (j) => {
-          j.state = 'cancelled';
-          j.cleanupPending = pending;
-          j.reason = pending
-            ? reviewReason ?? { code: 'CLEANUP_PENDING', message: '临时文件清理未完成，可再次取消重试。' }
-            : null;
-        });
-      }
+      if (job.state === 'cancelling') await cleanCancelledJob(workId, id, 'cancelling');
     }
+  }
+  async function cleanCancelledJob(workId, id, expectedState, guard) {
+    await withWorkFiles(layout, workId, async () => {
+      guard?.();
+      const job = getJob(db, id);
+      if (job?.workId !== workId || job.state !== expectedState) return;
+      if (expectedState === 'cancelled' && (!job.cleanupPending || removalOwnsFiles(db, workId))) return;
+      let reviewReason;
+      const pending = await cleanFileStages({
+        store, layout, workId, jobId: id, onReview(reason) { reviewReason = reason; }
+      });
+      store.withWrite(conn => {
+        const current = getJob(conn, id);
+        if (current?.state !== expectedState || current.workId !== workId) return;
+        current.state = 'cancelled';
+        current.cleanupPending = pending;
+        current.reason = pending ? reviewReason ?? { code: 'CLEANUP_PENDING', message: '临时文件清理未完成，请核对暂存目录。' } : null;
+        put(conn, current);
+      });
+    });
   }
   const nextCandidates = createDownloadScheduler(db);
   let wake;
@@ -1643,6 +1643,7 @@ export function createDownloads({
     sourceAuthorization: () => binding(db),
     readMediaDetail:(workId,auth,signal)=>source.readDownloadDetail({workId,...auth,signal}),
     archive,
+    retryCancelledCleanup: (workId, id, guard) => cleanCancelledJob(workId, id, 'cancelled', guard),
     control,
     preview: (conn, ids) => {
       const query=explicitIds(ids),report=previewQuery(conn,query);

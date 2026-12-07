@@ -120,6 +120,7 @@ function checkedSelection(db, s, owner, forRepair = false) {
         (s.all ? 'NOT ' : '') +
         membership +
         (forRepair ? ` AND (json_extract(result,'$.repairable')=1 OR
+          EXISTS (SELECT 1 FROM json_each(result,'$.issues') WHERE json_extract(value,'$.code') IN ('NAS_CLEANUP_PENDING','NAS_REGISTRATION_PENDING')) OR
           (json_extract(result,'$.fileStatus')='complete' AND EXISTS (
             SELECT 1 FROM json_each(result,'$.issues') WHERE json_extract(value,'$.code')='COVER_DISPLAY_FAILED'
           )))` : '') +
@@ -141,8 +142,11 @@ function jobIssues(db, id) {
   for (const job of rows) {
     const scope = downloadScope(job.id, id);
     if (!scope) continue;
-    const add = (code, stage) => issues.push({ ...issue(code, stage), jobId: job.id, scope });
-    if (job.cleanup) add('NAS_CLEANUP_PENDING', 'cleanup');
+    const add = (code, stage) => issues.push({ ...issue(code, stage), jobId: job.id, jobState: job.state, scope });
+    if (job.cleanup) issues.push({
+      ...issue('NAS_CLEANUP_PENDING', 'cleanup'), jobId: job.id, scope,
+      ...(job.state === 'cancelled' && { retryCleanup: true })
+    });
     if (job.state === 'finalization-pending') add('NAS_REGISTRATION_PENDING', 'registration');
     else if (
       ['failed', 'review', 'waiting-rate', 'waiting-auth'].includes(job.state) ||
@@ -166,11 +170,11 @@ async function files(downloads, id, signal) {
   const blocked = issues.some(
     (i) =>
       ['NAS_FILE_REVIEW', 'NAS_FILE_PATH', 'NAS_FILE_OPERATION', 'NAS_MEDIA_SET_REVIEW'].includes(i.code) ||
-      (i.code === 'NAS_CLEANUP_PENDING' &&
+      (i.code === 'NAS_CLEANUP_PENDING' && !i.retryCleanup &&
         !issues.some((j) => j.jobId === i.jobId && j.code === 'NAS_REGISTRATION_PENDING'))
   );
   const pending = issues.some((i) =>
-    ['NAS_FILE_MISSING', 'NAS_DOWNLOAD_FAILED', 'NAS_REGISTRATION_PENDING'].includes(i.code)
+    i.retryCleanup || ['NAS_FILE_MISSING', 'NAS_DOWNLOAD_FAILED', 'NAS_REGISTRATION_PENDING'].includes(i.code)
   );
   return {
     workId: id,
@@ -185,6 +189,7 @@ async function files(downloads, id, signal) {
 function repairScopes(workId, issues) {
   const scopes = new Map();
   for (const i of issues) {
+    if (i.code === 'NAS_CLEANUP_PENDING') continue;
     if (i.jobId) scopes.set(i.scope, { id: i.jobId, scope: i.scope, retry: true });
     else if (i.code === 'NAS_FILE_MISSING' && i.key && i.key !== 'metadata') {
       const scope = i.key === 'audio' ? 'audio' : i.key === 'cover-hd' ? 'cover-hd' : 'media';
@@ -451,7 +456,7 @@ export function createMaintenance({ library, downloads }) {
   }
   function retryRepair(db, { operationId, payload }, owner) {
     const ids = checkedSelection(db, payload.selection, owner, true);
-    if (!ids.length) throw failure(409, 'NO_REPAIR_WORK', '所选作品没有可自动补齐的文件或需要复查的封面显示记录。');
+    if (!ids.length) throw failure(409, 'NO_REPAIR_WORK', '所选作品没有需要复查或可自动处理的问题。');
     return addRun(db, operationId, 'repair', ids, owner.who.accountId);
   }
   function control(db, { payload }, owner) {
@@ -566,10 +571,18 @@ export function createMaintenance({ library, downloads }) {
             workId,
             sourceStatus: sourceState(recordedWork(downloads.store.db, workId)),
             fileStatus: pending ? 'failed' : 'complete',
-            repairable: false,
-            issues: pending ? [issue('NAS_REGISTRATION_PENDING', 'registration')] : []
+            repairable: pending,
+            issues: pending ? [
+              { ...issue('NAS_REGISTRATION_PENDING', 'registration'), scope: 'archive' },
+              ...jobIssues(downloads.store.db, workId).filter(i => i.stage === 'download')
+            ] : []
           };
         } else result = await withWorkFiles(downloads.layout, workId, () => files(downloads, workId, signal));
+        if (kind === 'repair' && result.issues.some(i => i.retryCleanup)) {
+          for (const i of result.issues.filter(i => i.retryCleanup))
+            await downloads.retryCancelledCleanup(workId, i.jobId, () => session.read(guard));
+          result = await withWorkFiles(downloads.layout, workId, () => files(downloads, workId, signal));
+        }
         if (kind === 'repair' && result.repairable) {
           operations = repairScopes(workId, result.issues);
           if (

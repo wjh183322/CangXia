@@ -249,6 +249,7 @@ export class ServerMedia {
           signal,
           range: request.headers.get('range'),
           head: request.method === 'HEAD',
+          reloadCover: url.searchParams.get('reloadCover') === '1',
           scope: audio ? 'audio' : match[2] === 'video' || match[2].startsWith('retained-video-') ? null : 'cover'
         }
       );
@@ -256,9 +257,9 @@ export class ServerMedia {
       return new Response(null, { status: e.status || 409 });
     }
   }
-  async response(item, { library, signal, range, head, scope }) {
+  async response(item, { library, signal, range, head, scope, reloadCover }) {
     const key = JSON.stringify([library, item.resourceId, item.version]);
-    const present = scope && this.cache.get(key);
+    const present = scope && !(scope === 'cover' && reloadCover) && this.cache.get(key);
     let state;
     const probe = async (cacheEntry) => {
       const response = await this.raw(item, { signal, head: true, guard: !cacheEntry });

@@ -419,6 +419,10 @@ test('pinned ranges, cache versions, foreign files, release, and selection expor
   assert.deepEqual(Buffer.from(await (await proto(image)).arrayBuffer()), png);
   const oldkey = JSON.stringify([c.grant.libraryId, image.resourceId, image.version]);
   assert.ok(m.cache.get(oldkey));
+  m.cache.db.prepare('UPDATE objects SET bytes=zeroblob(size) WHERE key=?').run(oldkey);
+  const reload = await m.protocol(new Request(mediaURL(c.grant.libraryId, image) + '?reloadCover=1'), c.epoch);
+  assert.deepEqual(Buffer.from(await reload.arrayBuffer()), png);
+  assert.deepEqual(Buffer.from(await (await proto(image)).arrayBuffer()), png);
   assert.equal((await proto(image, 'bytes=-3')).status, 206);
   f.library.write((db) =>
     db.prepare('UPDATE archive_assets SET revision=revision+1 WHERE id=?').run(image.resourceId)

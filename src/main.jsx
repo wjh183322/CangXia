@@ -119,7 +119,7 @@ function App() {
   const defectWasRunning=useRef(false);
   useEffect(()=>{if(defectWasRunning.current&&!data.defectRepair?.running)setCoverRefresh(v=>v+1);defectWasRunning.current=!!data.defectRepair?.running;},[data.defectRepair?.running]);
   const [checkId,setCheckId]=useState(null),[checkReturn,setCheckReturn]=useState(null),failedCovers=useRef(new Map());
-  function coverStatus(work, failed) {
+  function coverStatus(work, failed, force = false) {
     if (!serverCatalogue) {
       void api.reportCoverStatus?.(work.id, failed).catch(() => {});
       return;
@@ -128,16 +128,19 @@ function App() {
     const { resourceId, version } = work.mediaCover,
       key = JSON.stringify([resourceId, version]);
     const prior = failedCovers.current.get(work.id);
-    if (prior?.key === key && prior.failed === failed) return;
-    if (!failed && !work.coverFailed && !prior?.failed) return;
-    if (failed && !prior && work.coverFailureVersion === key) return;
+    if (!force) {
+      if (prior?.key === key && prior.failed === failed) return;
+      if (!failed && !work.coverFailed && !prior?.failed) return;
+      if (failed && !prior && work.coverFailureVersion === key) return;
+    }
     const entry = { key, failed };
-    entry.done = Promise.resolve(prior?.done)
-      .then(() => api.reportCoverStatus(work.id, failed, { resourceId, version }))
-      .catch(() => {
-        if (failedCovers.current.get(work.id) === entry) failedCovers.current.delete(work.id);
-      });
+    const reported = Promise.resolve(prior?.done)
+      .then(() => api.reportCoverStatus(work.id, failed, { resourceId, version }));
+    entry.done = reported.catch(() => {
+      if (failedCovers.current.get(work.id) === entry) failedCovers.current.delete(work.id);
+    });
     failedCovers.current.set(work.id, entry);
+    if (force) return reported;
   }
   async function openDefects(){if(serverCatalogue){setDetailId(null);setCheckId(null);setCheckReturn(null);setModal('serverChecks');return;}setDetailId(null);setModal('defects');setDefectReport(await api.defectOverview());}
   async function scanDefects(input){setDefectReport(await api.inspectDefects(input===undefined?{}:Array.isArray(input)?{ids:input}:{selection:input}));setData(await api.state());}
@@ -469,7 +472,7 @@ function App() {
     {modal==='scopedDelete'&&scopedRequest&&<ScopedDeleteDialog Modal={Modal} api={api} request={scopedRequest} storage={storage} onClose={()=>setModal(null)} onStarted={()=>void deletionStarted()}/>}
     {modal==='scopedProgress'&&data.scopedDeletion&&<DeletionProgress Modal={Modal} api={api} operation={data.scopedDeletion} onRefresh={()=>api.state().then(setData).catch(e=>setToast(e.message))} onClose={()=>setModal(null)}/>}
     {modal==='deletionPending'&&<DeletionPendingPanel Modal={Modal} api={api} storage={storage} progress={data.deletionResolution} revision={data.deletionRevision} onClose={()=>setModal(null)}/>}
-    {modal==='serverChecks'&&<Modal wide title="作品检查与补齐" className="defect-dialog" onClose={()=>act(async()=>{await refreshCatalogue();setModal(null);})}><ServerMaintenancePanel api={api} initialId={checkId} initialState={checkReturn?.run===checkId?checkReturn:null} onClose={()=>act(async()=>{await refreshCatalogue();setModal(null);})} onDetail={(id,returnTo)=>act(()=>openStoredDetail(id,{returnTo}))}/></Modal>}
+    {modal==='serverChecks'&&<Modal wide title="作品检查与补齐" className="defect-dialog" onClose={()=>act(async()=>{await refreshCatalogue();setModal(null);})}><ServerMaintenancePanel api={api} onCoverLoaded={work=>coverStatus(work,false,true)} initialId={checkId} initialState={checkReturn?.run===checkId?checkReturn:null} onClose={()=>act(async()=>{await refreshCatalogue();setModal(null);})} onDetail={(id,returnTo)=>act(()=>openStoredDetail(id,{returnTo}))}/></Modal>}
     {modal==='defects'&&<Modal wide title="作品检查与补齐" className="defect-dialog" description="按收藏顺序检查，只补齐缺失内容。" dismissible={!data.defectRepair?.running&&!pending} onClose={()=>setModal(null)}><DefectRepairPanel initialState={defectPanelState} onDetail={(id,returnTo)=>act(()=>openStoredDetail(id,{returnTo}))} report={defectReport} job={data.defectRepair} busy={pending} canWrite={!readOnly} getPage={api.defectPage} onVerify={input=>act(()=>verifySources(input))} onScan={input=>act(()=>scanDefects(input))} onStart={ids=>act(()=>startDefects(ids))} onStop={()=>api.stopDefectRepair().catch(e=>setToast(e.message))} onResume={()=>act(async()=>{await api.resumeDefectRepair();setData(await api.state());})} onOpenWork={id=>act(()=>api.openOriginal(id))} onExportDiagnostic={id=>act(()=>api.exportWorkDiagnostic(id))} onClose={()=>setModal(null)}/></Modal>}
     {modal==='repair'&&repairReport&&<Modal title="本地文件检查" description="后台检查已保存的作品，确认后才开始补齐。" dismissible={!(data.repairCheck?.running||repairReport.running||pending)} onClose={()=>setModal(null)}><RepairReport report={data.repairCheck?.running?{...data.repairCheck,items:[]}:repairReport} getPage={api.repairPage} busy={pending} onStop={()=>api.cancelRepairs().catch(e=>setToast(e.message))} onClose={()=>setModal(null)} onStart={()=>act(startRepair)}/></Modal>}
     {modal==='importBackup'&&importPreview&&<Modal title="导入已有资料" onClose={()=>{if(!pending)setModal('settings');}}><div className="modal-content"><p>将复制 {importPreview.works} 条有效作品记录和 {importPreview.files} 个现有文件（{size(importPreview.bytes)}）到备份版。</p><p>原版资料和登录凭据保留；备份版需要单独登录抖音。导入后可立即同步到 NAS。</p></div><footer className="modal-footer"><button className="button secondary" disabled={pending} onClick={()=>setModal('settings')}>取消</button><button className="button primary" disabled={pending} onClick={()=>act(async()=>{const r=await api.importExistingLibrary(importPreview.token);setData(await api.state());setModal('settings');setToast('已导入 '+r.works+' 条记录、'+r.files+' 个文件'+(r.errors.length?'，部分文件未复制，请检查':''));})}>{pending?'正在复制…':'复制导入'}</button></footer></Modal>}

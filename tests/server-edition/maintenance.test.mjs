@@ -601,6 +601,69 @@ test('maintenance retries the failed audio scope and preserves individual outcom
   const exported = await f.query('work-diagnostic', { workId: '77' });
   assert.deepEqual(exported.checks.find((r) => r.kind === 'repair').jobs, end.items[0].jobs);
 });
+test('repair retries cancelled staging cleanup, retains foreign files, and never restarts the download', async t => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let requests = 0;
+  const f = await fixture(t, { fetchAsset: async () => {
+    requests++;
+    entered.resolve();
+    await release.promise;
+    return new Response(null, { status: 503 });
+  } });
+  addAlbum(f);
+  await f.command('enqueue-download', { workIds: ['77'], selection: 'missing' });
+  const running = f.downloads.run();
+  await entered.promise;
+  const stage = f.downloads.store.fileCommits('77')[0];
+  const foreign = path.join(f.downloads.layout.staging, 'commits', stage.id, 'external.txt');
+  fs.writeFileSync(foreign, 'keep');
+  try {
+    await f.command('control-download', { action: 'cancel', ids: ['77'] });
+  } finally {
+    release.resolve();
+  }
+  await running;
+  const first = await f.result((await repairWork(f, '77')).id);
+  assert.ok(first.items[0].issues.some(i => i.code === 'NAS_CLEANUP_PENDING'));
+  assert.equal(fs.readFileSync(foreign, 'utf8'), 'keep');
+  fs.renameSync(foreign, path.join(f.downloads.layout.media, 'saved-external.txt'));
+  const second = await f.result((await repairWork(f, '77')).id);
+  assert.deepEqual(second.items[0].issues, []);
+  assert.equal(second.items[0].queued, false);
+  assert.equal(requests, 1);
+  assert.equal(f.library.read(db => db.prepare("SELECT state FROM download_jobs WHERE id='77'").get().state), 'cancelled');
+});
+
+test('one selected work retries failed media before completing its pending archive registration', async t => {
+  let failing = true;
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64');
+  const f = await fixture(t, { fetchAsset: async () => failing
+    ? new Response(null, { status: 503 })
+    : new Response(png, { headers: { 'Content-Type': 'image/png' } }) });
+  addAlbum(f);
+  f.library.write(db => db.exec("UPDATE works SET body=json_set(body,'$.remoteState','available') WHERE id='77'"));
+  await f.command('enqueue-download', { workIds: ['77'], selection: 'missing' });
+  await f.downloads.run();
+  f.library.write(db => db.exec("INSERT INTO archive_state(work_id,revision,error) VALUES('77',1,'pending') ON CONFLICT(work_id) DO UPDATE SET revision=revision+1,error='pending'"));
+  const scan = await f.result((await f.start('files', ['77'])).id);
+  assert.equal(scan.items[0].verified, 0);
+  assert.deepEqual(scan.items[0].issues.map(i => i.stage).sort(), ['download','registration']);
+  const history = await f.query('check-history');
+  const organized = await f.result((await f.command('start-check', { kind: 'reconcile', revision: history.revision })).id);
+  assert.deepEqual(organized.items[0].issues.map(i => i.stage).sort(), ['download','registration']);
+  failing = false;
+  const run = await f.command('retry-repair', { selection: { id:scan.id, version:scan.version, revision:scan.revision,
+    all:false, ids:['77'], stage:'registration' } });
+  await f.result(run.id);
+  await f.downloads.run();
+  const end = await f.result(run.id);
+  assert.equal(end.items[0].fileStatus, 'complete');
+  assert.equal(end.items[0].registration, 'complete');
+  assert.deepEqual(end.items[0].issues, []);
+  assert.ok(end.items[0].verified >= 2);
+  assert.equal((await f.query('check-history')).pendingArchive, 0);
+});
+
 test('selected registration-only repair reconciles metadata without admitting a download', async (t) => {
   let requests = 0;
   const f = await fixture(t, {

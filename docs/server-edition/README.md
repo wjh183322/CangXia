@@ -6,7 +6,7 @@
 
 [0.4.1 完整实施计划](../superpowers/plans/2026-11-26-full-server-edition.md)
 
-服务版从 `0.4.1` 开始，Windows 和 NAS 独立递增。发布某一端的功能或修复更新前，递增该端的版本号并同步其 lockfile。Windows 读取根目录 `package.json`；NAS 读取 `server/package.json`。两端都有更新时各自递增。构建运行编号用来追溯成品。协议版本单独维护。常规开发版本为 Windows `0.4.12`、NAS `0.4.12`。
+服务版从 `0.4.1` 开始，Windows 和 NAS 独立递增。发布某一端的功能或修复更新前，递增该端的版本号并同步其 lockfile。Windows 读取根目录 `package.json`；NAS 读取 `server/package.json`。两端都有更新时各自递增。构建运行编号用来追溯成品。协议版本单独维护。常规开发版本为 Windows `0.4.13`、NAS `0.4.12`。
 
 正式版日常部署使用 `ghcr.io/wjh183322/cangxia-server:latest`。这是目标发布地址，待通过发布验收后启用。NAS 稳定发布保留对应的编号标签；新装和常规更新在 Docker 项目中拉取最新版并重新部署，故障回退使用上次记录的镜像摘要及兼容的数据快照。
 

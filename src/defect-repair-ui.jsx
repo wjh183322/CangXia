@@ -68,7 +68,17 @@ const sourceStates = {
   unknown: '暂无法确认',
   unchecked: '尚未核验'
 };
-export function ServerMaintenancePanel({ api, initialId, initialState, onDetail, onClose }) {
+function maintenanceIssueText(issue, item) {
+  const state = item.jobs?.find(job => job.id === issue.jobId)?.state ?? issue.jobState;
+  if (state === 'waiting-auth') return '下载正在等待账号核验，请连接资料库绑定的抖音账号后重试。';
+  if (state === 'waiting-rate') return '下载遇到平台限流，请稍后重试。';
+  if (issue.retryCleanup) return '已取消任务的暂存仍待清理。可在此重试；请核对任何未登记的文件。';
+  if (issue.code === 'COVER_DISPLAY_FAILED') return '检查时客户端未能显示封面。';
+  if (item.repairable && issue.code === 'NAS_DOWNLOAD_FAILED') return '下载未完成，可在此重试。';
+  if (item.repairable && issue.code === 'NAS_REGISTRATION_PENDING') return '归档登记未完成，可在此继续。';
+  return issue.reason;
+}
+export function ServerMaintenancePanel({ api, initialId, initialState, onDetail, onClose, onCoverLoaded }) {
   const [id, setId] = useState(initialId),
     [historyPage, setHistoryPage] = useState(initialState?.historyPage ?? 1),
     [history, setHistory] = useState(null);
@@ -82,6 +92,23 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
     [refresh, setRefresh] = useState(0);
   const [marked, setMarked] = useState(initialState?.marked ?? { key: '', ids: [], all: false });
   const latest = useRef(0);
+  const [coverResult, setCoverResult] = useState(null);
+  async function reloadCover(workId) {
+    setCoverResult(null);
+    const work = await api.workDetail(workId);
+    if (!work?.serverCoverURL || !work.mediaCover) throw Error('当前作品没有可加载的封面。');
+    const image = new Image();
+    const url = new URL(work.serverCoverURL);
+    url.searchParams.set('reloadCover', '1');
+    image.src = url.href;
+    try {
+      await image.decode();
+    } catch {
+      throw Error('当前封面仍无法显示，可导出这件作品的诊断。');
+    }
+    await onCoverLoaded(work);
+    setCoverResult({ run: report.id, workId });
+  }
   useEffect(() => {
     let live = true,
       timer;
@@ -397,9 +424,29 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
                             i.scope
                           ] + ' · '}
                         {i.key && i.key + ' · '}
-                        {i.reason}
+                        {maintenanceIssueText(i, item)}
                       </p>
                     ))}
+                    {(item.repairable || item.issues.some(i => i.stage === 'cleanup' || (report.kind === 'reconcile' && i.stage === 'registration'))) && (
+                      <button className="text-button" disabled={busy || running}
+                        onClick={() => act(() => api.startDefectRepair({ ...selection, all: false, ids: [item.workId] }))}>
+                        {item.issues.some(i => i.stage === 'registration') && item.issues.some(i => i.stage === 'download')
+                          ? '重试下载并登记' : '复查并处理此作品'}
+                      </button>
+                    )}
+                    {item.issues.some(i => i.stage === 'source') && (
+                      <button className="text-button" disabled={busy || running}
+                        onClick={() => act(() => api.verifySources({ ...selection, all: false, ids: [item.workId] }))}>
+                        核验此作品来源
+                      </button>
+                    )}
+                    {item.issues.some(i => i.code === 'COVER_DISPLAY_FAILED') && (
+                      <button className="text-button" disabled={busy || running}
+                        onClick={() => act(() => reloadCover(item.workId), false)}>重新加载封面</button>
+                    )}
+                    {coverResult?.run === report.id && coverResult.workId === item.workId && (
+                      <p role="status">封面已重新加载，当前失败登记已清除。</p>
+                    )}
                   </div>
                   <button
                     className="text-button"
@@ -462,7 +509,7 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
               disabled={busy || !count}
               onClick={() => act(() => api.startDefectRepair(selection))}
             >
-              复查并补齐所选缺失文件
+              复查并处理所选文件
             </button>
           </>
         )}
