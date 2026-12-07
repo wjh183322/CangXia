@@ -90,7 +90,7 @@ function matches(input = {}) {
   }
   return { where: sql.length ? ' AND ' + sql.join(' AND ') : '', args };
 }
-function checkedSelection(db, s, owner, repairOnly = false) {
+function checkedSelection(db, s, owner, forRepair = false) {
   if (
     !s ||
     !Array.isArray(s.ids) ||
@@ -119,7 +119,10 @@ function checkedSelection(db, s, owner, repairOnly = false) {
         ' AND ' +
         (s.all ? 'NOT ' : '') +
         membership +
-        (repairOnly ? " AND json_extract(result,'$.repairable')=1" : '') +
+        (forRepair ? ` AND (json_extract(result,'$.repairable')=1 OR
+          (json_extract(result,'$.fileStatus')='complete' AND EXISTS (
+            SELECT 1 FROM json_each(result,'$.issues') WHERE json_extract(value,'$.code')='COVER_DISPLAY_FAILED'
+          )))` : '') +
         ' ORDER BY ordinal'
     )
     .all(run.id, ...args, json)
@@ -448,7 +451,7 @@ export function createMaintenance({ library, downloads }) {
   }
   function retryRepair(db, { operationId, payload }, owner) {
     const ids = checkedSelection(db, payload.selection, owner, true);
-    if (!ids.length) throw invalid();
+    if (!ids.length) throw failure(409, 'NO_REPAIR_WORK', '所选作品没有可自动补齐的文件或需要复查的封面显示记录。');
     return addRun(db, operationId, 'repair', ids, owner.who.accountId);
   }
   function control(db, { payload }, owner) {

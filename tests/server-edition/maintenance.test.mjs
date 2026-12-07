@@ -200,6 +200,31 @@ test('temporary source failure preserves reliable state, confirmed unavailabilit
   assert.equal(fs.readFileSync(f.file, 'utf8'), 'test');
   assert.equal((await f.query('list-works', { source: 'total' })).total, 2);
 });
+test('repair rechecks cover display reports without downloading healthy files or clearing the display failure', async t => {
+  const f = await fixture(t);
+  const healthy = await f.result((await f.start('files', ['11'])).id);
+  await assert.rejects(f.command('retry-repair', { selection: {
+    id: healthy.id, version: healthy.version, revision: healthy.revision, ids: ['11'], all: false
+  } }), { code: 'NO_REPAIR_WORK' });
+  f.library.write(db => db.exec("INSERT INTO maintenance_cover_failures(work_id) VALUES ('11'),('12')"));
+  const scan = await f.result((await f.start('files', ['11', '12'])).id);
+  assert.ok(scan.items.every(item => item.fileStatus === 'complete' && !item.repairable));
+  const selection = { id: scan.id, version: scan.version, revision: scan.revision, stage: 'cover' };
+  for (const [ids, all, expected] of [[['11', '12'], false, ['11', '12']], [[], true, ['11', '12']], [['12'], true, ['11']]]) {
+    const receipt = await f.command('retry-repair', { selection: { ...selection, ids, all } });
+    const result = await f.result(receipt.id);
+    assert.deepEqual(result.items.map(item => item.workId), expected);
+    assert.equal(result.items[0].verified, 1);
+    assert.ok(result.items.every(item => item.fileStatus === 'complete' && !item.queued));
+  }
+  assert.equal((await f.query('check-history')).problems.cover, 2);
+  assert.equal((await f.query('download-page', { page: 1, tab: 'all' })).total, 0);
+  fs.renameSync(f.file, f.file + '.saved');
+  const retry = await f.result((await f.command('retry-repair', { selection: { ...selection, ids: ['11'], all: false } })).id);
+  assert.ok(retry.items[0].issues.some(item => item.code === 'NAS_FILE_MISSING'));
+  assert.equal(retry.items[0].jobs[0].scope, 'media');
+});
+
 test('repair confirmation uses the exact checked page and checks the disk once more before enqueue', async (t) => {
   const f = await fixture(t);
   fs.renameSync(f.file, f.file + '.saved');
