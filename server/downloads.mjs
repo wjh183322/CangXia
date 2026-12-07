@@ -971,7 +971,11 @@ export function createDownloads({
     fetchSourceMedia(url, options, () => requireWriter(job, options.signal));
   async function refresh(job, signal) {
     requireWriter(job, signal);
-    const observed = await source.readDownloadDetail({ workId: job.workId, ...job.auth, signal });
+    const work = store.work(job.workId);
+    if (!work) throw needsReview();
+    const observed = await source.readDownloadDetail({
+      workId: job.workId, ...job.auth, signal, verifyPage: work.type === 'images' ? 'note' : 'video'
+    });
     requireWriter(job, signal);
     if (observed?.id !== job.workId) throw needsReview();
     if (observed.remoteState === 'unavailable') {
@@ -1391,6 +1395,19 @@ export function createDownloads({
       });
       await withWorkFiles(layout, '\0hd-matching', () => repairCover(job, home, signal));
       for (const item of job.expected) saveProgress(job.id, item);
+    }
+    // A later collection read can supply the cover missing from a saved queue entry.
+    if (!job.hdInputs && !job.finalizationPending && job.candidates.cover?.length === 0) {
+      const work = store.work(workId);
+      if (work?.coverUrls?.length || work?.coverVariants?.length) {
+        try {
+          const cover = refreshCandidates(job, work).cover;
+          if (cover?.length) job = change(job.id, current => { current.candidates.cover = cover; });
+        } catch (error) {
+          if (error.code !== 'NAS_MEDIA_SET_REVIEW') throw error;
+          // Incompatible stored observations still require the exact work's fresh detail.
+        }
+      }
     }
     for (const target of job.hdInputs || job.finalizationPending ? [] : job.expected) {
       requireWriter(job, signal);

@@ -513,6 +513,32 @@ test('late callbacks respect cancellation, including retained unknown stage file
   await f.d.run();
   assert.equal(f.job('41').cleanupPending, false);
 });
+test('an unreachable video is retired on a work-bound official page verdict, not on the media HTTP error alone', async t => {
+  const id = '7714509006753302248';
+  const work = { id, name:'样本', type:'video', author:{nickname:'作者'},
+    videoUrls:['https://v3.douyinvod.com/video'], coverUrls:['https://p3.douyinpic.com/cover'] };
+  let unavailable = false, checks = 0;
+  const f = model(t, [work], {
+    source: { account:()=>({uid:'42'}), readDownloadDetail:async args => {
+      checks++;
+      assert.equal(args.verifyPage,'video');
+      assert.equal(args.workId,id);
+      if (!unavailable) throw Object.assign(Error('暂无法核验'),{code:'SOURCE_TIMEOUT'});
+      return {id, statusOnly:true, remoteState:'unavailable', sourceStatus:{state:'unavailable',reason:'权限限制或已删除'}};
+    }},
+    fetchAsset:async()=>new Response(null,{status:403})
+  });
+  f.enqueue([id]);
+  await f.d.run();
+  assert.notEqual(f.job(id).state,'unavailable');
+  unavailable = true;
+  f.control({action:'retry',jobId:id});
+  await f.d.run();
+  assert.equal(checks,2);
+  assert.equal(f.job(id).state,'unavailable');
+  assert.equal(f.d.store.work(id).remoteState,'unavailable');
+});
+
 test('bound detail refresh is limited to the queued work; changed NAS authentication waits for the operator', async (t) => {
   const work = album('60', 1);
   work.mediaQuality = { identities: { imageCount: 1, images: ['known-id'] } };
@@ -525,6 +551,7 @@ test('bound detail refresh is limited to the queued work; changed NAS authentica
         details++;
         assert.equal(args.uid, '42');
         assert.equal(args.workId, '60');
+        assert.equal(args.verifyPage, 'note');
         return { ...work, images: [{ index: 0, urls: ['https://p3.douyinpic.com/refreshed'] }] };
       }
     },

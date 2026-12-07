@@ -423,7 +423,7 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
                           { audio: '配乐', 'cover-hd': '高清封面', media: '作品媒体', archive: '归档登记' }[
                             i.scope
                           ] + ' · '}
-                        {i.key && i.key + ' · '}
+                        {i.key && ({ cover: '作品封面', 'cover-hd': '高清封面', video: '视频', metadata: '作品信息 JSON' }[i.key] ?? i.key) + ' · '}
                         {maintenanceIssueText(i, item)}
                       </p>
                     ))}

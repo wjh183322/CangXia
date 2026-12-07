@@ -56,7 +56,7 @@ export async function inspectInventory({ store, layout, work, signal, wantedReso
     try {
       for (const target of wantedResources(work, false))
         if (target.candidates.length && !rows.some((r) => r.key === target.key))
-          issues.push(issue('NAS_FILE_MISSING', 'files', knownKey(target.key)));
+          issues.push({ ...issue('NAS_FILE_MISSING', 'files', knownKey(target.key)), reason: '此项尚未登记为已保存，可重新核对并补齐。' });
     } catch {
       issues.push(issue('NAS_MEDIA_SET_REVIEW', 'registration'));
     }

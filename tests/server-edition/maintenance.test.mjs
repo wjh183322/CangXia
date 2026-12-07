@@ -648,6 +648,37 @@ test('repair retries cancelled staging cleanup, retains foreign files, and never
   assert.equal(f.library.read(db => db.prepare("SELECT state FROM download_jobs WHERE id='77'").get().state), 'cancelled');
 });
 
+test('a failed media task uses a newly discovered missing cover and keeps the verified video', async t => {
+  const video = fs.readFileSync(new URL('./fixtures/media-preview.mp4', import.meta.url));
+  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==','base64');
+  const requests = [];
+  const f = await fixture(t, { fetchAsset: async url => {
+    requests.push(url);
+    const isVideo = url.endsWith('/video');
+    return new Response(isVideo ? video : image, {headers:{'Content-Type':isVideo ? 'video/mp4':'image/png'}});
+  } });
+  const id = '77', videoURL = 'https://v3.douyinvod.com/video', coverURL = 'https://p3.douyinpic.com/cover';
+  f.library.write(db => db.prepare('INSERT INTO works VALUES(?,?,?)').run(id, '样本',
+    JSON.stringify({id,name:'样本',type:'video',remoteState:'available',videoUrls:[videoURL],coverUrls:[]})));
+  await f.command('enqueue-download',{workIds:[id],selection:'missing'});
+  await f.downloads.run();
+  const file = key => path.join(f.downloads.layout.media, f.downloads.store.resources(id).find(r => r.key === key).relative_path);
+  const before = fs.statSync(file('video'),{bigint:true});
+  f.library.write(db => db.prepare("UPDATE works SET body=json_set(body,'$.coverUrls',json(?)) WHERE id=?").run(JSON.stringify([coverURL]),id));
+  const scan = await f.result((await f.start('files',[id])).id);
+  assert.equal(scan.items[0].verified, 1);
+  assert.ok(scan.items[0].issues.some(i => i.stage === 'download'));
+  assert.ok(scan.items[0].issues.some(i => i.code === 'NAS_FILE_MISSING' && i.key === 'cover'));
+  const repair = await f.command('retry-repair',{selection:{id:scan.id,version:scan.version,revision:scan.revision,stage:'files',ids:[id],all:false}});
+  await f.result(repair.id);
+  await f.downloads.run();
+  const end = await f.result(repair.id);
+  assert.equal(end.items[0].fileStatus,'complete');
+  assert.deepEqual(end.items[0].issues,[]);
+  assert.deepEqual(requests,[videoURL,coverURL]);
+  assert.deepEqual(fs.readFileSync(file('cover')),image);
+  assert.equal(fs.statSync(file('video'),{bigint:true}).ino,before.ino);
+});
 test('one selected work retries failed media before completing its pending archive registration', async t => {
   let failing = true;
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64');
