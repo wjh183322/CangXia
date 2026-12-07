@@ -511,7 +511,7 @@ export function createMaintenance({ library, downloads }) {
         if (!row) break;
         const workId = row.work_id;
         let result,
-          sourceUpdate,
+          sourceUpdate, sourceReason,
           auth,
           priorSource,
           operations = [];
@@ -519,7 +519,8 @@ export function createMaintenance({ library, downloads }) {
           priorSource = session.read((db) => sourceStamp(db, workId));
           try {
             auth = downloads.sourceAuthorization();
-            const observed = await downloads.readMediaDetail(workId, auth, signal);
+            const type = recordedWork(downloads.store.db, workId)?.type;
+            const observed = await downloads.readMediaDetail(workId, auth, signal, type === 'images' ? 'note' : 'video');
             if (observed?.id !== workId) throw invalid();
             const state = sourceState(observed);
             result = {
@@ -532,7 +533,17 @@ export function createMaintenance({ library, downloads }) {
                   ? []
                   : [issue(state === 'unavailable' ? 'SOURCE_UNAVAILABLE' : 'SOURCE_UNKNOWN', 'source')]
             };
-            if (['available', 'unavailable'].includes(state)) sourceUpdate = state;
+            if (['available', 'unavailable'].includes(state)) {
+              sourceUpdate = state;
+              if (state === 'unavailable') {
+                const reason = observed.sourceStatus?.reason ?? '';
+                if (reason.startsWith('权限限制或已删除')) sourceReason = '抖音提示作品权限受限或已被删除，当前无法观看。';
+                else if (reason.startsWith('隐私限制')) sourceReason = '受作品隐私设置限制，当前账号无法查看。';
+                else if (/^平台(?:明确提示作品(?:已下架|不存在|已删除)|返回明确的作品删除标记)$/.test(reason)) sourceReason = reason;
+                else sourceReason = '抖音已确认当前无法访问此作品。';
+                result.issues[0].reason = sourceReason;
+              }
+            }
           } catch (e) {
             signal.throwIfAborted();
             if (e.code === 'SOURCE_RATE_LIMITED') {
@@ -634,11 +645,18 @@ export function createMaintenance({ library, downloads }) {
               current.uid !== auth.uid
             )
               throw stale();
-            const record = { state: sourceUpdate, method: 'platform', checkedAt: new Date().toISOString() };
+            const record = { state: sourceUpdate, method: 'platform', checkedAt: new Date().toISOString(), ...(sourceReason && { reason: sourceReason }) };
             db.prepare(
               "UPDATE works SET body=json_set(body,'$.remoteState',?,'$.sourceStatus',json(?)) WHERE id=?"
             ).run(sourceUpdate, JSON.stringify(record), workId);
             if (sourceUpdate === 'unavailable') downloads.fenceUnavailable(db, workId);
+          }
+          if (kind === 'source' && result.sourceStatus === 'unknown' && sourceStamp(db, workId) === priorSource) {
+            const work = recordedWork(db, workId);
+            if (work && ![work.remoteState, work.sourceStatus?.state].some(state => ['available','unavailable'].includes(state))) {
+              const attempt = { state: 'unknown', method: 'platform', checkedAt: new Date().toISOString(), reason: result.issues[0]?.reason };
+              db.prepare("UPDATE works SET body=json_set(body,'$.remoteState','unknown','$.sourceStatus',json(?)) WHERE id=?").run(JSON.stringify(attempt), workId);
+            }
           }
           if (kind === 'repair') {
             result.queued = false;

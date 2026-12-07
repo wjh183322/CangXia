@@ -375,7 +375,7 @@ export function createSourceBrowser({ library, root, openProvider = openOfficial
         parseSourcePage({ ...raw, source, inputCursor: cursor })
       );
     },
-    async readDownloadDetail({workId,uid,sessionKey,authEpoch,signal}) {
+    async readDownloadDetail({workId,uid,sessionKey,authEpoch,signal,verifyPage}) {
       if(!decimal(workId))throw stale();
       return serial(async()=>{
         const check=()=>library.read(db=>{
@@ -397,10 +397,12 @@ export function createSourceBrowser({ library, root, openProvider = openOfficial
             check();
           };
           await verify();
-          const raw=await provider.read(apiRequest('/aweme/v1/web/aweme/detail/',{params:{aweme_id:workId}}),signal);
+          const raw=verifyPage ? await provider.readWorkPage(workId,verifyPage,signal)
+            : await provider.read(apiRequest('/aweme/v1/web/aweme/detail/',{params:{aweme_id:workId}}),signal);
           const issue=inspectSourceResponse(raw);
           if(issue.code==='SOURCE_RATE_LIMITED')pause(issue.retryAfter);
           if(issue.code)throw new SourceError(issue.code,'请在 Windows 核对来源账号后重试。');
+          if (verifyPage && raw.status !== 200) throw new SourceError('SOURCE_UPSTREAM_UNAVAILABLE', '抖音作品详情暂时不可用。');
           await verify();
           return parseSourceDetail({...raw,workId,observedAt:new Date().toISOString()});
         } finally {await provider.close();}

@@ -370,6 +370,46 @@ test('saved-account startup handles one early self-page reload before checking t
   assert.equal(documents,2);
 });
 
+test('manual work verification reads only the official page response for the exact work, then restores the account page', async t => {
+  const { createRequire } = await import('node:module');
+  const { chromium } = createRequire(new URL('../../server/package.json',import.meta.url))('playwright-core');
+  const { openOfficialProvider } = await import('../../server/source-provider.mjs');
+  const { parseSourceDetail } = await import('../../server/source-parser.mjs');
+  const engine = await chromium.launch({ headless:true, chromiumSandbox:process.platform === 'linux' });
+  t.after(() => engine.close());
+  const context = await engine.newContext(), signal = new AbortController().signal;
+  const id = '7714355968020273023', endpoint = '/aweme/v1/web/aweme/detail/';
+  let status = 200, available = false;
+  const calls = [];
+  await context.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/user/self') return route.fulfill({contentType:'text/html',body:'<body>account</body>'});
+    if (url.pathname === '/video/' + id || url.pathname === '/note/' + id)
+      return route.fulfill({contentType:'text/html',body:`<script>
+        fetch('${endpoint}?aweme_id=123').catch(()=>{});
+        fetch('${endpoint}?aweme_id=${id}&aweme_id=123').catch(()=>{});
+        fetch('${endpoint}?aweme_id=${id}&request_source=300');
+        </script>`});
+    calls.push(url.pathname + url.search);
+    return route.fulfill({status,json:available
+      ? {status_code:0,aweme_detail:{aweme_id:id,video:{play_addr:{url_list:['https://www.douyin.com/video-fixture.mp4']}}}}
+      : {status_code:0,aweme_detail:null,filter_detail:{aweme_id:id,filter_reason:'status_self_see',
+        notice:'抱歉，作品不见了',detail_msg:'因作品权限或已被删除，无法观看，去看看其他作品吧'}}});
+  });
+  const provider = await openOfficialProvider(null,signal,{createContext:async()=>context});
+  t.after(() => provider.close());
+  const read = async kind => parseSourceDetail({...await provider.readWorkPage(id,kind,signal),workId:id,observedAt:'2026-12-07T12:00:00Z'});
+  const gone = await read('video');
+  assert.equal(gone.remoteState,'unavailable');
+  assert.match(gone.sourceStatus.reason,/权限限制或已删除/);
+  assert.equal(context.pages()[0].url(),'https://www.douyin.com/user/self');
+  available = true;
+  assert.equal((await read('note')).remoteState,'available');
+  assert.deepEqual(calls, Array(2).fill(endpoint+'?aweme_id='+id+'&request_source=300'));
+  status = 403;
+  await assert.rejects(read('video'),{code:'SOURCE_AUTH'});
+});
+
 test('official self lookup distinguishes temporary upstream failures from expired, refused and limited credentials', async t => {
   const {createRequire} = await import('node:module');
   const {chromium} = createRequire(new URL('../../server/package.json', import.meta.url))('playwright-core');
@@ -967,6 +1007,28 @@ test('post-write rejection retains prior committed profile and leaves first fail
   assert.equal(provider.lastSaved.fixture, 'first');
 });
 
+test('a status check uses the bound account before and after the official work page while downloads keep their existing detail path', async t => {
+  const { source, provider, library, session } = setup(t);
+  const { uid } = await source.verifyAccount(session);
+  const auth = library.read(db => db.prepare('SELECT session_key sessionKey,auth_epoch authEpoch FROM download_auth,download_options').get());
+  const workId = '7714355968020273023', args = {workId, uid, ...auth, signal:session.signal};
+  const gone = {status_code:0,aweme_detail:null,filter_detail:{aweme_id:workId,filter_reason:'status_self_see',
+    detail_msg:'因作品权限或已被删除，无法观看，去看看其他作品吧',notice:'抱歉，作品不见了'}};
+  let changeUid = false;
+  provider.readWorkPage = async (id,kind) => {
+    assert.equal(id,workId);
+    assert.equal(kind,'video');
+    if(changeUid) provider.uid = '123';
+    return { status:200, text:JSON.stringify(gone) };
+  };
+  assert.equal((await source.readDownloadDetail({...args,verifyPage:'video'})).remoteState,'unavailable');
+  assert.equal(provider.reads.length,0);
+  provider.page = gone;
+  assert.equal((await source.readDownloadDetail(args)).remoteState,'unavailable');
+  assert.equal(provider.reads.length,1);
+  changeUid = true;
+  await assert.rejects(source.readDownloadDetail({...args,verifyPage:'video'}),{code:'ACCOUNT_MISMATCH'});
+});
 test('typed exact work lookup recognizes explicit gone business messages while HTTP failures and ambiguity retain work', async (t) => {
   const { source, provider, session } = setup(t);
   const { authEpoch } = await source.verifyAccount(session);

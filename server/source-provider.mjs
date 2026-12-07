@@ -11,6 +11,7 @@ import { inspectSourceResponse } from './source-parser.mjs';
 
 const origin = 'https://www.douyin.com',
   home = origin + '/user/self';
+const detailRoute = '/aweme/v1/web/aweme/detail/';
 const selfRoute = '/aweme/v1/web/user/profile/self/';
 const storageHelper =
   /^\/obj\/uc-assets\/zt\/@byted\/x-storage-web\/(4\.0\.5|4\.0\.7|4\.0\.8)\/dist\/latest\/index\.html$/;
@@ -46,6 +47,15 @@ const unsupported = () => new SourceError('MANUAL_UNAVAILABLE', '当前验证控
 // browser request unchanged. All other routes retain exact URL matching.
 const pageTransportFields = new Set([
   'verifyFp', 'fp', 'a_bogus', 'uifid', 'timestamp', 'x-secsdk-web-signature'
+]);
+// Observed on the official work page. Only the page supplies these descriptive fields.
+const workDetailFields = new Set([
+  ...pageTransportFields,
+  'aweme_id','device_platform','aid','channel','request_source','origin_type','update_version_code',
+  'pc_client_type','pc_libra_divert','support_h265','support_dash','cpu_core_num','version_code',
+  'version_name','cookie_enabled','screen_width','screen_height','browser_language','browser_platform',
+  'browser_name','browser_version','browser_online','engine_name','engine_version','os_name','os_version',
+  'device_memory','platform','downlink','effective_type','round_trip_time','webid'
 ]);
 const decoratedReads = new Map([
   ['/aweme/v1/web/collects/list/', '读取收藏夹目录'],
@@ -203,7 +213,8 @@ export async function openOfficialProvider(
       manualPanel,
       login,
       attempt,
-      pendingRead;
+      pendingRead,
+      workPage;
     const confirmationRequests = new WeakMap();
     let startup = !forLogin,
       clicked = false;
@@ -224,6 +235,12 @@ export async function openOfficialProvider(
     }
     const expired = () => new SourceError('SOURCE_TIMEOUT', '抖音登录页面加载超时，请刷新。');
     function authorizeNavigation(req) {
+      if (workPage) {
+        if (req.url() !== workPage.url || req.method() !== 'GET' || req.redirectedFrom() || workPage.request ||
+            workPage.visits >= 2 || (workPage.visits && page.url() !== workPage.url)) return false;
+        workPage.visits++;
+        return true;
+      }
       const exact = req.url() === home && req.method() === 'GET' && !req.redirectedFrom();
       if (startup) {
         startup = false;
@@ -324,8 +341,8 @@ export async function openOfficialProvider(
       const { requestId } = ev;
       let allow = true;
       const redirect = [301, 302, 303, 307, 308].includes(ev.responseStatusCode);
-      if (redirect && ev.frameId !== mainFrameId) allow = false;
-      if (redirect && ev.frameId === mainFrameId) {
+      if (redirect && (ev.resourceType !== 'Document' || ev.frameId !== mainFrameId)) allow = false;
+      if (redirect && ev.resourceType === 'Document' && ev.frameId === mainFrameId) {
         const nav = navigation();
         try {
           const locations = (ev.responseHeaders || []).filter((h) => h.name.toLowerCase() === 'location');
@@ -357,7 +374,10 @@ export async function openOfficialProvider(
       }
     });
     await protocol.send('Fetch.enable', {
-      patterns: [{ resourceType: 'Document', requestStage: 'Response' }]
+      patterns: [
+        { resourceType: 'Document', requestStage: 'Response' },
+        ...['XHR','Fetch'].map(resourceType => ({ resourceType, urlPattern: origin + detailRoute + '*', requestStage: 'Response' }))
+      ]
     });
     function live() {
       signal.throwIfAborted();
@@ -372,6 +392,15 @@ export async function openOfficialProvider(
       return qr?.png ? { png: qr.png, hash: createHash('sha256').update(qr.png).digest('hex') } : null;
     }
     async function authorize(request, url, method) {
+      if (workPage) {
+        if (workPage.request || page.url() !== workPage.url || method !== 'GET' || request.postData() !== null ||
+            url.pathname !== detailRoute || url.href.length > 8192 || url.searchParams.getAll('aweme_id').length !== 1 ||
+            url.searchParams.get('aweme_id') !== workPage.id) return false;
+        const keys = [...url.searchParams.keys()];
+        if (new Set(keys).size !== keys.length || keys.some(key => !workDetailFields.has(key))) return false;
+        workPage.request = request;
+        return true;
+      }
       if (!url.pathname.startsWith('/passport/')) {
         if (!pendingRead) return false;
         const difference = pendingRead.method !== method ? '请求方法不同'
@@ -581,6 +610,48 @@ export async function openOfficialProvider(
         stop.removeEventListener('abort', cancel);
       }
     }
+    async function readWorkPage(id, kind, stop) {
+      if (forLogin || login || workPage || pendingRead || typeof id !== 'string' || !/^\d{1,40}$/.test(id) || !['video', 'note'].includes(kind)) throw sourceFailure();
+      const view = { id, visits: 0, url: origin + '/' + kind + '/' + id };
+      const deadline = AbortSignal.any([signal, stop, AbortSignal.timeout(20000)]);
+      const timed = () => new SourceError('SOURCE_TIMEOUT', '等待抖音原作品页面确认状态超时。');
+      workPage = view;
+      try {
+        // The page can start its own detail request before navigation completes.
+        const reply = page.waitForResponse(r => !!view.request && r.request() === view.request, { timeout: 18000 })
+          .then(response => ({ response }), error => ({ error }));
+        const doc = await abortable(page.goto(view.url, { waitUntil: 'commit', timeout: 16000 }), deadline);
+        if (!doc || doc.url() !== view.url) throw sourceFailure();
+        if (doc.status() !== 200) return { status: doc.status(), text: '', retryAfter: Number(doc.headers()['retry-after']) || undefined };
+        const { response, error } = await abortable(reply, deadline);
+        if (error) throw error;
+        if (page.url() !== view.url || response.request().redirectedFrom()) throw sourceFailure();
+        const status = response.status(), headers = response.headers();
+        const retryAfter = Number(headers['retry-after']) || undefined;
+        if (status !== 200) return { status, text: '', retryAfter };
+        if (!/^application\/json\b/i.test(headers['content-type'] || '') ||
+            Number(headers['content-length']) > 8 * 1024 * 1024)
+          throw new SourceError('SOURCE_PAGE_INVALID', '原作品页未返回有效的作品详情。');
+        const bytes = await abortable(response.body(), deadline);
+        if (bytes.length > 8 * 1024 * 1024 || page.url() !== view.url) throw sourceFailure();
+        workPage = null;
+        startup = true;
+        openingSavedPage = !!saved;
+        try {
+          await abortable(page.goto(home, { waitUntil: 'domcontentloaded', timeout: 15000 }), deadline);
+        } finally {
+          openingSavedPage = false;
+          reloadableDocument = null;
+        }
+        return { status, text: bytes.toString('utf8'), retryAfter };
+      } catch (error) {
+        stop.throwIfAborted();
+        if (deadline.aborted || error.name === 'TimeoutError') throw timed();
+        throw error;
+      } finally {
+        workPage = null;
+      }
+    }
     async function sessionKey(includeUid = true) {
       const cookies = (await context.cookies(origin)).filter(
         c => (['sessionid', 'sessionid_ss'].includes(c.name) || (includeUid && c.name === 'uid_tt')) && c.value
@@ -615,6 +686,7 @@ export async function openOfficialProvider(
     }
     return {
       read,
+      readWorkPage,
       sessionKey: () => fixed(sessionKey),
       async self(stop) {
         const raw = await read(apiRequest(selfRoute), stop);

@@ -200,6 +200,20 @@ test('temporary source failure preserves reliable state, confirmed unavailabilit
   assert.equal(fs.readFileSync(f.file, 'utf8'), 'test');
   assert.equal((await f.query('list-works', { source: 'total' })).total, 2);
 });
+test('checking one original records a first inconclusive attempt and persists the confirmed work-specific reason', async t => {
+  const f = await fixture(t);
+  f.library.write(db => db.exec("UPDATE works SET body=json_remove(body,'$.remoteState','$.sourceStatus') WHERE id='11'"));
+  f.observed.set('11', Object.assign(Error(),{code:'SOURCE_AUTH'}));
+  await f.result((await f.start('source',['11'])).id);
+  assert.equal((await f.query('work-detail',{id:'11'})).sourceStatus.state, 'unknown');
+  f.observed.set('11', () => ({id:'11',remoteState:'unavailable',sourceStatus:{
+    state:'unavailable',reason:'权限限制或已删除，当前无法观看。平台提示：因作品权限或已被删除，无法观看'
+  }}));
+  const checked = await f.result((await f.start('source',['11'])).id);
+  assert.match(checked.items[0].issues[0].reason,/权限受限或已被删除/);
+  assert.match((await f.query('work-detail',{id:'11'})).sourceStatus.reason,/权限受限或已被删除/);
+  assert.equal(fs.readFileSync(f.file,'utf8'),'test');
+});
 test('repair rechecks cover display reports without downloading healthy files or clearing the display failure', async t => {
   const f = await fixture(t);
   const healthy = await f.result((await f.start('files', ['11'])).id);

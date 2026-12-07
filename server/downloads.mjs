@@ -1641,7 +1641,7 @@ export function createDownloads({
     fenceUnavailable,stopUnavailable,
     fetchSourceMedia,
     sourceAuthorization: () => binding(db),
-    readMediaDetail:(workId,auth,signal)=>source.readDownloadDetail({workId,...auth,signal}),
+    readMediaDetail:(workId,auth,signal,verifyPage)=>source.readDownloadDetail({workId,...auth,signal,verifyPage}),
     archive,
     retryCancelledCleanup: (workId, id, guard) => cleanCancelledJob(workId, id, 'cancelled', guard),
     control,
