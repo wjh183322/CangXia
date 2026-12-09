@@ -28,9 +28,9 @@ function fixture(t,count=65){
   async function openProvider(saved){
     return {async self(){return {uid:provider.uid,nickname:'fixture'};},async sessionKey(){return provider.key;},
       async storage(){return {cookies:[],origins:[],fixture:'persisted'};},endLogin(){},async close(){},
-      async read(request){
+      async readWorkPage(id,kind){
         assert.equal(saved?.fixture,'persisted');
-        const id=new URL(request.url).searchParams.get('aweme_id');details.push(id);
+        assert.equal(kind,'note');details.push(id);
         return {status:200,text:JSON.stringify({status_code:0,aweme_detail:{aweme_id:id,desc:id,author:{uid},
           images:[{url_list:[address(id,'current')]}]}})};
       }};

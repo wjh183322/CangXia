@@ -151,7 +151,7 @@ app.whenReady().then(async () => {
     await button('检查与补齐');await button('检查全部文件');
     const marked='input[aria-label="选择作品 42"]';
     await wait(()=>js("document.querySelector('[data-check-state]')?.dataset.checkState==='complete'"),'check complete');
-    await click(marked);await button('复查并补齐所选缺失文件');
+    await click(marked);await button('复查并处理所选文件');
     await wait(()=>js("!!document.querySelector('[data-repair-job][data-job-state=queued]')"),'repair queued');
     await js("window.cangxia.cancelDownloads(['audio:42'])");
     await wait(()=>js("!!document.querySelector('[data-repair-job][data-job-state=cancelled]')"),'visible result follows queued repair cancellation');
