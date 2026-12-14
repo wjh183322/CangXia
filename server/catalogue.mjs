@@ -275,13 +275,6 @@ export function catalogueDetail(db, { id }) {
 export function listWorks(db, input, owner) {
   const ctx = context(db, input, owner),
     { from, args, order, revision, scope, options } = ctx;
-  const total = db.prepare('SELECT count(*) AS n' + from).get(...args).n,
-    pages = Math.max(1, Math.ceil(total / pageSize)),
-    page = Math.min(pages, pageNumber(input.page ?? 1));
-  const ids = db
-    .prepare('SELECT w.id' + from + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?')
-    .all(...args, pageSize, (page - 1) * pageSize)
-    .map((row) => row.id);
   const base = build({ ...options, filter: scopeOptions({}).filter });
   const stats = db
     .prepare(
@@ -289,6 +282,17 @@ export function listWorks(db, input, owner) {
         base.from
     )
     .get(...base.args);
+  // Without extra predicates the source statistics already count this
+  // exact result set, including record visibility and retained media.
+  const total = from === base.from
+    ? stats.total
+    : db.prepare('SELECT count(*) AS n' + from).get(...args).n;
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(pages, pageNumber(input.page ?? 1));
+  const ids = db
+    .prepare('SELECT w.id' + from + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?')
+    .all(...args, pageSize, (page - 1) * pageSize)
+    .map((row) => row.id);
   return { ids, items: ids.map((id) => summary(db, id)), page, pages, total, stats, revision, scope };
 }
 export function cataloguePosition(db, input, owner) {
