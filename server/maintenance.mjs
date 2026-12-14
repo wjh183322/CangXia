@@ -9,6 +9,7 @@ import {
   saveInventoryState,
   knownKey
 } from './maintenance-inventory.mjs';
+import { observedAccess, hasSourceVerdict } from '../shared/source-state.mjs';
 import { recordedWork } from './download-store.mjs';
 import { displayCover, mediaList } from './media.mjs';
 import { wantedResources } from './downloads.mjs';
@@ -36,8 +37,6 @@ const reasons = {
 };
 const message = (code) => reasons[code] ?? reasons.NAS_FILE_OPERATION;
 const issue = (code, stage, key) => ({ code, stage, ...(key && { key }), reason: message(code) });
-const sourceState = (w) =>
-  ['available', 'unavailable', 'unknown'].includes(w?.remoteState) ? w.remoteState : 'unchecked';
 const pageSize = 50;
 function sourceStamp(db, id) {
   return db
@@ -46,6 +45,45 @@ function sourceStamp(db, id) {
     )
     .get(id)?.stamp;
 }
+function unavailableReason(reason) {
+  if (typeof reason !== 'string') return '抖音已确认当前无法访问此作品。';
+  if (reason.startsWith('权限限制或已删除')) return '抖音提示作品权限受限或已被删除，当前无法观看。';
+  if (reason.startsWith('隐私限制')) return '受作品隐私设置限制，当前账号无法查看。';
+  if (/^平台(?:明确提示作品(?:已下架|不存在|已删除)|返回明确的作品删除标记)$/.test(reason)) return reason;
+  return '抖音已确认当前无法访问此作品。';
+}
+
+// Produce a verdict without writing anything. The caller rechecks the source
+// stamp and account in the transaction that publishes the result.
+async function inspectSource(downloads, workId, signal) {
+  try {
+    const auth = downloads.sourceAuthorization();
+    const type = recordedWork(downloads.store.db, workId)?.type;
+    const observed = await downloads.readMediaDetail(workId, auth, signal, type === 'images' ? 'note' : 'video');
+    if (observed?.id !== workId) throw invalid();
+    const state = observedAccess(observed);
+    const issues = [];
+    if (state === 'unavailable') {
+      issues.push({ ...issue('SOURCE_UNAVAILABLE', 'source'), reason: unavailableReason(observed.sourceStatus?.reason) });
+    } else if (state !== 'available') {
+      issues.push(issue('SOURCE_UNKNOWN', 'source'));
+    }
+    return {
+      auth,
+      verdict: state === 'available' || state === 'unavailable' ? state : undefined,
+      result: { workId, sourceStatus: state, fileStatus: 'complete', repairable: false, issues }
+    };
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error.code === 'SOURCE_RATE_LIMITED') return { limited: true };
+    const code = ['SOURCE_ACCESS_DENIED', 'SOURCE_AUTH', 'SOURCE_TIMEOUT'].includes(error.code)
+      ? error.code : 'SOURCE_UNKNOWN';
+    return { result: {
+      workId, sourceStatus: 'unknown', fileStatus: 'failed', repairable: false, issues: [issue(code, 'source')]
+    } };
+  }
+}
+
 function pageNumber(page = 1) {
   if (!Number.isSafeInteger(page) || page < 1 || page > 10000000) throw invalid();
   return page;
@@ -150,7 +188,7 @@ function jobIssues(db, id) {
     if (job.state === 'finalization-pending') add('NAS_REGISTRATION_PENDING', 'registration');
     else if (
       ['failed', 'review', 'waiting-rate', 'waiting-auth'].includes(job.state) ||
-      (job.state === 'unavailable' && sourceState(recordedWork(db, id)) === 'available')
+      (job.state === 'unavailable' && observedAccess(recordedWork(db, id)) === 'available')
     )
       add('NAS_DOWNLOAD_FAILED', 'download');
   }
@@ -165,7 +203,7 @@ async function files(downloads, id, signal) {
   const inventory = await inspectInventory({ store, layout, work, signal, wantedResources });
   const { verified, bytes } = inventory,
     issues = [...jobIssues(store.db, id), ...inventory.issues];
-  const state = sourceState(work);
+  const state = observedAccess(work);
   if (state === 'unavailable') issues.push(issue('SOURCE_UNAVAILABLE', 'source'));
   const blocked = issues.some(
     (i) =>
@@ -266,7 +304,8 @@ function getCheckPage(db, input, owner) {
   if (input.version !== undefined && run.version !== input.version) throw stale();
   const { where, args } = matches(input),
     from = ' FROM maintenance_items WHERE run=? AND result IS NOT NULL' + where;
-  const count = db.prepare('SELECT count(*) n' + from).get(run.id, ...args).n;
+  const progress = summary(db, run);
+  const count = where ? db.prepare('SELECT count(*) n' + from).get(run.id, ...args).n : progress.processed;
   const pages = Math.max(1, Math.ceil(count / pageSize));
   const page = input.follow === true ? Math.min(pages, requested) : requested;
   if (page > pages) throw invalid();
@@ -280,7 +319,7 @@ function getCheckPage(db, input, owner) {
     )
     .all(run.id);
   return {
-    ...summary(db, run),
+    ...progress,
     count,
     pages,
     page,
@@ -374,7 +413,7 @@ function diagnostic(db, { workId }, owner) {
   return {
     format: 1,
     workId,
-    sourceStatus: sourceState(work),
+    sourceStatus: observedAccess(work),
     assets,
     checks,
     stages: jobIssues(db, workId)
@@ -477,6 +516,23 @@ export function createMaintenance({ library, downloads }) {
     } else throw invalid();
     return { id: run.id, action: payload.action };
   }
+  // Only the current worker can commit these results. On resume, start a
+  // fresh scan at the first gap, including gaps in an older interrupted run.
+  function* pendingWorks(session, id, guard) {
+    let after = -1;
+    for (;;) {
+      const rows = session.read(db => {
+        guard(db);
+        return db.prepare(`SELECT ordinal,work_id FROM maintenance_items
+          WHERE run=? AND ordinal>? AND result IS NULL ORDER BY ordinal LIMIT 64`).all(id, after);
+      });
+      if (!rows.length) return;
+      for (const row of rows) {
+        yield row.work_id;
+        after = row.ordinal;
+      }
+    }
+  }
   async function run(id, session, signal) {
     const guard = (db) => {
       signal.throwIfAborted();
@@ -499,78 +555,30 @@ export function createMaintenance({ library, downloads }) {
         )
       );
     } else
-      for (;;) {
-        const row = session.read((db) => {
-          guard(db);
-          return db
-            .prepare(
-              'SELECT work_id FROM maintenance_items WHERE run=? AND result IS NULL ORDER BY ordinal LIMIT 1'
-            )
-            .get(id);
-        });
-        if (!row) break;
-        const workId = row.work_id;
+      for (const workId of pendingWorks(session, id, guard)) {
+        signal.throwIfAborted();
+        // A prefetched ID never grants access. Recheck ownership before the
+        // work starts and again inside the per-item commit.
+        session.guard(downloads.store.db);
         let result,
-          sourceUpdate, sourceReason,
+          sourceUpdate,
           auth,
           priorSource,
           operations = [];
         if (kind === 'source') {
-          priorSource = session.read((db) => sourceStamp(db, workId));
-          try {
-            auth = downloads.sourceAuthorization();
-            const type = recordedWork(downloads.store.db, workId)?.type;
-            const observed = await downloads.readMediaDetail(workId, auth, signal, type === 'images' ? 'note' : 'video');
-            if (observed?.id !== workId) throw invalid();
-            const state = sourceState(observed);
-            result = {
-              workId,
-              sourceStatus: state,
-              fileStatus: 'complete',
-              repairable: false,
-              issues:
-                state === 'available'
-                  ? []
-                  : [issue(state === 'unavailable' ? 'SOURCE_UNAVAILABLE' : 'SOURCE_UNKNOWN', 'source')]
-            };
-            if (['available', 'unavailable'].includes(state)) {
-              sourceUpdate = state;
-              if (state === 'unavailable') {
-                const reason = observed.sourceStatus?.reason ?? '';
-                if (reason.startsWith('权限限制或已删除')) sourceReason = '抖音提示作品权限受限或已被删除，当前无法观看。';
-                else if (reason.startsWith('隐私限制')) sourceReason = '受作品隐私设置限制，当前账号无法查看。';
-                else if (/^平台(?:明确提示作品(?:已下架|不存在|已删除)|返回明确的作品删除标记)$/.test(reason)) sourceReason = reason;
-                else sourceReason = '抖音已确认当前无法访问此作品。';
-                result.issues[0].reason = sourceReason;
-              }
-            }
-          } catch (e) {
-            signal.throwIfAborted();
-            if (e.code === 'SOURCE_RATE_LIMITED') {
-              commit((db) =>
-                db
-                  .prepare(
-                    "UPDATE maintenance_runs SET state='paused',reason='SOURCE_RATE_LIMITED',version=version+1 WHERE id=?"
-                  )
-                  .run(id)
-              );
-              return;
-            }
-            result = {
-              workId,
-              sourceStatus: 'unknown',
-              fileStatus: 'failed',
-              repairable: false,
-              issues: [
-                issue(
-                  ['SOURCE_ACCESS_DENIED', 'SOURCE_AUTH', 'SOURCE_TIMEOUT'].includes(e.code)
-                    ? e.code
-                    : 'SOURCE_UNKNOWN',
-                  'source'
-                )
-              ]
-            };
+          priorSource = session.read(db => {
+            guard(db);
+            return sourceStamp(db, workId);
+          });
+          const check = await inspectSource(downloads, workId, signal);
+          if (check.limited) {
+            commit(db => db.prepare(`UPDATE maintenance_runs SET state='paused',
+              reason='SOURCE_RATE_LIMITED',version=version+1 WHERE id=?`).run(id));
+            return;
           }
+          result = check.result;
+          auth = check.auth;
+          sourceUpdate = check.verdict;
         } else if (kind === 'reconcile') {
           const outcome = await downloads.archive.reconcileArchive({
             workId,
@@ -580,7 +588,7 @@ export function createMaintenance({ library, downloads }) {
           const pending = !!outcome.pending;
           result = {
             workId,
-            sourceStatus: sourceState(recordedWork(downloads.store.db, workId)),
+            sourceStatus: observedAccess(recordedWork(downloads.store.db, workId)),
             fileStatus: pending ? 'failed' : 'complete',
             repairable: pending,
             issues: pending ? [
@@ -609,7 +617,7 @@ export function createMaintenance({ library, downloads }) {
                 guard: () =>
                   session.read((db) => {
                     guard(db);
-                    if (sourceState(recordedWork(db, workId)) === 'unavailable') throw stale();
+                    if (observedAccess(recordedWork(db, workId)) === 'unavailable') throw stale();
                   })
               });
               result.registration = outcome.pending ? 'failed' : 'complete';
@@ -631,7 +639,7 @@ export function createMaintenance({ library, downloads }) {
             sourceUpdate = null;
             result = {
               workId,
-              sourceStatus: sourceState(recordedWork(db, workId)),
+              sourceStatus: observedAccess(recordedWork(db, workId)),
               fileStatus: 'failed',
               repairable: false,
               issues: [issue('SOURCE_CHANGED', 'source')]
@@ -645,7 +653,8 @@ export function createMaintenance({ library, downloads }) {
               current.uid !== auth.uid
             )
               throw stale();
-            const record = { state: sourceUpdate, method: 'platform', checkedAt: new Date().toISOString(), ...(sourceReason && { reason: sourceReason }) };
+            const record = { state: sourceUpdate, method: 'platform', checkedAt: new Date().toISOString() };
+            if (sourceUpdate === 'unavailable') record.reason = result.issues[0].reason;
             db.prepare(
               "UPDATE works SET body=json_set(body,'$.remoteState',?,'$.sourceStatus',json(?)) WHERE id=?"
             ).run(sourceUpdate, JSON.stringify(record), workId);
@@ -653,7 +662,7 @@ export function createMaintenance({ library, downloads }) {
           }
           if (kind === 'source' && result.sourceStatus === 'unknown' && sourceStamp(db, workId) === priorSource) {
             const work = recordedWork(db, workId);
-            if (work && ![work.remoteState, work.sourceStatus?.state].some(state => ['available','unavailable'].includes(state))) {
+            if (work && !hasSourceVerdict(work)) {
               const attempt = { state: 'unknown', method: 'platform', checkedAt: new Date().toISOString(), reason: result.issues[0]?.reason };
               db.prepare("UPDATE works SET body=json_set(body,'$.remoteState','unknown','$.sourceStatus',json(?)) WHERE id=?").run(JSON.stringify(attempt), workId);
             }

@@ -224,47 +224,59 @@ export function createRemovalService({ library, files }) {
         reason = e.message;
       }
     let eligible = 0;
-    for (const id of ids) {
-      if (scope === 'records' && !db.prepare(`SELECT 1 FROM works w WHERE w.id=? AND ${visibleRecord}`).get(id)) continue;
-      eligible++;
-      const work = db.prepare('SELECT title,body FROM works WHERE id=?').get(id);
-      const members = db.prepare('SELECT * FROM source_members WHERE work_id=? ORDER BY source_id').all(id);
-      const media = asset==='audio'
-        ? db.prepare("SELECT * FROM archive_resources WHERE work_id=? AND key='audio' AND kind='audio' ORDER BY relative_path").all(id)
-        : db.prepare('SELECT * FROM media_files WHERE work_id=? ORDER BY relative_path').all(id);
-      const tags = db
-        .prepare('SELECT tag FROM work_tags WHERE work_id=? ORDER BY tag')
-        .all(id)
-        .map((r) => r.tag);
-      files += media.length;
-      relations += scope === 'membership' ? 1 : members.length;
-      if (scope === 'files') {
-        const home = JSON.parse(
-          db.prepare('SELECT body FROM archive_homes WHERE work_id=?').get(id)?.body || 'null'
-        );
-        if (fileBusy(db, id)) reason = '请先处理此作品正在运行或尚未核对的下载、归档或删除任务。';
-        for (const m of media) {
-          const row = db.prepare('SELECT * FROM archive_resources WHERE id=?').get(m.id);
-          const proof = row && registeredAssetProof(db, id, row);
-          if (!proof?.identity || !home?.identity) reason = '文件缺少已登记的归档身份，请先核对 NAS 文件。';
+    if (scope === 'membership') {
+      // Membership confirmation uses only the original relation version. The
+      // work and its files remain in place, so there is no restore snapshot.
+      const selected = JSON.stringify(ids);
+      eligible = db.prepare(`INSERT INTO removal_items(token,ordinal,work_id,state,body)
+        SELECT ?,i.key,w.id,'ready',json_object('title',w.title,'version',coalesce(r.version,0))
+        FROM json_each(?) i JOIN works w ON w.id=i.value
+        LEFT JOIN membership_removals r ON r.source_id=? AND r.work_id=w.id`)
+        .run(token, selected, source).changes;
+      relations = eligible;
+      files = db.prepare(`SELECT count(*) n FROM json_each(?) i
+        JOIN media_files m ON m.work_id=i.value`).get(selected).n;
+    } else {
+      for (const id of ids) {
+        if (scope === 'records' && !db.prepare(`SELECT 1 FROM works w WHERE w.id=? AND ${visibleRecord}`).get(id)) continue;
+        eligible++;
+        const work = db.prepare('SELECT title,body FROM works WHERE id=?').get(id);
+        const members = db.prepare('SELECT * FROM source_members WHERE work_id=? ORDER BY source_id').all(id);
+        const media = asset==='audio'
+          ? db.prepare("SELECT * FROM archive_resources WHERE work_id=? AND key='audio' AND kind='audio' ORDER BY relative_path").all(id)
+          : db.prepare('SELECT * FROM media_files WHERE work_id=? ORDER BY relative_path').all(id);
+        files += media.length;
+        relations += members.length;
+        if (scope === 'files') {
+          const home = JSON.parse(
+            db.prepare('SELECT body FROM archive_homes WHERE work_id=?').get(id)?.body || 'null'
+          );
+          if (fileBusy(db, id)) reason = '请先处理此作品正在运行或尚未核对的下载、归档或删除任务。';
+          for (const m of media) {
+            const row = db.prepare('SELECT * FROM archive_resources WHERE id=?').get(m.id);
+            const proof = row && registeredAssetProof(db, id, row);
+            if (!proof?.identity || !home?.identity) reason = '文件缺少已登记的归档身份，请先核对 NAS 文件。';
+            putItem(db, token, ordinal++, id, {
+              title: work.title,
+              file: { ...m, ...row, identity: proof?.identity, mtimeNs: proof?.mtimeNs, parent: home?.identity }
+            });
+          }
+        } else {
+          const tags = db.prepare('SELECT tag FROM work_tags WHERE work_id=? ORDER BY tag')
+            .all(id).map(row => row.tag);
+          const version =
+            db
+              .prepare('SELECT version FROM membership_removals WHERE source_id=? AND work_id=?')
+              .get(source, id)?.version || 0;
           putItem(db, token, ordinal++, id, {
             title: work.title,
-            file: { ...m, ...row, identity: proof?.identity, mtimeNs: proof?.mtimeNs, parent: home?.identity }
+            work: JSON.parse(work.body),
+            members,
+            tags,
+            media,
+            version
           });
         }
-      } else {
-        const version =
-          db
-            .prepare('SELECT version FROM membership_removals WHERE source_id=? AND work_id=?')
-            .get(source, id)?.version || 0;
-        putItem(db, token, ordinal++, id, {
-          title: work.title,
-          work: JSON.parse(work.body),
-          members,
-          tags,
-          media,
-          version
-        });
       }
     }
     if (!eligible) throw error('所选作品的读取记录均已移除。');
@@ -638,6 +650,8 @@ export function createRemovalService({ library, files }) {
     const b = batch(db, token, owner);
     if(action==='discard'){
       if(b.state!=='preview'||!belongs(owner,b))throw stale();
+      // Keep the token for idempotent command receipts. No item has run yet.
+      db.prepare('DELETE FROM removal_items WHERE token=?').run(token);
       mark(db,token,'discarded',b.body);
       return {token};
     }

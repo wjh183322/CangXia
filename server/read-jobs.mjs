@@ -790,12 +790,12 @@ export function createReadJobs({ source, readDelay = 1100, archive }) {
 export function readState(db, state) {
   state.collectionReadInfo = {};
   state.authors = [];
-  const summaryByKey = (key) =>
-    db
-      .prepare(
-        'SELECT s.*,b.started FROM read_steps s JOIN read_batches b ON b.id=s.batch_id WHERE source_id=? ORDER BY s.rowid DESC'
-      )
-      .all(key);
+  // The controller needs the newest step in each mode, including hidden
+  // batches that still own a checkpoint. Keep the global newest step first.
+  const latest = db.prepare(`
+    SELECT s.*,b.started FROM read_steps s JOIN read_batches b ON b.id=s.batch_id
+    WHERE s.rowid IN (SELECT max(rowid) FROM read_steps WHERE source_id=? GROUP BY mode)
+    ORDER BY s.rowid DESC`);
   const uid = db.prepare('SELECT uid FROM source_account WHERE singleton=1').get()?.uid;
   for (const row of db.prepare('SELECT * FROM read_sources WHERE uid=? ORDER BY rowid').all(uid ?? '')) {
     if(row.source_id.startsWith('author:')&&!row.added)continue;
@@ -805,7 +805,7 @@ export function readState(db, state) {
     Object.assign(item,counts);
     if (row.source_id.startsWith('folder:')) state.collections.push(item);
     else {
-      const last = summaryByKey(row.source_id)[0];
+      const last = latest.get(row.source_id);
       if (last) item.run = stepSummary(db, last, last.started);
       item.count=item.savedCount;
       item.entityVersion=authorEntryVersion(db,row.source_id);
@@ -815,8 +815,7 @@ export function readState(db, state) {
   for (const folder of state.collections) {
     const key = folder.id === '__all__' ? 'total' : 'folder:' + folder.id,
       info = { baselineKnown: !!anchor(db, key, uid ?? '') };
-    for (const step of summaryByKey(key))
-      if (!info[step.mode]) info[step.mode] = stepSummary(db, step, step.started);
+    for (const step of latest.all(key)) info[step.mode] = stepSummary(db, step, step.started);
     state.collectionReadInfo[folder.id] = info;
   }
   for (const mode of ['quick', 'full']) {

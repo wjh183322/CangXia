@@ -92,6 +92,23 @@ function fixture(t, fileHook) {
   return { library, store, layout, bin, cmd, query, preview, original, sha, proof, reconnect };
 }
 
+test('membership preview stores the confirmation inputs and discarding another preview leaves them intact', t => {
+  const f = fixture(t);
+  const plan = f.preview('membership', 'folder:12');
+  const other = f.preview('membership', 'folder:13');
+  assert.equal(plan.files, 1);
+  assert.equal(plan.relations, 1);
+  f.cmd('control-removal', {token:other.token, action:'discard'});
+  const rows = f.library.read(db => db.prepare('SELECT token,body FROM removal_items').all());
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].token, plan.token);
+  assert.deepEqual(Object.keys(JSON.parse(rows[0].body)).sort(), ['title','version']);
+  f.cmd('confirm-removal', {token:plan.token});
+  assert.equal(f.query('list-works', {source:'folder:13'}).total, 1);
+  assert.equal(f.query('removal-status', {token:plan.token}).done, 1);
+  assert.ok(fs.existsSync(f.original));
+});
+
 test('only the named source is removed; the work, other source and shared bytes survive', (t) => {
   const f = fixture(t),
     p = f.preview('membership', 'folder:12');

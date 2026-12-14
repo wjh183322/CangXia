@@ -163,6 +163,43 @@ test('a busy work does not block its neighbour, and a superseding read ticket su
   await f.d.archive.run('total');
   assert.equal(status('71'), 'complete');
 });
+test('bulk archive work includes mixed tickets but leaves other sources and newer operations pending', async t => {
+  const hashed = new Set();
+  const f = fixture(t, album, { fileHook(name, asset) {
+    if (name === 'beforeResourceVerify' && asset.key === 'image-0') hashed.add(asset.work_id);
+  } });
+  const ids = Array.from({length: 34}, (_, i) => String(71 + i));
+  f.library.write(db => {
+    const add = db.prepare('INSERT INTO works VALUES(?,?,?)');
+    for (const id of ids.slice(1)) add.run(id, id, JSON.stringify({ ...album, id, name: id }));
+  });
+  f.ipc.download(ids, {scope:'missing'});
+  await f.d.run();
+  hashed.clear();
+  f.library.write(db => {
+    db.exec(`
+      INSERT INTO read_batches(id,uid,auth_epoch,owner_boot,owner_generation,status,started)
+        VALUES ('batch','42','1','boot',1,'finalizing','today');
+      INSERT INTO read_steps(id,batch_id,ordinal,source_id,name,mode,status)
+        VALUES ('a','batch',0,'total','总收藏','quick','finalizing'),
+               ('b','batch',1,'folder:88','自建','full','finalizing');
+    `);
+    const ticket = db.prepare("INSERT INTO read_finalizers(run_id,work_id,operation_id) VALUES(?,?,'original')");
+    for (const id of ids.slice(0,-1)) ticket.run('a',id);
+    ticket.run('b',ids[0]);
+    ticket.run('b',ids.at(-1));
+  });
+  const running = f.d.archive.run('total', undefined, {quickRead:true});
+  f.library.write(db => db.prepare("UPDATE read_finalizers SET operation_id='new' WHERE work_id=?").run(ids.at(-2)));
+  await running;
+  assert.deepEqual([...hashed], [ids[0]]);
+  const remaining = () => f.library.read(db => db.prepare(
+    "SELECT work_id FROM read_finalizers WHERE status='pending' ORDER BY rowid").all().map(r=>r.work_id));
+  assert.deepEqual(remaining(), ids.slice(-2));
+  await f.d.archive.run();
+  assert.deepEqual(remaining(), []);
+});
+
 test('quick reads reuse only stamped media; full, mixed and legacy tickets hash the bytes', async t => {
   const verified = [];
   const f = fixture(t, album, { fileHook(name, asset) {

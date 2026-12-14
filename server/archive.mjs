@@ -19,7 +19,26 @@ export function createArchive(store) {
     `SELECT f.run_id,f.operation_id,s.mode FROM read_steps s CROSS JOIN read_finalizers f
      ON f.run_id=s.id AND f.work_id=? WHERE f.status='pending'`
   );
+  const pendingTickets = db.prepare(
+    `SELECT f.work_id,f.run_id,f.operation_id,s.mode
+     FROM read_finalizers f JOIN read_steps s ON s.id=f.run_id WHERE f.status='pending'`
+  );
   const tasks = new Set();
+
+  function batchTickets(rows) {
+    // Individual seeks are cheaper for short runs. For a large batch, visit
+    // the ledger once and group only the selected works, across ALL sources.
+    if (rows.length < 32) return;
+    // Avoid scanning a large history for a short incremental read. Both
+    // estimates affect only the lookup strategy, never which tickets count.
+    const { steps, history } = db.prepare(`SELECT
+      (SELECT count(*) FROM read_steps) AS steps,
+      (SELECT max(rowid) FROM read_finalizers) AS history`).get();
+    if (history > rows.length * steps * 8) return;
+    const grouped = new Map(rows.map(row => [row.work_id, []]));
+    for (const ticket of pendingTickets.iterate()) grouped.get(ticket.work_id)?.push(ticket);
+    return grouped;
+  }
 
   async function perform({
     workId,
@@ -27,10 +46,10 @@ export function createArchive(store) {
     guard: owner,
     signal,
     quickRead = false,
-    verificationLane
+    verificationLane,
+    tickets = archived.all(workId)
   }) {
     const jobId = 'archive:' + workId;
-    const tickets = archived.all(workId);
     const guard = () => {
       if(removalOwnsFiles(db,workId))throw new SourceError('NAS_REMOVAL_BUSY','作品正在处理删除或恢复。');
       stopping.signal.throwIfAborted();
@@ -124,6 +143,10 @@ export function createArchive(store) {
           )
           .all(sourceId)
       : db.prepare('SELECT work_id,revision FROM archive_state WHERE revision<>completed').all();
+    if (stopping.signal.aborted || signal?.aborted) return;
+    // Every new or superseding ticket bumps archive_state.revision. A change
+    // after this snapshot fails the same revision guard as an in-flight write.
+    const tickets = batchTickets(rows);
     const limit = sourceId ? 4 : 1;
     const queue = rows.values();
     async function drain(_, worker) {
@@ -131,7 +154,14 @@ export function createArchive(store) {
       const verificationLane = sourceId ? worker % 2 : undefined;
       for (const row of queue) {
         if (stopping.signal.aborted || signal?.aborted) return;
-        await reconcileArchive({ workId: row.work_id, expectedRevision: row.revision, signal, quickRead, verificationLane });
+        await reconcileArchive({
+          workId: row.work_id,
+          expectedRevision: row.revision,
+          tickets: tickets?.get(row.work_id),
+          signal,
+          quickRead,
+          verificationLane
+        });
       }
     }
     // A slow file must not hold the other workers at a batch boundary.

@@ -1,6 +1,19 @@
 // Only explicit removal or work-bound JSON evidence retires a work.
 // A bare empty detail or a failed request stays uncertain.
-export const sourceState=work=>work?.remoteState==='unavailable'?'unavailable':work?.sourceStatus?.state||'unchecked';
+// A collection response can supply an access hint without a separate
+// verification. Keep the existing catalogue and maintenance policies explicit.
+export function observedAccess(work) {
+  return ['available', 'unavailable', 'unknown'].includes(work?.remoteState) ? work.remoteState : 'unchecked';
+}
+
+export function sourceState(work) {
+  return work?.remoteState === 'unavailable' ? 'unavailable' : work?.sourceStatus?.state || 'unchecked';
+}
+
+export function hasSourceVerdict(work) {
+  return [work?.remoteState, work?.sourceStatus?.state].some(state => state === 'available' || state === 'unavailable');
+}
+
 export const goneMessage=value=>{const text=String(value||'');return !/权限|私密|私享|好友可见|仅.*可见|登录|验证码|访问受限|暂时|可能|或者/.test(text)&&/作品已删除|视频已删除|作品不存在|视频不存在|作品已被删除|视频已被删除|作品已下架|视频已下架/.test(text);};
 export function filteredSourceState(data,id){
  if(data?.aweme_detail||data?.data?.aweme_detail)return null;

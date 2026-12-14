@@ -143,8 +143,8 @@ async function fixture(t, optionsForDownloads = {}, alternateSpelling=false) {
       }
     });
   }
-  async function result(id) {
-    for (let i = 0; i < 100; i++) {
+  async function result(id, attempts = 100) {
+    for (let i = 0; i < attempts; i++) {
       const page = await query('check-page', { id });
       if (page.state !== 'running') return page;
       await delay(10);
@@ -466,7 +466,12 @@ test('dismissing removal preview invalidates its token and preserves the record'
     view = await f.query('list-works', { source: 'all' });
   const selection = { source: 'all', scope: view.scope, revision: view.revision, all: false, ids: ['11'] };
   const { token } = await f.command('preview-removal', { scope: 'records', selection });
-  await f.command('control-removal', { token, action: 'discard' });
+  const operation = randomUUID();
+  const discard = () => f.command('control-removal', { token, action: 'discard' }, operation);
+  const receipt = await discard();
+  assert.deepEqual(await discard(), receipt);
+  assert.equal(f.library.read(db => db.prepare('SELECT count(*) n FROM removal_items WHERE token=?').get(token).n), 0);
+  assert.equal((await f.query('removal-status', { token })).state, 'discarded');
   await assert.rejects(f.command('confirm-removal', { token }));
   assert.equal((await f.query('list-works', { source: 'total' })).total, 2);
 });
@@ -487,6 +492,37 @@ test('a later manual decision survives an older in-flight platform observation',
   assert.equal(page.items[0].issues[0].code, 'SOURCE_CHANGED');
   assert.equal((await f.query('work-detail', { id: '11' })).sourceStatus.method, 'manual');
 });
+test('resuming a sparse maintenance run preserves committed rows and visits pending ordinals in order', async t => {
+  const f = await fixture(t);
+  const run = randomUUID();
+  const seen = [];
+  const pending = [];
+  f.library.write(db => {
+    db.prepare(`INSERT INTO maintenance_runs(id,account,kind,state,created)
+      VALUES (?,'family','source','paused',?)`).run(run, Date.now());
+    const addWork = db.prepare("INSERT INTO works VALUES(?,'test','{}')");
+    const addItem = db.prepare('INSERT INTO maintenance_items VALUES(?,?,?,?)');
+    for (let i = 0; i < 145; i++) {
+      const id = String(3000 - i);
+      addWork.run(id);
+      const saved = i % 3 === 0;
+      addItem.run(run, i, id, saved ? JSON.stringify({ workId:id, sourceStatus:'unknown', issues:[] }) : null);
+      if (!saved) pending.push(id);
+      f.observed.set(id, () => {
+        seen.push(id);
+        return { id, remoteState:'available' };
+      });
+    }
+  });
+  await f.restart();
+  await f.command('control-check', { id: run, action: 'resume' });
+  const done = await f.result(run, 400);
+  assert.equal(done.state, 'complete');
+  assert.equal(done.processed, 145);
+  assert.equal(done.items[0].sourceStatus, 'unknown');
+  assert.deepEqual(seen, pending);
+});
+
 test('saved check pages and cross-page exceptions survive a new service boot; stale versions are rejected', async (t) => {
   const f = await fixture(t),
     ids = Array.from({ length: 55 }, (_, i) => String(100 + i));
