@@ -1,3 +1,4 @@
+import {useFailedDownloadCheck, useWorkspacePolling} from './server-workspace-hooks.mjs';
 import {useSearchInput,useCatalogue,CatalogueChoices,LibrarySourceBadge} from './server-catalogue-ui.jsx';
 import {ScopedDeleteDialog,DeletionProgress,DeletionPendingPanel,ServerRemovalDialog,ServerRemovalHistory,TrashVerification} from './deletion-ui.jsx';
 import {sourceState} from '../shared/source-state.mjs';
@@ -169,14 +170,10 @@ function App() {
   useEffect(()=>window.cangxia?.onExitRequested?.(()=>setModal('exitBackup')),[]);
   useEffect(() => { (preview && import.meta.env.DEV && new URLSearchParams(location.search).get('fixture')==='1' ? fetch('/__test__/snapshot').then(r=>r.json()) : api.state()).then(value=>{setData(value);setLoading(false);}).catch(e=>{setToast(e.message);setLoading(false);}); return window.cangxia?.onChange(update=>setData(previous=>mergeState(previous,update))); }, []);
   useEffect(()=>{if(!loading&&api.startupReady){let sent=false;const ready=()=>{if(sent)return;sent=true;void api.startupReady().catch(()=>{});};const id=window.requestAnimationFrame(ready),fallback=setTimeout(ready,500);return()=>{window.cancelAnimationFrame(id);clearTimeout(fallback);};}},[loading]);
-  useEffect(()=>{
-    // The active read publishes its own progress and catalogue revisions. A queue
-    // snapshot only carries a busy flag and would briefly collapse the batch panel.
-    if(!serverCatalogue || readLaunch || !(modal==='downloads'||detailId||viewerId||data.queue.running||data.queue.counts?.waiting))return;
-    let closed=false,timer;
-    async function poll(){try{const next=await api.state();if(!closed)setData(next);}catch{}finally{if(!closed)timer=setTimeout(poll,1000);}}
-    timer=setTimeout(poll,250);return()=>{closed=true;clearTimeout(timer);};
-  },[serverCatalogue,readLaunch,modal,detailId,viewerId,data.queue.running,!!data.queue.counts?.waiting]);
+  useWorkspacePolling(api, {
+    enabled: serverCatalogue && !readLaunch,
+    modal, detailId, viewerId, queue: data.queue
+  }, setData);
   useEffect(()=>{if(data.needsFullState)api.state().then(setData).catch(e=>setToast(e.message));},[data.needsFullState]);
   useEffect(()=>{if(modal!=='login'||preview||api.windowRole==='library')return;api.startQrLogin().catch(e=>setToast(e.message));return()=>{api.cancelQrLogin().catch(()=>{});};},[modal]);
   useEffect(()=>{if(modal==='login'&&data.qr?.phase==='success'){setModal(null);setToast('登录成功，可以同步收藏');}},[modal,data.qr?.phase]);
@@ -208,30 +205,9 @@ function App() {
     setDetailId(null);setTagInput('');setPanelReturn(null);if(target?.panel==='serverChecks'){setCheckId(target.run);setCheckReturn(target);setModal('serverChecks');}else if(target?.panel==='downloads'){setDownloadPanelState(target);setDownloadTab('normal');setModal('downloads');}else if(target?.panel==='defects'){setDefectPanelState(target);setModal('defects');}
   }
   async function refreshSourceDetail(id){const work=await api.workDetail(id);if(work){cacheDetail(id,work);setData(old=>({...old,works:old.works.map(w=>w.id===id?{...w,remoteState:work.remoteState,sourceStatus:work.sourceStatus,sourceAttempt:work.sourceAttempt}:w)}));}}
-  const [sourceProbe,setSourceProbe]=useState(null);
-  useEffect(() => {
-    let live=true;
-    setSourceProbe(null);
-    if (!serverCatalogue || !detailId || panelReturn?.panel!=='downloads' || panelReturn.tab!=='failed' ||
-        sourceState(detailCache[detailId])==='unavailable') return;
-    const id=detailId;
-    setSourceProbe({id,checking:true});
-    (async()=>{
-      try {
-        const result=await api.checkSource(id);
-        if(!live)return;
-        const current=await api.workDetail(id);
-        if(!live || current?.id!==id)return;
-        cacheDetail(id,current);
-        setSourceProbe({id,message:result.state==='unknown' ? '暂无法确认原作品状态。'+(result.reason||'') : ''});
-      } catch(error) {
-        if(live)setSourceProbe({id,message:error.message || '暂无法核验，请稍后重试。'});
-      } finally {
-        if(live)setSourceProbe(value=>value?.checking ? null : value);
-      }
-    })();
-    return ()=>{live=false;};
-  },[serverCatalogue,detailId,panelReturn]);
+  const [sourceProbe, setSourceProbe] = useFailedDownloadCheck(api, {
+    enabled: serverCatalogue, detailId, panelReturn, work: detailCache[detailId], cacheDetail
+  });
   async function checkWorkSource(id){setSourceProbe(null);const result=await api.checkSource(id);await refreshSourceDetail(id);setToast(({available:'原作品可访问，可手动重试下载',unavailable:'已确认原作品失效，停止自动补齐',unknown:'暂无法确认原作品状态'}[result?.state]||'原作品状态核验完成')+(result?.reason?' · '+result.reason:'')+(result?.preservedUnavailable?'；此前失效标记保留':''));}
   async function verifySources(input){await api.verifySources(input);setData(await api.state());setModal('defects');}
   const librarySource=nasTab==='all'?'library':nasTab==='collection'?(nasCollection===TOTAL?'total':nasCollection?'folder:'+nasCollection:'library-collections'):(nasAuthor?'author:'+nasAuthor:'library-authors');
