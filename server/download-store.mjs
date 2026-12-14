@@ -81,6 +81,14 @@ export function openDownloadStore({ root, library, fileHook = () => {} }) {
     }
   }
   const commits = db.prepare('SELECT * FROM file_commits WHERE work_id=? ORDER BY revision');
+  // Most rows are completed archive history. Read them only for an explicit
+  // history lookup or when a replaced file still has to be retired.
+  const pending = db.prepare(`SELECT * FROM file_commits WHERE work_id=?
+    AND stage NOT IN ('registered','cancelled','cleaned') ORDER BY revision`);
+  const cleanup = db.prepare(`SELECT * FROM file_commits WHERE work_id=?
+    AND (stage NOT IN ('registered','cancelled','cleaned')
+      OR (stage='registered' AND json_type(body,'$.discardPrevious') IS NOT NULL))
+    ORDER BY revision`);
   function decode(row) {
     return (
       row && {
@@ -103,6 +111,8 @@ export function openDownloadStore({ root, library, fileHook = () => {} }) {
     work: (id) => recordedWork(db, id),
     fileCommit: (id, workId) =>
       decode(db.prepare('SELECT * FROM file_commits WHERE id=? AND work_id=?').get(id, workId)),
+    pendingFileCommits: (workId) => workId ? pending.all(workId).map(decode) : store.fileCommits(),
+    cleanupFileCommits: (workId) => workId ? cleanup.all(workId).map(decode) : store.fileCommits(),
     fileCommits: (workId) =>
       (workId ? commits.all(workId) : db.prepare('SELECT * FROM file_commits ORDER BY revision').all()).map(
         decode

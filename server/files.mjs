@@ -606,7 +606,7 @@ export async function openFileStage({
 }) {
   guard?.();
   const previous = store
-    .fileCommits(workId)
+    .pendingFileCommits(workId)
     .findLast(
       (entry) =>
         entry.stage === 'staged' &&
@@ -1365,7 +1365,7 @@ export async function playbackChangeStamp(store,resource,signal) {
 
 export async function cleanFileStages({ store, layout, workId, jobId, key, onReview }) {
   let pending = false;
-  for (const commit of store.fileCommits(workId)) {
+  for (const commit of store.cleanupFileCommits(workId)) {
     if (
       commit.stage === 'registered' &&
       commit.body.jobId === jobId &&
@@ -1460,7 +1460,7 @@ export async function cleanFileStages({ store, layout, workId, jobId, key, onRev
 export async function recoverFileCommits({ store, layout, workId, jobId, guard }) {
   const results = [];
   const stages = ['verified', 'swapping', 'placed', 'moving', 'hd-withdrawing'];
-  for (const candidate of store.fileCommits(workId)) {
+  for (const candidate of store.pendingFileCommits(workId)) {
     if (!stages.includes(candidate.stage) || (jobId && candidate.body.jobId !== jobId)) continue;
     const result = await withWorkFiles(layout, candidate.workId, async () => {
       const commit = store.fileCommit(candidate.id, candidate.workId);
@@ -1783,10 +1783,10 @@ export async function finalizeWorkFiles({
   };
   try {
     guard();
-    if (store.fileCommits(workId).some((commit) => commit.stage === 'review')) throw review();
+    if (store.pendingFileCommits(workId).some((commit) => commit.stage === 'review')) throw review();
     const after = await withWorkFiles(layout, '\0home-allocation', async () => {
       guard();
-      const moving = store.fileCommits(workId).find((entry) => entry.stage === 'moving');
+      const moving = store.pendingFileCommits(workId).find((entry) => entry.stage === 'moving');
       if (moving) {
         const stale = moving.body.archiveRevision !== undefined && moving.body.archiveRevision !== revision;
         const settled = await applyMove({ store, layout, commit: moving, recoverOnly: stale, guard });

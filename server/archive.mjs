@@ -68,7 +68,7 @@ export function createArchive(store) {
         // A download interrupted inside file publication must settle its own journal first.
         if (
           store
-            .fileCommits(workId)
+            .pendingFileCommits(workId)
             .some(
               (c) =>
                 c.body.jobId !== jobId &&

@@ -264,6 +264,25 @@ test('quick reads reuse only stamped media; full, mixed and legacy tickets hash 
   assert.equal(await finish(true), 1);
   assert.ok(f.library.read(db => db.prepare("SELECT error FROM archive_state WHERE work_id='71'").get().error));
 });
+test('file journal lookups retain unfinished stages and displaced metadata without decoding settled history', t => {
+  const f = fixture(t, album);
+  const {store} = f.d;
+  const stages = ['cancelled', 'registered', 'cleaned', 'moving', 'verified', 'staged', 'review', 'registered'];
+  f.library.write(db => {
+    const add = db.prepare("INSERT INTO file_commits VALUES(?,'71',NULL,?,?,?)");
+    for (const [i,stage] of stages.entries()) {
+      const body = i === 7 ? {key:'metadata', discardPrevious:true} : {};
+      add.run(String(i),stage,JSON.stringify(body),i);
+    }
+  });
+  const ids = rows => rows.map(row => row.id);
+  assert.deepEqual(ids(store.pendingFileCommits('71')), ['3','4','5','6']);
+  assert.deepEqual(ids(store.cleanupFileCommits('71')), ['3','4','5','6','7']);
+  assert.equal(store.fileCommits('71').length, stages.length);
+  f.library.write(db => db.exec("UPDATE file_commits SET body='{}' WHERE id='7'"));
+  assert.deepEqual(ids(store.cleanupFileCommits('71')), ['3','4','5','6']);
+});
+
 test('archive allocation follows Unicode owners across replacements, rollbacks and other connections', async (t) => {
   const f = fixture(t, album);
   const { store, layout } = f.d;

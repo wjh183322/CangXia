@@ -1383,7 +1383,7 @@ export function createDownloads({
   async function saveJob(job, signal) {
     const { workId } = job;
     assertWorkFiles(store, workId);
-    if (store.fileCommits(workId).some((commit) => commit.stage === 'review')) {
+    if (store.pendingFileCommits(workId).some((commit) => commit.stage === 'review')) {
       throw failure('NAS_FILE_REVIEW', 'A file commit for this work needs review.');
     }
     const home = await ensureHome({ store, layout, workId, guard: () => requireWriter(job, signal) });
