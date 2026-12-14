@@ -79,8 +79,10 @@ app.whenReady().then(async () => {
     );
     await click('[data-work-id="41"] .cover-button');
     await wait(() => js('document.querySelector(".detail-media video")?.videoWidth===64'), 'H264 metadata');
-    await js('var v=document.querySelector("video");v.currentTime=1;v.play()');
-    await wait(() => js('v.currentTime>1.15'), 'H264 playback after seek');
+    await js('var v=document.querySelector(".detail-media video");v.currentTime=1');
+    await wait(() => js('v.isConnected && !v.seeking && Math.abs(v.currentTime-1)<0.1'), 'H264 seek');
+    await js('v.play()');
+    await wait(() => js('v.isConnected && v.currentTime>1.15'), 'H264 playback after seek');
     await escape();
     await click('[data-work-id="42"] .cover-button');
     await visible('.asset-strip a');

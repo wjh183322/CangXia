@@ -53,7 +53,16 @@ app.whenReady().then(async () => {
         (win) => !win.webContents.isLoading() && win.webContents.getURL().endsWith('/index.html')
       )
     );
-    const js = (win, script) => win.webContents.executeJavaScript(script);
+    const js = async (win, script) => {
+      try {
+        return await win.webContents.executeJavaScript(script);
+      } catch (error) {
+        // Electron may reject with an empty object. Keep the call site, not
+        // the script text, which can contain the connection credentials.
+        if (error?.message) throw error;
+        throw new Error('Renderer operation rejected without a message', { cause: error });
+      }
+    };
     async function capture(win,name) {
       if(process.env.CANGXIA_RELEASE_SCREENS!=='1')return;
       const dest=path.resolve('.evidence/14-formal-ui');
@@ -213,8 +222,12 @@ assert.ok(await js(gate, 'document.body.innerText.includes("连接 NAS 资料库
     await waitFor(()=>js(win,"document.querySelector('.viewer header strong')?.textContent==='保留的视频'"));
     await waitFor(()=>js(win,"document.querySelector('.viewer video')?.videoWidth===64"));
     assert.match(await js(win,"document.querySelector('.viewer video').currentSrc"),/retained-video-/);
-    await js(win,"var keptVideo=document.querySelector('.viewer video'); keptVideo.currentTime=1; keptVideo.play()");
-    await waitFor(()=>js(win,"keptVideo.currentTime>1.15"));
+    // Wait for the seek to settle before testing playback. The viewer
+    // auto-plays, so an outstanding play request may still be in flight.
+    await js(win, "var keptVideo=document.querySelector('.viewer video'); keptVideo.pause(); keptVideo.currentTime=1");
+    await waitFor(() => js(win, "keptVideo.isConnected && !keptVideo.seeking && Math.abs(keptVideo.currentTime-1)<0.1"));
+    await win.webContents.executeJavaScript('keptVideo.play()', true);
+    await waitFor(() => js(win, "keptVideo.isConnected && keptVideo.currentTime>1.15"));
     await js(win,"document.querySelector('[aria-label=关闭浏览模式]').click()");
     await waitFor(()=>js(win,"!document.querySelector('.viewer')"));
     await js(win,`document.querySelector('[data-work-id="99"] .card-checkbox').click()`);
