@@ -156,11 +156,17 @@ export async function dispatchBatches(store,{enqueue,classify,authorized,closed,
       const items=db.prepare(`SELECT i.work_id,i.version,i.state,v.revision FROM download_batch_items i
         LEFT JOIN download_work_versions v ON v.work_id=i.work_id
         WHERE i.batch=? AND i.state IN ('pending','pending-removal') ORDER BY i.rowid LIMIT 16`).all(batch.id);
+      // One item per work in this batch. Classify the slice in the same
+      // transaction as admission, and keep order and savepoints per work.
+      const decisions = compact
+        ? new Map(classify(db, items.map(row => row.work_id)).map(row => [row.id, row]))
+        : null;
       for(const row of items){
         let state='changed',reason='作品、文件或已有任务的版本已变化，请重新选择。';
         let dispatch=row.version===row.revision;
         if(compact){
-          const current=classify(db,[row.work_id])[0],next=current?.[batch.scope]??'skipped';
+          const current = decisions.get(row.work_id);
+          const next = current?.[batch.scope] ?? 'skipped';
           if(row.state==='pending-removal'&&cleanupIds?.[row.work_id])dispatch=current?.cleanupId===cleanupIds[row.work_id];
           if(['skipped','existing'].includes(next)){state=next;reason=null;}
           dispatch=dispatch&&next===(row.state==='pending-removal'?'remove':'pending');

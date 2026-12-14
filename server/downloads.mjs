@@ -469,7 +469,7 @@ function previewQuery(db,query) {
   }
   return report;
 }
-function admissionRows(db,ids) {
+function classifyAdmission(db,ids) {
   installDownloadStatus(db);
   const rows=db.prepare(`SELECT s.value AS id,v.revision,${downloadStatus} AS status,
     j.state,m.id AS manifest,json_extract(m.body,'$.legacyTask') AS legacy,
@@ -489,6 +489,13 @@ function admissionRows(db,ids) {
         unsaved:row.status==='unsaved'?eligible:remove?'remove':'skipped',
         missing:['unsaved','partial'].includes(row.status)?eligible:'skipped'};
     });
+  return rows;
+}
+
+// Only preview and confirmation compare media digests. Dispatch checks the
+// persisted work version and the current action, without rebuilding the proof.
+function admissionRows(db, ids) {
+  const rows = classifyAdmission(db, ids);
   const pending=rows.filter(row=>row.missing==='pending');
   if(pending.length){
     // Bind both the source media and saved-file proofs. Title/tag edits alone do not expand download consent.
@@ -1642,7 +1649,7 @@ export function createDownloads({
   let dispatch;
   function run(){
     if(closing)return task??Promise.resolve();
-    if(!dispatch)dispatch=dispatchBatches(store,{enqueue:enqueueAuthorized,classify:admissionRows,closed:()=>closing,wake:()=>void runJobs().catch(()=>{}),
+    if(!dispatch)dispatch=dispatchBatches(store,{enqueue:enqueueAuthorized,classify:classifyAdmission,closed:()=>closing,wake:()=>void runJobs().catch(()=>{}),
       authorized:backgroundAuth}).finally(()=>{dispatch=null;});
     return Promise.all([dispatch,runJobs()]).then(()=>{if(!closing)return runJobs();});
   }

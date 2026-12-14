@@ -6,6 +6,7 @@ import path from 'node:path';
 import {randomUUID,X509Certificate} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {openLibrary} from '../../server/library.mjs';
+import {dispatchBatches} from '../../server/download-batches.mjs';
 import {createDownloads} from '../../server/downloads.mjs';
 import {createSourceBrowser} from '../../server/source-browser.mjs';
 import {createSessionService} from '../../server/session.mjs';
@@ -139,6 +140,36 @@ test('preview confirms only its frozen work order and returns the same receipt o
   assert.equal(s.query('download-batch',{id:op}).existing,1);
   s.release();s.acquire();
   assert.throws(()=>s.command('catalogue-action',payload),{code:'STALE_SELECTION'});
+});
+
+test('dispatch classifies each slice once and matches decisions by work ID despite missing and reordered results', async t => {
+  const f = fixture(t, 35);
+  const service = f.open();
+  const store = service.downloads.store;
+  const ids = Array.from({length:35}, (_,i) => String(1000+i));
+  store.withWrite(db => {
+    db.exec(`INSERT INTO download_batches VALUES('batch','owner','missing','{"admission":{}}','{}',35,'pending',1)`);
+    const put = db.prepare(`INSERT INTO download_batch_items(batch,work_id,version)
+      SELECT 'batch',work_id,revision FROM download_work_versions WHERE work_id=?`);
+    for (const id of ids) put.run(id);
+  });
+  const sizes = [], queued = [];
+  await dispatchBatches(store, {
+    authorized: () => ({}), closed: () => false, wake: () => {},
+    classify(db, keys) {
+      sizes.push(keys.length);
+      return keys.filter(id => id !== ids[5]).reverse().map(id => ({
+        id, missing: id === ids[17] ? 'existing' : 'pending'
+      }));
+    },
+    enqueue(db, [id]) {
+      queued.push(id);
+      return {queued:1};
+    }
+  });
+  assert.deepEqual(sizes, [16,16,3]);
+  assert.deepEqual(queued, ids.filter(id => id !== ids[5] && id !== ids[17]));
+  assert.equal(service.state('batch').state,'finished');
 });
 
 test('100 selected keep only five ordered work items, across a cold restart',async t=>{
