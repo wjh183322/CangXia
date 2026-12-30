@@ -14,33 +14,25 @@ app.commandLine.appendSwitch('disable-gpu');
 // restored synthetic image and the NAS accepted the recovery report.
 const {ServerMedia}=await import('../../electron/server-media.mjs');
 const originalProtocol=ServerMedia.prototype.protocol;
-let exportStage='not started';
-function exportError(error){
-  const code=String(error?.code??'');
-  if(/^[A-Z_]{2,36}$/.test(code))return code;
-  const text=String(error?.message??'');
-  if(/选择范围|清单已变化/.test(text))return 'selection-changed';
-  if(/目录|文件夹/.test(text))return 'directory';
-  if(/已过期/.test(text))return 'expired';
-  if(/锁定|使用权/.test(text))return 'grant';
-  return 'other';
+// This is a success-path export, following a separate asynchronous audio save.
+// Never retry the user's click, change a frozen selection or disable its revision check.
+const revisions=[];
+async function waitForStableCatalogue(){
+  let stableSince;
+  await wait(async()=>{
+    const {revision,busy}=await js(`window.cangxia.state().then(s=>({
+      revision:s.libraryRevision,busy:s.queue.running||s.audioQueue.running
+    }))`);
+    assert.ok(Number.isSafeInteger(revision));
+    if(revisions.at(-1)!==revision){
+      revisions.push(revision);
+      stableSince=undefined;
+    }
+    if(busy){stableSince=undefined;return false;}
+    stableSince??=performance.now();
+    return performance.now()-stableSince>=1000;
+  },'catalogue settled after audio');
 }
-const prepareExport=ServerMedia.prototype.prepare, startExport=ServerMedia.prototype.start;
-ServerMedia.prototype.prepare=function(...args){
-  exportStage='prepare';
-  try{
-    const plan=prepareExport.apply(this,args);
-    exportStage=plan.nonempty?'nonempty':'prepared';
-    return plan;
-  }catch(error){exportStage+=' '+exportError(error);throw error;}
-};
-ServerMedia.prototype.start=function(...args){
-  exportStage='start';
-  const job=startExport.apply(this,args);
-  job.then(result=>{exportStage=result.needsConfirmation?'confirm':'queued';},
-    error=>{exportStage+=' '+exportError(error);});
-  return job;
-};
 const repaintStatuses=[];
 const dropRepaint=process.env.CANGXIA_TEST_DROP_FIRST_REPAINT==='1';
 ServerMedia.prototype.protocol=async function(request,epoch){
@@ -61,9 +53,9 @@ async function wait(check, label) {
     if (await check()) return;
     await delay(50);
   }
-  if(label==='.flat-directory'||label==='export complete'){
-    const evidence=await js('JSON.stringify(window.exportProbe)');
-    console.error('Export timing',exportStage,evidence);
+  if(label==='.flat-directory'||label==='export complete'||label==='catalogue settled after audio'){
+    const current=await js('window.cangxia.state().then(s=>s.libraryRevision)');
+    console.error('Export catalogue revisions',JSON.stringify({revisions,current}));
   }
   if(label==='missing card hidden'||label==='same-version grid recovery'){
     const picture=await js(`(()=>{const node=document.querySelector('[data-work-id="42"] .cover-button img');
@@ -79,7 +71,7 @@ async function wait(check, label) {
     const summary=await js(`window.cangxia.state().then(s=>s.flatQueue.batches.map(b=>({
       complete:b.complete,failed:b.failed,paused:b.paused,jobs:b.jobs.map(j=>({state:j.state,done:j.done,total:j.total,
       reason:/清单已变化/.test(j.message)?'selection changed':/目录已变化/.test(j.message)?'directory changed':/校验/.test(j.message)?'verification':'other'}))})))`);
-    throw Error('Timed out waiting for export at '+exportStage+': '+JSON.stringify(summary));
+    throw Error('Timed out waiting for export: '+JSON.stringify(summary));
   }
   throw Error(
     'Timed out: ' +
@@ -203,6 +195,7 @@ app.whenReady().then(async () => {
     assert.equal(await js("document.querySelector('[data-work-id=\"44\"] .local-size-label').textContent"),'15.7 KB 已登记文件');
     assert.equal(await js("document.querySelector('[data-work-id=\"44\"] .download-badge').textContent"),'仅配乐');
     assert.doesNotMatch(await js("document.querySelector('[data-work-id=\"42\"] .local-size-label').textContent"),/共享|另计/);
+    await waitForStableCatalogue();
     await button('账号收藏');
     // Work 43 also belongs to the outgoing NAS page. Wait for its replacement
     // and the end of the catalogue query before clicking the enabled control.
@@ -214,19 +207,6 @@ app.whenReady().then(async () => {
       return true;
     })()`), 'select work in account collection');
     await visible('.selection-dock[aria-busy="false"] .button:not(:disabled)');
-    // Only observe this synthetic window. Record the short-lived error category,
-    // never account data or paths, even if the toast disappears before timeout.
-    await js(`(() => {
-      window.exportProbe={};
-      const probe=new MutationObserver(()=>{
-        const text=document.querySelector('.toast span')?.textContent;
-        if(!text)return;
-        window.exportProbe.notice=/资料库或选择范围|导出清单|原选择/.test(text)?'selection':
-          /使用权|连接/.test(text)?'connection':/目录|文件夹/.test(text)?'directory':'other';
-      });
-      probe.observe(document.body,{subtree:true,childList:true,characterData:true});
-      window.stopExportProbe=()=>probe.disconnect();
-    })()`);
     await button('单独下载');
     await visible('.flat-directory');
     await click('.flat-directory');
@@ -251,7 +231,6 @@ app.whenReady().then(async () => {
       && !!document.querySelector('.flat-setup + .modal-footer .primary:not(:disabled)')`),'export destination ready');
     await button('开始单独下载');
     await wait(() => js("document.querySelector('.flat-badge')?.textContent==='已完成'"), 'export complete');
-    await js('window.stopExportProbe()');
     let opened;
     shell.openPath = async (dir) => {
       opened = dir;
@@ -375,7 +354,7 @@ app.whenReady().then(async () => {
     await wait(()=>js("window.cangxia.defectOverview({}).then(r=>!r.problems.cover)"),'successful cover on new renderer clears its recorded failure');
     await js(`for(let i=0;i<12;i++)document.querySelector('[data-work-id="41"] img').dispatchEvent(new Event('load'));`);
     await delay(150);
-    console.log('MEDIA_DESKTOP_VERIFIED');
+    console.log('MEDIA_DESKTOP_VERIFIED',JSON.stringify(revisions));
     app.exit(0);
   } catch (e) {
     console.error(stage, e);
