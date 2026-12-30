@@ -80,7 +80,7 @@ jobs:
               } else {
                 npm run build
                 $revision = git rev-parse HEAD
-                node node_modules/electron-builder/cli.js --win nsis --x64 --publish never "-c.extraMetadata.sourceRevision=$revision" -c.extraMetadata.protocolVersion=1
+                node node_modules/electron-builder/cli.js --win nsis --x64 --publish never "-c.extraMetadata.sourceRevision=$revision" "-c.extraMetadata.protocolVersion=1"
               }
             } finally { Pop-Location }
           }
