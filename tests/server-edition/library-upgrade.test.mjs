@@ -9,6 +9,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { openLibrary, CURRENT_SCHEMA } from '../../server/library.mjs';
 import { inspectUpgrade, applyUpgrade } from '../../server/upgrade.mjs';
+import { getJob } from '../../server/download-records.mjs';
 
 const entry = fileURLToPath(new URL('../../server/start.mjs', import.meta.url));
 const v1 = new URL('../../server/schema/v1.sql', import.meta.url);
@@ -151,6 +152,166 @@ test('startup and bad confirmations leave an existing old library byte-for-byte 
   }
   assert.deepEqual(fs.readFileSync(dbFile(root)), before);
   assert.deepEqual(fs.readdirSync(path.join(root, 'cangxia-server', 'snapshots')), []);
+});
+
+test('v18 DDL space exhaustion and process termination leave the v17 queue available for an approved retry', async t => {
+  const {root,libraryId}=oldLibrary(t);
+  const file=dbFile(root);
+  const versions=await import('../../server/library.mjs');
+  const db=new DatabaseSync(file);
+  try {
+    for(let v=1;v<17;v++)db.exec(versions['upgradeV'+v]);
+    db.exec(`PRAGMA user_version=17;
+      PRAGMA journal_mode=DELETE;
+      INSERT INTO read_batches(id,uid,auth_epoch,owner_boot,owner_generation,status,started)
+        VALUES ('batch','42','1','boot',1,'finalizing','today');
+      INSERT INTO read_steps(id,batch_id,ordinal,source_id,name,mode,status)
+        VALUES ('step','batch',0,'total','test','quick','finalizing');
+      WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<500)
+        INSERT INTO works SELECT 'work'||i,'test','{}' FROM ids;
+      INSERT INTO read_finalizers(run_id,work_id,operation_id)
+        SELECT 'step',id,'operation' FROM works WHERE id LIKE 'work%';`);
+    const pages=db.prepare('PRAGMA page_count').get().page_count;
+    db.exec('PRAGMA max_page_count='+pages);
+    assert.throws(()=>db.exec('BEGIN IMMEDIATE;'+versions.upgradeV17),e=>e.errcode===13);
+    if (db.isTransaction) db.exec('ROLLBACK');
+    assert.equal(versions.verifyIdentity(db,libraryId),17);
+  } finally {db.close();}
+  // Exit after the DDL and user_version but before the receipt and COMMIT.
+  const module=new URL('../../server/library.mjs',import.meta.url).href;
+  assert.throws(()=>execFileSync(process.execPath,['--input-type=module','-e',`
+    import {DatabaseSync} from 'node:sqlite';
+    import {upgradeV17} from ${JSON.stringify(module)};
+    import fs from 'node:fs';
+    const db=new DatabaseSync(process.argv[1]);
+    db.exec('PRAGMA cache_size=3; BEGIN IMMEDIATE;'+upgradeV17+'PRAGMA user_version=18;');
+    fs.writeSync(1,'before commit');
+    process.kill(process.pid,'SIGKILL');
+  `,file],{stdio:'pipe'}),error=>String(error.stdout)==='before commit');
+  const altered=temporary(t);
+  fs.cpSync(path.dirname(file),path.dirname(dbFile(altered)),{recursive:true});
+  const bytes=fs.readFileSync(dbFile(altered));
+  const offset=bytes.indexOf(libraryId);
+  assert.ok(offset>0);
+  bytes.write(randomUUID(),offset);
+  fs.writeFileSync(dbFile(altered),bytes);
+  assert.throws(()=>inspectUpgrade(altered,libraryId));
+  assert.deepEqual(fs.readFileSync(dbFile(altered)),bytes);
+  const before=digest(fs.readFileSync(file));
+  assert.equal(inspectUpgrade(root,libraryId).from,17);
+  assert.equal(digest(fs.readFileSync(file)),before);
+  const request=command(root,libraryId);
+  request.from=request.approval.from=17;
+  await applyUpgrade(request);
+  const reopened=openLibrary({root,expectedId:libraryId});
+  try {
+    reopened.read(db=>{
+      assert.equal(db.prepare("SELECT count(*) n FROM read_finalizers WHERE status='pending'").get().n,500);
+      assert.equal(db.prepare("SELECT state FROM download_jobs WHERE id='job-1'").get().state,'queued');
+      assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+    });
+  } finally {reopened.close();}
+});
+
+test('v18 queue upgrade initializes an empty media gate without guessing older deadlines',async t=>{
+  const {root,libraryId}=oldLibrary(t);
+  const versions=await import('../../server/library.mjs');
+  const prior=new DatabaseSync(dbFile(root));
+  try {
+    for(let v=1;v<18;v++)prior.exec(versions['upgradeV'+v]);
+    prior.exec(`PRAGMA user_version=18;
+      UPDATE download_options SET paused=1;
+      UPDATE download_jobs SET state='waiting-rate' WHERE id='job-1';`);
+    assert.equal(versions.verifyIdentity(prior,libraryId),18);
+  } finally {prior.close();}
+  const before=digest(fs.readFileSync(dbFile(root)));
+  const preview=inspectUpgrade(root,libraryId);
+  assert.equal(preview.from,18);
+  assert.match(preview.reason,/限流/);
+  const req=command(root,libraryId);
+  req.from=18;
+  await assert.rejects(applyUpgrade(req),/approval/);
+  assert.equal(digest(fs.readFileSync(dbFile(root))),before);
+  req.approval.from=18;
+  const receipt=await applyUpgrade(req);
+  assert.deepEqual(await applyUpgrade(req),receipt);
+  const verify=db=>{
+    assert.equal(db.prepare("SELECT state FROM download_jobs WHERE id='job-1'").get().state,'waiting-rate');
+    assert.equal(db.prepare('SELECT paused FROM download_options').get().paused,1);
+    assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+  };
+  const lib=openLibrary({root,expectedId:libraryId});
+  try {
+    lib.read(db=>{
+      assert.equal(db.prepare('SELECT count(*) n FROM media_limits').get().n,0);
+      verify(db);
+    });
+  } finally {lib.close();}
+  const sealed=new DatabaseSync(path.join(root,'cangxia-server',receipt.snapshot,'library.sqlite'),{readOnly:true});
+  try {assert.equal(versions.verifyIdentity(sealed,libraryId),18);verify(sealed);}
+  finally {sealed.close();}
+});
+
+test('upgrading v17 preserves pending archive work and leaves an independently readable rollback snapshot', async t => {
+  const {root,libraryId}=oldLibrary(t);
+  const versions=await import('../../server/library.mjs');
+  const prior=new DatabaseSync(dbFile(root));
+  const state=db=>['read_finalizers','read_steps','read_batches','archive_state','download_jobs','source_members',
+    'media_files','download_batch_items','download_batches'].map(table=>db.prepare('SELECT * FROM '+table+' ORDER BY rowid').all());
+  let original;
+  try {
+    for(let v=1;v<17;v++)prior.exec(versions['upgradeV'+v]);
+    prior.exec(`PRAGMA user_version=17;
+      INSERT INTO read_batches(id,uid,auth_epoch,owner_boot,owner_generation,status,started)
+        VALUES ('batch','42','1','boot',1,'finalizing','today');
+      INSERT INTO read_steps(id,batch_id,ordinal,source_id,name,mode,status)
+        VALUES ('step','batch',0,'total','收藏','quick','finalizing');
+      INSERT INTO read_finalizers(run_id,work_id,operation_id)
+        VALUES ('step','9007199254740993123','operation');
+      UPDATE archive_state SET error='older reason' WHERE work_id='9007199254740993123';
+      INSERT INTO download_batches VALUES ('queue','account','missing','{}','{}',1,'paused',1);
+      INSERT INTO download_batch_items(batch,work_id,version) VALUES ('queue','9007199254740993124',7);`);
+    assert.equal(versions.verifyIdentity(prior,libraryId),17);
+    original=state(prior);
+  } finally {prior.close();}
+  const before=digest(fs.readFileSync(dbFile(root)));
+  const preview=inspectUpgrade(root,libraryId);
+  assert.equal(preview.state,'migration-required');
+  assert.equal(preview.from,17);
+  assert.match(preview.reason,/归档/);
+  const req=command(root,libraryId);
+  req.from=17;
+  await assert.rejects(applyUpgrade(req),/approval/);
+  assert.equal(digest(fs.readFileSync(dbFile(root))),before);
+  req.approval.from=17;
+  const receipt=await applyUpgrade(req);
+  assert.deepEqual(await applyUpgrade(req),receipt);
+  const library=openLibrary({root,expectedId:libraryId});
+  try {
+    library.read(db=>{
+      assert.deepEqual(state(db),original);
+      const failure=db.prepare('SELECT * FROM archive_failures').get();
+      assert.equal(failure.scope,'unknown');
+      assert.equal(failure.stage,'legacy');
+      assert.equal(failure.first_at,null);
+      assert.equal(failure.occurrences,0);
+      assert.equal(failure.resolution,null);
+      assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+      assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+      assert.equal(db.prepare("SELECT count(*) n FROM read_finalizers INDEXED BY pending_archive_work WHERE status='pending'").get().n,1);
+    });
+  } finally {library.close();}
+  const file=path.join(root,'cangxia-server',receipt.snapshot,'library.sqlite');
+  const sealed=new DatabaseSync(file,{readOnly:true});
+  try {
+    assert.equal(versions.verifyIdentity(sealed,libraryId),17);
+    assert.deepEqual(state(sealed),original);
+    assert.equal(sealed.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='archive_failures'").get().n,0);
+  } finally {sealed.close();}
+  const manifest=fs.readFileSync(path.join(path.dirname(file),'manifest.json'));
+  assert.equal(digest(manifest),receipt.manifestSha256);
+  assert.equal(digest(fs.readFileSync(file)),JSON.parse(manifest).databaseSha256);
 });
 
 test('online snapshot and durable retry receipt include committed WAL rows and media inventory', async (t) => {
@@ -484,4 +645,220 @@ test('an approved retry safely recovers a real crashed writer; preview and wrong
     0
   );
   current.close();
+});
+
+for(const from of [19,20,21,22,23,24,25,26,27])test(`v${from} upgrade preserves target evidence, paused jobs and the original recoverable snapshot`,async t=>{
+  const {root,libraryId}=oldLibrary(t);
+  const versions=await import('../../server/library.mjs');
+  const file=dbFile(root);
+  const db=new DatabaseSync(file);
+  const select=conn=>conn.prepare('SELECT run,ordinal,work_id,result FROM maintenance_items ORDER BY ordinal').all();
+  const id='9007199254740993123';
+  const plan={id,instanceId:randomUUID(),expected:['video'],candidates:{video:['https://fixture.invalid/held']}};
+  const held={id,workId:id,instanceId:plan.instanceId,state:'paused',manualHold:true};
+  let original;
+  try{
+    for(let i=1;i<from;i++)db.exec(versions['upgradeV'+i]);
+    db.exec(`PRAGMA user_version=${from};PRAGMA journal_mode=DELETE;
+      INSERT INTO maintenance_runs(id,account,kind,state,created) VALUES ('old','test','files','paused',1);
+      INSERT INTO maintenance_items(run,ordinal,work_id,result) VALUES
+        ('old',2,'9007199254740993124','{"workId":"9007199254740993124","issues":[]}');
+      UPDATE download_options SET paused=1;
+      UPDATE download_jobs SET state='paused' WHERE id='job-1';
+      INSERT INTO media_limits VALUES('account',123456,1);`);
+    if(from>=21)db.exec(`INSERT INTO maintenance_items(run,ordinal,work_id,result,target_version,repair_scope)
+      VALUES('old',1,'9007199254740993123',NULL,7,'{"version":1}')`);
+    else db.exec("INSERT INTO maintenance_items(run,ordinal,work_id,result) VALUES ('old',1,'9007199254740993123',NULL)");
+    if(from>=20)db.exec('UPDATE maintenance_items SET target_version=CASE WHEN ordinal=1 THEN 7 ELSE 0 END');
+    if(from>=27){
+      const body=JSON.stringify(plan);
+      db.prepare("INSERT INTO download_jobs VALUES(?,?,'paused')").run(id,id);
+      db.prepare('INSERT INTO download_manifests(id,work_id,body) VALUES(?,?,?)')
+        .run(id,id,JSON.stringify({...held,queuedPlan:{count:1,digest:digest(body)}}));
+      db.prepare('INSERT INTO download_queued_plans VALUES(?,?)').run(id,body);
+    }
+    original=select(db);
+    assert.equal(versions.verifyIdentity(db,libraryId),from);
+  }finally{db.close();}
+  const preview=inspectUpgrade(root,libraryId);
+  assert.equal(preview.from,from);
+  assert.equal(preview.state,'migration-required');
+  assert.equal(preview.to,CURRENT_SCHEMA);
+  assert.match(preview.reason,/检查/);
+  const input=command(root,libraryId);
+  input.from=input.approval.from=from;
+  const unapproved=digest(fs.readFileSync(file));
+  await assert.rejects(applyUpgrade({...input,approval:{...input.approval,confirmed:false}}));
+  assert.equal(digest(fs.readFileSync(file)),unapproved);
+  const module=new URL('../../server/library.mjs',import.meta.url).href;
+  assert.throws(()=>execFileSync(process.execPath,['--input-type=module','-e',`
+    import {DatabaseSync} from 'node:sqlite';
+    import fs from 'node:fs';
+    import {upgradeV${from} as upgrade} from ${JSON.stringify(module)};
+    const db=new DatabaseSync(process.argv[1]);
+    db.exec('BEGIN IMMEDIATE;'+upgrade+'PRAGMA user_version=${from+1};');
+    fs.writeSync(1,'before commit');
+    process.kill(process.pid,'SIGKILL');
+  `,file],{stdio:'pipe'}),e=>String(e.stdout)==='before commit');
+  assert.equal(inspectUpgrade(root,libraryId).from,from);
+  const receipt=await applyUpgrade(input);
+  assert.deepEqual(await applyUpgrade(input),receipt);
+  const verify=conn=>{
+    assert.deepEqual(select(conn),original);
+    if(from>=27)assert.deepEqual(getJob(conn,id),{...held,...plan});
+    assert.equal(conn.prepare('SELECT state FROM download_jobs WHERE id=?').get('job-1').state,'paused');
+    assert.equal(conn.prepare('SELECT paused FROM download_options').get().paused,1);
+    assert.equal(conn.prepare('SELECT resume_at FROM media_limits').get().resume_at,123456);
+    assert.equal(conn.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+    assert.deepEqual(conn.prepare('PRAGMA foreign_key_check').all(),[]);
+  };
+  const upgraded=openLibrary({root,expectedId:libraryId});
+  try{
+    upgraded.read(conn=>{
+      verify(conn);
+      assert.equal(conn.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='catalogue_credits'").get().n,1);
+      assert.equal(conn.prepare('SELECT count(*) n FROM download_queued_plans').get().n,Number(from>=27));
+      assert.deepEqual(conn.prepare('SELECT target_version FROM maintenance_items ORDER BY ordinal').all()
+        .map(r=>r.target_version),from>=20?[7,0]:[null,null]);
+      assert.equal(conn.prepare('SELECT count(repair_scope) n FROM maintenance_items').get().n,Number(from>=21));
+      for(const table of ['backup_plans','backup_runs','backup_control_import','backup_work_ids','backup_decisions'])
+        assert.equal(conn.prepare('SELECT count(*) n FROM '+table).get().n,0);
+    });
+  }finally{upgraded.close();}
+  const sealed=new DatabaseSync(path.join(path.dirname(file),receipt.snapshot,'library.sqlite'),{readOnly:true});
+  try{
+    assert.equal(versions.verifyIdentity(sealed,libraryId),from);
+    if(from<27)assert.throws(()=>sealed.prepare('SELECT * FROM download_queued_plans'),/no such table/);
+    else assert.equal(sealed.prepare('SELECT count(*) n FROM download_queued_plans').get().n,1);
+    verify(sealed);
+    if(from<21)assert.throws(()=>sealed.prepare('SELECT repair_scope FROM maintenance_items'),/no such column/);
+    else assert.equal(sealed.prepare('SELECT count(repair_scope) n FROM maintenance_items').get().n,1);
+    if(from<22)assert.throws(()=>sealed.prepare('SELECT * FROM backup_plans'),/no such table/);
+    else assert.equal(sealed.prepare('SELECT count(*) n FROM backup_plans').get().n,0);
+    if(from<23)assert.throws(()=>sealed.prepare('SELECT * FROM backup_read_waits'),/no such table/);
+    else assert.equal(sealed.prepare('SELECT count(*) n FROM backup_read_waits').get().n,0);
+    if(from<24)assert.throws(()=>sealed.prepare('SELECT * FROM backup_source_windows'),/no such table/);
+    else assert.equal(sealed.prepare('SELECT count(*) n FROM backup_source_windows').get().n,0);
+    assert.equal(sealed.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='catalogue_text_fields'").get().n,Number(from>=25));
+    assert.equal(sealed.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='catalogue_credits'").get().n,0);
+    if(from>=20)assert.deepEqual(sealed.prepare('SELECT target_version FROM maintenance_items ORDER BY ordinal')
+      .all().map(r=>r.target_version),[7,0]);
+  }
+  finally{sealed.close();}
+});
+
+test('repair scope is bound at admission and retirement preserves the original evidence',t=>{
+  const root=temporary(t);
+  const lib=openLibrary({root,mode:'init'});
+  t.after(()=>lib.close());
+  const scope=JSON.stringify({version:1,keys:['image-2']});
+  lib.write(db=>{
+    db.exec(`INSERT INTO works VALUES('77','one','{}');
+      INSERT INTO maintenance_runs(id,account,kind,state,created) VALUES('r','test','repair','paused',1);`);
+    const add=db.prepare("INSERT INTO maintenance_items(run,ordinal,work_id,target_version,repair_scope) VALUES('r',0,'77',?,?)");
+    for(const value of ['[1]','{}','null','not-json','{"version":true}','{"version":2}'])assert.throws(()=>add.run(1,value));
+    assert.throws(()=>add.run(null,scope));
+    add.run(1,scope);
+    assert.throws(()=>db.exec('UPDATE maintenance_items SET repair_scope=NULL'),/immutable/);
+    assert.throws(()=>db.prepare('UPDATE maintenance_items SET repair_scope=?').run('{"version":1}'),/immutable/);
+    db.exec("UPDATE maintenance_items SET result='{}'; INSERT OR REPLACE INTO works VALUES('77','two','{}')");
+    const row=db.prepare("SELECT * FROM maintenance_items WHERE run='r'").get();
+    assert.equal(row.target_version,0);
+    assert.equal(row.repair_scope,scope);
+    assert.equal(row.result,'{}');
+  });
+});
+
+test('the current schema provisions an empty schedule without silently enrolling manual works or the source account',t=>{
+  const root=temporary(t);
+  const library=openLibrary({root,mode:'init'});
+  t.after(()=>library.close());
+  library.write(db=>{
+    db.exec(`INSERT INTO source_account VALUES(1,'42','sample','profile');
+      INSERT INTO works VALUES('1','first','{}');
+      INSERT OR REPLACE INTO works VALUES('1','second','{}');
+      INSERT INTO source_members VALUES('total','1',0,1)`);
+    const tables=db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'backup_*'").all();
+    assert.equal(tables.length,26);
+    for(const {name} of tables){
+      assert.match(name,/^backup_[a-z_]+$/);
+      assert.equal(db.prepare('SELECT count(*) n FROM '+name).get().n,0,name);
+    }
+    assert.throws(()=>db.prepare(`INSERT INTO backup_plans
+      (id,library_id,uid,revision,authorization,activated_after,scope,timezone,local_time)
+      VALUES('test',?,'42',1,1,0,'all','UTC','03:00')`).run(library.libraryId),/import not ready/);
+    assert.equal(db.prepare('SELECT count(*) n FROM download_jobs').get().n,0);
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+  });
+});
+
+for(const rehearsal of [false,true])test('v22 retains the old rollback state and quarantines detached exports, detached='+rehearsal,async t=>{
+  const {root,libraryId}=oldLibrary(t);
+  const versions=await import('../../server/library.mjs');
+  const original=new DatabaseSync(dbFile(root));
+  try{
+    for(let v=1;v<22;v++)original.exec(versions['upgradeV'+v]);
+    original.exec(`PRAGMA user_version=22;
+      INSERT INTO source_account VALUES(1,'42','fixture','test-profile');
+      INSERT INTO backup_control_import(singleton,library_id,uid,complete) SELECT 1,library_id,'42',1 FROM library_identity;
+      INSERT INTO backup_plans SELECT 'p',library_id,'42',1,1,1,1,0,0,'folders','UTC','03:00',NULL,NULL FROM library_identity;
+      INSERT INTO backup_runs VALUES('r','p','timer','2026-12-02T03:00',1,1,'former',1,'claimed',NULL);`);
+  }finally{original.close();}
+  const input=command(root,libraryId);
+  input.approval.from=input.from=22;
+  input.rehearsal=rehearsal;
+  const receipt=await applyUpgrade(input);
+  const current=openLibrary({root,expectedId:libraryId});
+  try{
+    current.read(db=>{
+      assert.equal(db.prepare('SELECT enabled FROM backup_plans').get().enabled,1);
+      assert.equal(db.prepare('SELECT state FROM backup_runs').get().state,'claimed');
+      assert.equal(db.prepare('SELECT count(*) n FROM backup_read_waits').get().n,0);
+    });
+  }finally{current.close();}
+  const sealed=new DatabaseSync(path.join(path.dirname(dbFile(root)),receipt.snapshot,'library.sqlite'),{readOnly:true});
+  try{
+    assert.equal(versions.verifyIdentity(sealed,libraryId),22);
+    assert.equal(sealed.prepare('SELECT count(*) n FROM backup_plans WHERE enabled=? AND recovery_required=?')
+      .get(Number(!rehearsal),Number(rehearsal)).n,1);
+    assert.equal(sealed.prepare('SELECT state FROM backup_runs').get().state,rehearsal?'review':'claimed');
+    assert.equal(sealed.prepare('SELECT profile_id FROM source_account').get().profile_id,rehearsal?null:'test-profile');
+  }finally{sealed.close();}
+});
+
+test('v23 retains existing source boundaries and dates later folder additions independently',async t=>{
+  const {root,libraryId}=oldLibrary(t);
+  const versions=await import('../../server/library.mjs');
+  const original=new DatabaseSync(dbFile(root));
+  try{
+    for(let v=1;v<23;v++)original.exec(versions['upgradeV'+v]);
+    original.exec(`PRAGMA user_version=23;
+      INSERT INTO source_account VALUES(1,'42','fixture','test-profile');
+      INSERT INTO backup_control_import(singleton,library_id,uid,complete) SELECT 1,library_id,'42',1 FROM library_identity;
+      INSERT INTO backup_plans SELECT 'p',library_id,'42',8,3,1,1,0,3,'all','UTC','03:00',NULL,NULL FROM library_identity;
+      INSERT INTO backup_sources VALUES('p','total',1,1,NULL),('p','folder:77',1,0,NULL),('p','folder:77',2,1,NULL);
+      INSERT INTO source_read_runs(generation,job_id,job_epoch,auth_epoch,uid,source_id,active)
+        VALUES(9,'old',1,'prior','42','total',0);`);
+  }finally{original.close();}
+  const input=command(root,libraryId);
+  input.approval.from=input.from=23;
+  const receipt=await applyUpgrade(input);
+  assert.deepEqual(await applyUpgrade(input),receipt);
+  const current=openLibrary({root,expectedId:libraryId});
+  try{
+    current.write(db=>{
+      assert.equal(db.prepare('SELECT count(*) n FROM backup_source_windows WHERE plan_after=3 AND activated_after=3').get().n,3);
+      assert.equal(db.prepare('SELECT count(*) n FROM backup_pending_refs').get().n,0);
+      db.exec("INSERT INTO backup_sources VALUES('p','folder:78',1,1,NULL)");
+      assert.equal(db.prepare("SELECT activated_after n FROM backup_source_windows WHERE source_id='folder:78'").get().n,9);
+      assert.throws(()=>db.exec("UPDATE backup_source_windows SET activated_after=1 WHERE source_id='total'"),/fixed source/);
+      assert.throws(()=>db.exec("INSERT OR REPLACE INTO backup_source_windows VALUES('p','total',1,3,9)"),/fixed source/);
+      assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+    });
+  }finally{current.close();}
+  const fallback=new DatabaseSync(path.join(path.dirname(dbFile(root)),receipt.snapshot,'library.sqlite'),{readOnly:true});
+  try{
+    assert.equal(versions.verifyIdentity(fallback,libraryId),23);
+    assert.throws(()=>fallback.prepare('SELECT * FROM backup_source_windows'),/no such table/);
+  }finally{fallback.close();}
 });

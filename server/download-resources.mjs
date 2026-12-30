@@ -1,7 +1,7 @@
-import {contentHash} from '../shared/backup-protocol.mjs';
+import {contentHash} from '../shared/content-hash.mjs';
 import {createHash} from 'node:crypto';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
-import {isMediaURL} from '../electron/model.mjs';
+import {isMediaURL} from '../shared/work-model.mjs';
 import {SourceError} from './source-error.mjs';
 
 const failure = (code,message) => new SourceError(code,message);
@@ -163,6 +163,9 @@ export const hasMedia = `EXISTS(SELECT 1${mediaRows})`;
 export const hasAudio = `EXISTS(SELECT 1${mediaRows} AND ${audioRow})`;
 export const hasVisualMedia = `EXISTS(SELECT 1${mediaRows} AND NOT (${audioRow}))`;
 export const mediaBytes = `(SELECT sum(m.size)${mediaRows})`;
+// Incremental observations cannot turn integer overflow into a failed write.
+// Only safe integer totals are reused, otherwise the reader runs the original query.
+export const observedMediaBytes = `(SELECT total(m.size)${mediaRows})`;
 export const savedStatus="coalesce((SELECT status FROM maintenance_file_state WHERE work_id=w.id),json_extract(w.body,'$.localStatus'),'')";
 export const checking=savedStatus+" IN ('checking','unknown')";
 // Only registered typed assets can satisfy a required key. A pre-manifest library may still
@@ -178,7 +181,17 @@ const versionForWork='(SELECT revision FROM download_work_versions WHERE work_id
 export const complete=`CASE WHEN (${checking}) OR ${savedStatus}='partial' OR NOT EXISTS(SELECT 1 FROM download_jobs d WHERE ${fullJob}) THEN 0
  ELSE coalesce(CASE WHEN cx_has_proof_cache() THEN cx_cached_complete(w.id,${versionForWork},${manifestForWork}) END,
  cx_complete(w.id,w.body,${evidence},${manifestForWork})) END`;
-export const downloadStatus=`CASE WHEN json_extract(w.body,'$.remoteState')='unavailable' THEN 'unavailable'
+// SQL counterpart of serverSourceState for catalogue and queue predicates.
+// Never promote an ordinary list hint above a failed detail check.
+export const sourceStateSql = `CASE
+  WHEN json_extract(w.body,'$.remoteState')='unavailable' THEN 'unavailable'
+  WHEN json_extract(w.body,'$.sourceStatus.state') IN ('available','unavailable')
+    THEN json_extract(w.body,'$.sourceStatus.state')
+  WHEN json_extract(w.body,'$.sourceStatus.state')='unknown'
+    OR json_extract(w.body,'$.sourceAttempt.state')='unknown' THEN 'unknown'
+  WHEN json_extract(w.body,'$.remoteState') IN ('available','unknown') THEN json_extract(w.body,'$.remoteState')
+  ELSE 'unchecked' END`;
+export const downloadStatus=`CASE WHEN (${sourceStateSql})='unavailable' THEN 'unavailable'
  WHEN ${checking} THEN 'checking' WHEN NOT ${hasMedia} THEN 'unsaved'
  WHEN ${complete} THEN 'complete' ELSE 'partial' END`;
 

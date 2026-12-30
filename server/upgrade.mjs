@@ -1,8 +1,9 @@
+import { INDEX_SCHEMA, installCatalogueLedger, resetCatalogueLedger, rebindDetachedLedger } from './catalogue-ledger.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
-import { pathToFileURL } from 'node:url';
+import { sqlitePath } from './sqlite-path.mjs';
 import {
   CURRENT_SCHEMA,
   connect,
@@ -27,6 +28,16 @@ import {
   upgradeV14,
   upgradeV15,
   upgradeV16,
+  upgradeV17,
+  upgradeV18,
+  upgradeV19,
+  upgradeV20,
+  upgradeV21,
+  upgradeV22,
+  upgradeV23,
+  upgradeV25,
+  upgradeV26,
+  upgradeV27,
   verifyIdentity,
   writeDurably
 } from './library.mjs';
@@ -43,6 +54,7 @@ function confirm({ expectedId, from, to, imageDigest, approval }) {
     !Number.isInteger(from) ||
     from < 1 ||
     from >= CURRENT_SCHEMA ||
+    (CURRENT_SCHEMA === INDEX_SCHEMA && from > 28) ||
     to !== CURRENT_SCHEMA ||
     typeof imageDigest !== 'string' ||
     !/^sha256:[0-9a-f]{64}$/.test(imageDigest) ||
@@ -83,6 +95,29 @@ export function detachBatchCredentials(db){
     WHERE json_type(auth,'$.sessionKey') IS NOT NULL OR state IN ('pending','paused','waiting-auth')`);
 }
 
+// Detached copies cannot prove which later cancellations or scope changes
+// occurred on the original. Preserve evidence but never resume their timers.
+export function quarantineBackupPlans(db){
+  db.exec(`UPDATE backup_plans SET enabled=0,recovery_required=1
+      WHERE enabled<>0 OR recovery_required<>1;
+    UPDATE backup_runs SET state='review'
+      WHERE state IN ('claimed','waiting','paused')`);
+}
+
+// A detached copy has no authority to reuse the source's login, grant or
+// outstanding automatic work. Also used for verified historical inputs that
+// may have been sealed before all these fields were removed on export.
+export function detachOperationalState(db,from){
+  if(from>=10)db.exec(`DELETE FROM download_auth;
+    UPDATE download_manifests SET body=json_remove(body,'$.auth.sessionKey')
+      WHERE json_type(body,'$.auth.sessionKey') IS NOT NULL`);
+  if(from>=17)detachBatchCredentials(db);
+  if(from>=22)quarantineBackupPlans(db);
+  if(from>=5)db.exec('UPDATE source_account SET profile_id=NULL WHERE profile_id IS NOT NULL');
+  if(from>=3)db.exec('DELETE FROM interactive_lease');
+  if(from===INDEX_SCHEMA)resetCatalogueLedger(db);
+}
+
 function hashFile(file) {
   const hash = createHash('sha256');
   const buffer = Buffer.alloc(128 * 1024);
@@ -121,9 +156,9 @@ export async function verifiedSnapshot(layout, status, request) {
     verifyIdentity(source, layout.libraryId);
     const expected = inventory(source);
     writeDurably(file, Buffer.alloc(0));
-    await backup(source, file);
+    await backup(source, sqlitePath(file));
     assertOwnedStage();
-    const isolated = new DatabaseSync(pathToFileURL(file).href + '?mode=rw');
+    const isolated = new DatabaseSync(sqlitePath(file, 'rw'));
     try {
       // Make the exported file self-contained even when its source is using WAL.
       if (isolated.prepare('PRAGMA journal_mode=DELETE').get().journal_mode !== 'delete') {
@@ -131,19 +166,16 @@ export async function verifiedSnapshot(layout, status, request) {
       }
       if (request.rehearsal) {
         isolated.exec('PRAGMA secure_delete=ON');
-        if (status.from >= 10)
-          isolated.exec(
-            "DELETE FROM download_auth; UPDATE download_manifests SET body=json_remove(body,'$.auth.sessionKey') WHERE json_type(body,'$.auth.sessionKey') IS NOT NULL"
-          );
-        if(status.from>=17)detachBatchCredentials(isolated);
-        if (status.from >= 5) isolated.exec('UPDATE source_account SET profile_id=NULL');
-        if (status.from >= 3) isolated.exec('DELETE FROM interactive_lease');
+        isolated.exec('BEGIN IMMEDIATE');
+        detachOperationalState(isolated,status.from);
+        isolated.exec('COMMIT');
         isolated.exec('VACUUM');
+        if(status.from===INDEX_SCHEMA)rebindDetachedLedger(isolated);
       }
     } finally {
       isolated.close();
     }
-    const check = new DatabaseSync(pathToFileURL(file).href + '?mode=ro&immutable=1', { readOnly: true });
+    const check = new DatabaseSync(sqlitePath(file, 'ro&immutable=1'), { readOnly: true });
     try {
       const integrity = check.prepare('PRAGMA integrity_check').all();
       if (
@@ -275,7 +307,20 @@ export async function applyUpgrade(input) {
     if (from <= 13) writer.exec(upgradeV13);
     if (from <= 14) writer.exec(upgradeV14);
     if (from <= 15) writer.exec(upgradeV15);
-    writer.exec(upgradeV16);
+    if (from <= 16) writer.exec(upgradeV16);
+    if (from <= 17) writer.exec(upgradeV17);
+    if (from <= 18) writer.exec(upgradeV18);
+    if (from <= 19) writer.exec(upgradeV19);
+    if (from <= 20) writer.exec(upgradeV20);
+    if (from <= 21) writer.exec(upgradeV21);
+    if (from <= 22) writer.exec(upgradeV22);
+    if (from <= 23) writer.exec(upgradeV23);
+    // V26 supersedes the V25 expression index in full. Earlier libraries
+    // should not build an unbounded copy just to drop it immediately.
+    if (from <= 25) writer.exec(upgradeV25);
+    if (from <= 26) writer.exec(upgradeV26);
+    if (from <= 27) writer.exec(upgradeV27);
+    if (CURRENT_SCHEMA === INDEX_SCHEMA) installCatalogueLedger(writer);
     writer.exec(`PRAGMA user_version=${CURRENT_SCHEMA}`);
     if (verifyIdentity(writer, expectedId) !== to) throw Error('Upgraded schema failed verification.');
     writer

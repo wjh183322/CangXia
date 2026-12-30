@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { sqlitePath } from './sqlite-path.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { connect, inspectLayout, syncDirectory, verifyIdentity } from './library.mjs';
 
@@ -33,7 +34,8 @@ export function openDownloadStore({ root, library, fileHook = () => {} }) {
   if (created) fs.closeSync(fs.openSync(lockPath, 'wx', 0o600));
   const stat = fs.lstatSync(lockPath);
   if (!stat.isFile() || stat.nlink !== 1) throw Error('下载锁文件无效。');
-  const pinned = [volume.dir, media, staging, lockPath, volume.file].map((file) => [
+  const directories = [volume.dir, media, staging];
+  const pinned = [...directories, lockPath, volume.file].map((file) => [
     file,
     fs.lstatSync(file, { bigint: true })
   ]);
@@ -43,20 +45,41 @@ export function openDownloadStore({ root, library, fileHook = () => {} }) {
       if (
         current.dev !== before.dev ||
         current.ino !== before.ino ||
+        current.isDirectory() !== before.isDirectory() ||
         current.isSymbolicLink() ||
         (!current.isDirectory() && current.nlink !== 1n)
       )
         throw Error('NAS 资料库或下载目录身份发生变化。');
     }
   };
+  // A fresh pin check already visits all three directories. Only the
+  // ordinary single-volume layout qualifies; keep full checks otherwise.
+  if (
+    path.isAbsolute(volume.dir) &&
+    (process.platform !== 'win32' || staging.length <= 32760) &&
+    pinned.slice(0, directories.length).every(([, stat]) => stat.isDirectory() && stat.dev === pinned[0][1].dev)
+  ) {
+    layout.checkedMediaRoot = function () {
+      if (this !== layout || layout.root !== volume.dir || layout.media !== media || layout.staging !== staging) return;
+      layout.assertCurrent();
+      return media;
+    };
+  }
   let lock, db;
   try {
     if (fs.readdirSync(staging).some((n) => !['commits', 'worker.sqlite'].includes(n)))
       throw Error('暂存目录中存在未知文件。');
-    lock = new DatabaseSync(lockPath, { timeout: 0 });
+    lock = new DatabaseSync(sqlitePath(lockPath), { timeout: 0 });
     if (created) {
-      lock.exec('CREATE TABLE owner(id TEXT PRIMARY KEY) STRICT');
-      lock.prepare('INSERT INTO owner VALUES(?)').run(library.libraryId);
+      // Publish the worker schema and the library it belongs to together.
+      lock.exec('BEGIN IMMEDIATE');
+      try {
+        lock.exec('CREATE TABLE owner(id TEXT PRIMARY KEY) STRICT');
+        lock.prepare('INSERT INTO owner VALUES(?)').run(library.libraryId);
+        lock.exec('COMMIT');
+      } finally {
+        if (lock.isTransaction) lock.exec('ROLLBACK');
+      }
       syncDirectory(staging);
       syncDirectory(media);
     }
@@ -104,7 +127,13 @@ export function openDownloadStore({ root, library, fileHook = () => {} }) {
   const store = {
     db,
     layout,
+    ownsWorker(){
+      if(!db.isOpen || !lock.isOpen || !lock.isTransaction)return false;
+      layout.assertCurrent();
+      return true;
+    },
     fileHook,
+    observeMediaQueue: library.observeMediaQueue,
     withWrite,
     nextRevision: () =>
       db.prepare('UPDATE download_options SET revision=revision+1 RETURNING revision').get().revision,

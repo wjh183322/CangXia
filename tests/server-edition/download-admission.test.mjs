@@ -7,6 +7,7 @@ import {randomUUID,X509Certificate} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {openLibrary} from '../../server/library.mjs';
 import {dispatchBatches} from '../../server/download-batches.mjs';
+import {getJob} from '../../server/download-records.mjs';
 import {createDownloads} from '../../server/downloads.mjs';
 import {createSourceBrowser} from '../../server/source-browser.mjs';
 import {createSessionService} from '../../server/session.mjs';
@@ -25,7 +26,7 @@ function fixture(t,count=65){
       db.prepare("INSERT INTO source_members VALUES('total',?,?,0)").run(id,i);
     }
   });const libraryId=first.libraryId;first.close();
-  const provider={uid,key:fingerprint},details=[];
+  const provider={uid,key:fingerprint,urls:[]},details=[];
   async function openProvider(saved){
     return {async self(){return {uid:provider.uid,nickname:'fixture'};},async sessionKey(){return provider.key;},
       async storage(){return {cookies:[],origins:[],fixture:'persisted'};},endLogin(){},async close(){},
@@ -41,6 +42,7 @@ function fixture(t,count=65){
     const library=openLibrary({root:rootDir,expectedId:libraryId});
     const source=createSourceBrowser({library,root:rootDir,openProvider});
     const downloads=createDownloads({library,root:rootDir,source,fetchAsset:async url=>{
+      provider.urls.push(url);
       if(url===address('1000','old'))return new Response(null,{status:403});
       return new Response(png,{headers:{'content-type':'image/png','content-length':String(png.length)}});
     }});
@@ -436,4 +438,286 @@ test('pinned HTTPS admission preview and both confirmations survive eight second
   assert.ok(client.state().owned);
   s.sessions.interactiveCommand=originalCommand;
   assert.deepEqual(await client.command(commands[0]),receipts[0]);
+});
+
+test('dispatch merges both pending states by insertion order and resumes without skipping substitutions',async t=>{
+  const service=fixture(t,50).open();
+  const {store}=service.downloads;
+  // Neither sorting by ID nor concatenating the two state groups is correct.
+  const order=Array.from({length:47},(_,i)=>String(1000+(i*17)%47));
+  const pending=id=>Number(id)%3===0?'pending-removal':'pending';
+  const blocks=[],admitted=[];
+  store.withWrite(db=>{
+    db.exec(`INSERT INTO download_batches VALUES('mixed','owner','missing','{"admission":{}}','{}',47,'pending',1);
+      INSERT INTO download_batches VALUES('other','owner','missing','{}','{}',1,'paused',2)`);
+    const put=db.prepare(`INSERT INTO download_batch_items(batch,work_id,version,state)
+      SELECT ?,work_id,revision,? FROM download_work_versions WHERE work_id=?`);
+    for(const id of order)put.run('mixed',pending(id),id);
+    put.run('other','pending',order[0]);
+  });
+  const run=closed=>dispatchBatches(store,{
+    authorized:()=>({}),closed,wake:()=>{},
+    classify(db,ids){
+      blocks.push(ids);
+      return ids.map(id=>({id,missing:pending(id)==='pending'?'pending':'remove'}));
+    },
+    enqueue(db,[id]){
+      admitted.push(id);
+      return pending(id)==='pending'?{queued:1}:{removed:1};
+    }
+  });
+  await run(()=>blocks.length===1);
+  assert.deepEqual(blocks,[order.slice(0,16)]);
+  store.withWrite(db=>{
+    db.prepare("UPDATE download_batch_items SET state='cancelled' WHERE batch='mixed' AND work_id=?").run(order[17]);
+    db.prepare('UPDATE download_work_versions SET revision=revision+1 WHERE work_id=?').run(order[18]);
+  });
+  await run(()=>false);
+  assert.deepEqual(blocks.flat(),order.filter(id=>id!==order[17]));
+  assert.deepEqual(blocks.map(rows=>rows.length),[16,16,14]);
+  assert.deepEqual(admitted,order.filter(id=>id!==order[17]&&id!==order[18]));
+  assert.equal(service.state('mixed').state,'finished');
+  const state=store.db.prepare('SELECT state FROM download_batch_items WHERE batch=? AND work_id=?');
+  assert.equal(state.get('mixed',order[17]).state,'cancelled');
+  assert.equal(state.get('mixed',order[18]).state,'changed');
+  assert.equal(state.get('other',order[0]).state,'pending');
+});
+
+async function pausedBatch(t){
+  const f=fixture(t);
+  const s=f.open();s.acquire();await s.verify();
+  // Exercise never-started items without racing a live staging file.
+  s.library.write(db=>db.exec("INSERT INTO media_limits VALUES('42',0,1)"));
+  const {batchId}=s.admit();
+  const until=Date.now()+15000;
+  while(s.state(batchId).state!=='finished'){
+    assert.ok(Date.now()<until,'dispatch timeout');
+    await new Promise(resolve=>setTimeout(resolve,15));
+  }
+  s.command('control-download',{action:'pause',ids:null});
+  await s.downloads.run();
+  assert.equal(s.state(batchId).queued,65);
+  assert.deepEqual(f.provider.urls,[]);
+  assert.equal(s.library.read(db=>db.prepare('SELECT count(*) n FROM download_queued_plans').get().n),65);
+  return {f,s};
+}
+
+test('pending plans keep frozen URLs, per-job hold and ordering across pause, restart and first execution',async t=>{
+  const {f,s}=await pausedBatch(t);
+  const id='1064';
+  const raw=s.library.read(db=>db.prepare('SELECT body FROM download_manifests WHERE id=?').get(id).body);
+  assert.ok(JSON.parse(raw).queuedPlan.digest);
+  assert.ok(!raw.includes(address(id,'old')));
+  const job=s.library.read(db=>getJob(db,id));
+  assert.equal(job.state,'paused');
+  assert.deepEqual(job.candidates['image-0'],[address(id,'old')]);
+  const list=s.query('download-page',{tab:'active',page:2}).jobs;
+  assert.match(list.find(row=>row.id===id).message,/0\/1/);
+  s.command('control-download',{action:'hold',ids:['1063']});
+  await s.close();
+  const next=f.open();next.acquire();await next.verify();
+  assert.deepEqual(next.library.read(db=>getJob(db,id)),job);
+  next.library.write(db=>db.prepare("UPDATE works SET body=json_set(body,'$.images[0].urls[0]',?) WHERE id=?")
+    .run(address(id,'new'),id));
+  next.command('control-download',{action:'resume',ids:null});
+  await next.downloads.run();
+  assert.ok(f.provider.urls.includes(address(id,'old')));
+  assert.ok(!f.provider.urls.includes(address(id,'new')));
+  next.library.read(db=>{
+    assert.equal(getJob(db,'1063').manualHold,true);
+    const done=getJob(db,id);
+    assert.equal(done.state,'complete');
+    assert.equal(done.instanceId,job.instanceId);
+    assert.equal(db.prepare('SELECT count(*) n FROM download_queued_plans').get().n,0);
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+  });
+});
+
+test('missing or swapped pending plans block only the affected jobs, never a substitute URL',async t=>{
+  const {f,s}=await pausedBatch(t);
+  s.library.write(db=>{
+    db.exec(`UPDATE download_queued_plans SET body=(SELECT body FROM download_queued_plans WHERE job='1063') WHERE job='1061';
+      DELETE FROM download_queued_plans WHERE job='1062'`);
+    for(const id of ['1061','1062'])assert.throws(()=>getJob(db,id),{code:'NAS_QUEUE_PLAN_INVALID'});
+  });
+  s.command('control-download',{action:'resume',ids:null});
+  await s.downloads.run();
+  s.library.read(db=>{
+    for(const id of ['1061','1062']){
+      assert.equal(db.prepare('SELECT state FROM download_jobs WHERE id=?').get(id).state,'review');
+      assert.ok(!f.provider.urls.includes(address(id,'old')));
+    }
+    assert.equal(getJob(db,'1064').state,'complete');
+    const left=db.prepare(`SELECT j.id,j.state,json_extract(m.body,'$.reason.code') reason
+      FROM download_jobs j JOIN download_manifests m USING(id) WHERE j.state<>'complete' ORDER BY j.id`).all();
+    assert.deepEqual(left.map(r=>r.id),['1061','1062'],JSON.stringify(left));
+  });
+  s.command('control-download',{action:'cancel',ids:['1061'],state:'waiting'});
+  assert.equal(s.library.read(db=>db.prepare("SELECT state FROM download_jobs WHERE id='1061'").get().state),'review');
+  s.command('control-download',{action:'cancel',ids:null,state:'failed'});
+  await s.downloads.run();
+  assert.equal(s.library.read(db=>db.prepare("SELECT count(*) n FROM download_jobs WHERE state='cancelled'").get().n),2);
+  s.library.write(db=>{
+    assert.equal(s.downloads.enqueue(db,['1061','1062'],'missing').queued,2);
+    assert.deepEqual(getJob(db,'1061').candidates['image-0'],[address('1061','old')]);
+  });
+});
+
+test('an independent snapshot preserves queued resource proofs without restoring a serving credential',async t=>{
+  const {s,f}=await pausedBatch(t);
+  const read=db=>getJob(db,'1064');
+  const original=s.library.read(read);
+  const saved=await preserveBeforeRollback({root:f.root,uid,libraryId:f.libraryId,confirmed:true,
+    imageDigest:'sha256:'+'d'.repeat(64)});
+  assert.equal(saved.verified,true);
+  const restored=await restoreApproved({...saved,target:path.join(f.dir,'independent'),uid,
+    libraryId:f.libraryId,confirmed:true});
+  const copy=openLibrary({root:restored.target,expectedId:f.libraryId});
+  try{
+    copy.read(db=>{
+      const job=read(db);
+      assert.equal(job.instanceId,original.instanceId);
+      assert.equal(job.state,'paused');
+      assert.equal(job.auth.sessionKey,undefined);
+      assert.deepEqual(job.candidates,original.candidates);
+      assert.deepEqual(job.expected,original.expected);
+      assert.equal(db.prepare('SELECT count(*) n FROM download_auth').get().n,0);
+      assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+    });
+  }finally{copy.close();}
+  assert.deepEqual(s.library.read(read),original);
+});
+
+test('a queued plan follows rollback and cannot be inherited by a replacement after cancellation',async t=>{
+  const {s}=await pausedBatch(t);
+  const before=s.library.read(db=>getJob(db,'1064'));
+  s.library.write(db=>{
+    db.exec('SAVEPOINT pending_case');
+    try{
+      const active=db.prepare('SELECT id FROM download_jobs WHERE state=?').all('paused');
+      assert.equal(active.length,65);
+      db.prepare("DELETE FROM download_manifests WHERE id='1064'").run();
+      assert.equal(db.prepare("SELECT count(*) n FROM download_queued_plans WHERE job='1064'").get().n,0);
+    }finally{db.exec('ROLLBACK TO pending_case; RELEASE pending_case');}
+  });
+  assert.deepEqual(s.library.read(db=>getJob(db,'1064')),before);
+  s.command('control-download',{action:'cancel',ids:null});
+  await s.downloads.run();
+  assert.equal(s.library.read(db=>getJob(db,'1064').state),'cancelled');
+  s.library.write(db=>{
+    const result=s.downloads.enqueue(db,['1064'],'missing');
+    assert.equal(result.queued,1);
+    assert.notEqual(getJob(db,'1064').instanceId,before.instanceId);
+    assert.equal(db.prepare("SELECT count(*) n FROM download_queued_plans WHERE job='1064'").get().n,0);
+  });
+});
+
+test('a failed pending plan insert rolls back the manifest, work version and batch position',async t=>{
+  const f=fixture(t),s=f.open();s.acquire();await s.verify();
+  s.library.write(db=>db.exec("INSERT INTO media_limits VALUES('42',0,1)"));
+  const {db}=s.downloads.store;
+  const versions=()=>db.prepare('SELECT work_id,revision FROM download_work_versions ORDER BY work_id').all();
+  const before=versions();
+  db.exec(`CREATE TEMP TRIGGER fail_plan BEFORE INSERT ON main.download_queued_plans WHEN NEW.job='1005'
+    BEGIN SELECT RAISE(ABORT,'fixture storage interruption'); END`);
+  const {batchId}=s.admit();
+  await assert.rejects(s.downloads.run(),/fixture storage interruption/);
+  assert.equal(s.state(batchId).queued,0);
+  assert.deepEqual(versions(),before);
+  for(const table of ['download_jobs','download_manifests','download_queued_plans'])
+    assert.equal(db.prepare('SELECT count(*) n FROM '+table).get().n,0);
+  db.exec('DROP TRIGGER temp.fail_plan');
+  await s.downloads.run();
+  assert.equal(s.state(batchId).queued,65);
+  assert.equal(db.prepare('SELECT count(*) n FROM download_queued_plans').get().n,65);
+  assert.deepEqual(db.prepare('SELECT id FROM download_manifests ORDER BY rowid').all().map(row=>row.id),
+    Array.from({length:65},(_,i)=>String(i+1000)));
+  assert.deepEqual(f.provider.urls,[]);
+});
+
+test('batch dispatch reuses write statements only within each 16-item transaction',async t=>{
+  const f=fixture(t),s=f.open();s.acquire();await s.verify();
+  s.library.write(db=>db.exec("INSERT INTO media_limits VALUES('42',0,1)"));
+  const {db}=s.downloads.store;
+  const prepare=db.prepare;
+  const writes=new Map();
+  db.prepare=function(sql){
+    const stmt=prepare.call(this,sql);
+    const table=/^INSERT INTO (download_jobs|download_manifests|download_queued_plans)\b/.exec(sql)?.[1];
+    if(table){
+      const counts=writes.get(table)??[];
+      writes.set(table,counts);
+      const i=counts.push(0)-1,run=stmt.run;
+      stmt.run=function(...args){counts[i]++;return run.apply(this,args);};
+    }
+    return stmt;
+  };
+  try{
+    const {batchId}=s.admit();
+    await s.downloads.run();
+    assert.equal(s.state(batchId).queued,65);
+  }finally{db.prepare=prepare;}
+  for(const table of ['download_jobs','download_manifests','download_queued_plans']){
+    assert.deepEqual(writes.get(table),[16,16,16,16,1],table);
+  }
+  for(let i=0;i<65;i++){
+    const id=String(1000+i),job=getJob(db,id);
+    assert.equal(job.workId,id);
+    assert.deepEqual(job.candidates['image-0'],[address(id,'old')]);
+  }
+});
+
+test('dispatch checks each work after a new removal lock and continues past the rejected item',async t=>{
+  const f=fixture(t),s=f.open();s.acquire();await s.verify();
+  s.library.write(db=>db.exec("INSERT INTO media_limits VALUES('42',0,1)"));
+  const {db}=s.downloads.store;
+  // Install a lock after the first insert, inside the same slice. The
+  // second item must see it even though the statement was already used.
+  db.exec(`CREATE TEMP TRIGGER test_new_lock AFTER INSERT ON main.download_queued_plans
+    WHEN NEW.job='1000' BEGIN
+      INSERT INTO removal_batches(token,account,scope,revision,state,created,body)
+        VALUES('testing','owner','files',1,'paused',1,'{}');
+      INSERT INTO removal_items(token,ordinal,work_id,state,body)
+        VALUES('testing',0,'1001','ready','{}');
+    END`);
+  const {batchId}=s.admit();
+  await s.downloads.run();
+  assert.equal(s.state(batchId).queued,64);
+  const failed=db.prepare("SELECT work_id FROM download_batch_items WHERE batch=? AND state='failed'").all(batchId);
+  assert.deepEqual(failed.map(row=>row.work_id),['1001']);
+  assert.equal(getJob(db,'1001'),null);
+  assert.equal(getJob(db,'1002').id,'1002');
+  assert.equal(getJob(db,'1064').id,'1064');
+  assert.deepEqual(f.provider.urls,[]);
+});
+
+test('whole rollback during dispatch leaves the entire slice pending for exactly one retry',async t=>{
+  const {downloads:{store}}=fixture(t,2).open();
+  const {db}=store;
+  store.withWrite(conn=>conn.exec(`
+    INSERT INTO download_batches VALUES('batch','owner','missing','{}','{}',2,'pending',1);
+    INSERT INTO download_batch_items(batch,work_id,version,state)
+      SELECT 'batch',work_id,revision,'pending' FROM download_work_versions ORDER BY work_id;
+    CREATE TEMP TRIGGER stop_second BEFORE INSERT ON download_jobs WHEN NEW.id='1001'
+      BEGIN SELECT RAISE(ROLLBACK,'dispatch interrupted'); END;`));
+  const states=()=>db.prepare("SELECT state FROM download_batch_items WHERE batch='batch' ORDER BY work_id").all().map(r=>r.state);
+  let wakes=0;
+  const run=()=>dispatchBatches(store,{
+    authorized:()=>({}),closed:()=>false,wake:()=>wakes++,
+    enqueue(conn,[id]){
+      conn.prepare("INSERT INTO download_jobs VALUES(?,?,'queued')").run(id,id);
+      return {queued:1};
+    }
+  });
+  await assert.rejects(run(),/dispatch interrupted/);
+  assert.equal(db.isTransaction,false);
+  assert.equal(wakes,0);
+  assert.deepEqual(states(),['pending','pending']);
+  assert.equal(db.prepare('SELECT count(*) n FROM download_jobs').get().n,0);
+  db.exec('DROP TRIGGER temp.stop_second');
+  await run();
+  await run();
+  assert.equal(wakes,1);
+  assert.deepEqual(states(),['queued','queued']);
+  assert.deepEqual(db.prepare('SELECT id FROM download_jobs ORDER BY id').all().map(r=>r.id),['1000','1001']);
 });

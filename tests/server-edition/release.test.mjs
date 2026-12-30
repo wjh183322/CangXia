@@ -71,13 +71,40 @@ test('Docker context only accepts named repository inputs, excluding private run
   assert.equal(rules.shift(),'**');
   for(const rule of rules) assert.match(rule,/^![a-zA-Z0-9./_-]+$/);
   assert.ok(rules.includes('!server/cover-helper.py'));
+  assert.ok(rules.includes('!server/card-preview.py'));
+  assert.ok(rules.includes('!server/card-previews.mjs'));
+  assert.ok(rules.includes('!server/schema/v18.sql'));
+  assert.ok(rules.includes('!server/schema/v19.sql'));
+  assert.ok(rules.includes('!server/schema/v20.sql'));
+  assert.ok(rules.includes('!server/schema/v21.sql'));
+  assert.ok(rules.includes('!server/schema/v22.sql'));
+  assert.ok(rules.includes('!server/schema/v23.sql'));
+  assert.ok(rules.includes('!server/schema/v24.sql'));
+  assert.ok(rules.includes('!server/schema/v25.sql'));
+  assert.ok(rules.includes('!server/schema/v26.sql'));
+  assert.ok(rules.includes('!server/schema/v27.sql'));
+  assert.ok(rules.includes('!server/schema/v28.sql'));
+  assert.ok(rules.includes('!server/maintenance-report.mjs'));
+  assert.ok(rules.includes('!server/maintenance-diagnostic.mjs'));
+  assert.ok(rules.includes('!server/maintenance-registration.mjs'));
+  assert.ok(rules.includes('!server/media-limit.mjs'));
+  assert.ok(rules.includes('!server/catalogue-revisions.mjs'));
+  assert.ok(rules.includes('!server/sqlite-path.mjs'));
+  assert.ok(rules.includes('!server/sqlite-statement.mjs'));
+  assert.ok(rules.includes('!server/selection-snapshots.mjs'));
+  assert.ok(rules.includes('!server/queue-counts.mjs'));
+  assert.ok(rules.includes('!server/workspace-watch.mjs'));
+  assert.ok(rules.includes('!electron/server-workspace-watch.mjs'));
+  assert.ok(rules.includes('!electron/server-query-pool.mjs'));
+  assert.ok(rules.includes('!server/read-archive.mjs'));
   assert.ok(!rules.some(x=>/\.(sqlite|pem|key|mp4)$|\.evidence|node_modules|backup-server\//.test(x)));
 });
 
 test('ordinary verification only uploads exact JSON records and owner approval separates public distribution from stable',()=>{
   const read=(f)=>readFileSync(new URL('../../'+f,import.meta.url),'utf8');
   const normal=read('.github/workflows/server-edition-full.yml');
-  assert.deepEqual([...normal.matchAll(/^          path: (.+)$/gm)].map(m=>m[1].trim()),
+  const uploads=normal.split('      - uses: actions/upload-artifact@').slice(1);
+  assert.deepEqual(uploads.map(step=>step.split('\n      - ')[0].match(/^          path: (.+)$/m)?.[1].trim()),
     ['release/server/candidate.json','release/server-linux/candidate.json']);
   assert.doesNotMatch(normal,/packages: write|promote-server-image|windows-.*\.exe/);
   const approval=read('.github/workflows/server-edition-approval.yml');
@@ -122,4 +149,40 @@ test('promotable status requires the completed public Windows delivery and the m
   assert.equal(check(needs('public','skipped','nas')).component,'nas');
   assert.throws(()=>check(needs('public','success','nas')));
   const failed=needs('private','skipped');failed.registry.result='failure';assert.throws(()=>check(failed));
+});
+
+test('bundled acceptance guide keeps separate desktop and NAS file names and plan safety steps',()=>{
+  const guide=readFileSync(new URL('../../docs/server-edition/release-acceptance.md',import.meta.url),'utf8');
+  const rehearsal=readFileSync(new URL('../../docs/server-edition/migration-rehearsal.md',import.meta.url),'utf8');
+  const pkg=JSON.parse(readFileSync(new URL('../../package.json',import.meta.url)));
+  for(const format of ['nsis','portable']){
+    const name=pkg.build[format].artifactName.replace('${version}','<Windows 版本>');
+    assert.ok(guide.includes(name),format);
+  }
+  assert.match(guide,/CangXia-Server-<NAS 版本>-NAS\.zip/);
+  assert.match(guide,/停用计划.*已受理下载仍按普通队列执行/);
+  assert.doesNotMatch(guide,/CangXia-Server-\d+\.\d+\.\d+-/);
+  assert.doesNotMatch(rehearsal,/使用 \d+\.\d+\.\d+ Compose/);
+});
+
+test('refactor verification covers Windows upgrade and two Linux library baselines without enabling distribution',()=>{
+  const read=f=>readFileSync(new URL('../../'+f,import.meta.url),'utf8');
+  const ci=read('.github/workflows/server-edition-full.yml');
+  assert.ok(ci.includes('branches: [codex/server-edition-full, codex/server-refactor, codex/server-verify-04256]'));
+  for(const name of ['windows','linux','windows-upgrade']){
+    const job=ci.split('\n  '+name+':\n')[1]?.split(/\n  [a-z-]+:\n/)[0];
+    assert.ok(job?.includes("github.ref == 'refs/heads/codex/server-verify-04256'"),name);
+    assert.ok(job?.includes("github.ref == 'refs/heads/codex/server-refactor'"),name);
+  }
+  assert.ok(ci.includes('smoke-server-install.ps1 -PreviousBuild'));
+  assert.ok(ci.includes('node scripts/verify-server-release-files.mjs release/server'));
+  assert.doesNotMatch(ci,/permissions:.*write|git push|docker push|gh release/);
+  const shell=read('scripts/test-server-container.sh');
+  for(const v of ['0.4.5','0.4.12']) assert.ok(shell.includes('check_upgrade '+v+' '));
+  assert.ok(shell.includes('fixture_run upgrade-17'));
+  assert.ok(shell.includes('fixture_run mounted-index'));
+  assert.ok(shell.includes('migration-required'));
+  const promote=read('scripts/promote-server-image.sh');
+  assert.ok(promote.includes('.head_branch=="codex/server-edition-full"'));
+  assert.doesNotMatch(promote,/server-refactor/);
 });

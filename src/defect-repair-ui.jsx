@@ -1,3 +1,4 @@
+import {actionLabels,liveFileStates,maintenanceQuery,maintenanceSelection,scopedRepair} from './server-maintenance-view.mjs';
 import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {AlertCircle,CheckCircle,ExternalLink,LoaderCircle,Pause,RefreshCw} from 'lucide-react';
 import {Pagination} from './workspace-ui.jsx';
@@ -63,22 +64,29 @@ const fileStates = {
   failed: '失败'
 };
 const sourceStates = {
-  available: '可访问',
-  unavailable: '不可访问',
+  available: '正常',
+  unavailable: '已失效',
   unknown: '暂无法确认',
-  unchecked: '尚未核验'
+  unchecked: '未核验'
 };
 function maintenanceIssueText(issue, item) {
   const state = item.jobs?.find(job => job.id === issue.jobId)?.state ?? issue.jobState;
   if (state === 'waiting-auth') return '下载正在等待账号核验，请连接资料库绑定的抖音账号后重试。';
   if (state === 'waiting-rate') return '下载遇到平台限流，请稍后重试。';
-  if (issue.retryCleanup) return '已取消任务的暂存仍待清理。可在此重试；请核对任何未登记的文件。';
+  if (issue.retryCleanup && issue.cleanupStep && issue.reason) return '任务已取消。' + issue.reason;
+  if (issue.retryCleanup) return '已取消任务的暂存仍待清理。可在此重试，请核对任何未登记的文件。';
   if (issue.code === 'COVER_DISPLAY_FAILED') return '检查时客户端未能显示封面。';
+  if (issue.code === 'NAS_DOWNLOAD_FAILED' && item.sourceStatus === 'available' &&
+      (state === 'unavailable' || (!issue.jobId && item.jobs?.some(j=>j.state==='unavailable') &&
+        !item.jobs.some(j=>['failed','waiting-rate','waiting-auth','review'].includes(j.state)))))
+    return '来源已恢复的任务请到下载管理的“已失效”页单独重试。';
   if (item.repairable && issue.code === 'NAS_DOWNLOAD_FAILED') return '下载未完成，可在此重试。';
   if (item.repairable && issue.code === 'NAS_REGISTRATION_PENDING') return '归档登记未完成，可在此继续。';
   return issue.reason;
 }
 export function ServerMaintenancePanel({ api, initialId, initialState, onDetail, onClose, onCoverLoaded }) {
+  const [view,setView]=useState(initialState?.view ?? (initialId?'report':'current'));
+  const reading=useRef(null);
   const [id, setId] = useState(initialId),
     [historyPage, setHistoryPage] = useState(initialState?.historyPage ?? 1),
     [history, setHistory] = useState(null);
@@ -100,6 +108,7 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
     const image = new Image();
     const url = new URL(work.serverCoverURL);
     url.searchParams.set('reloadCover', '1');
+    url.searchParams.set('request',crypto.randomUUID());
     image.src = url.href;
     try {
       await image.decode();
@@ -112,29 +121,51 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
   useEffect(() => {
     let live = true,
       timer;
+    const overview=()=>api.defectOverview({ page: historyPage, views: 1 });
+    async function followOtherRun(){
+      try{
+        const next=await overview();
+        if(!live)return;
+        setHistory(next);
+        if(next.items.some(item=>item.state==='running'))timer=setTimeout(followOtherRun,450);
+        else if(view==='current')setRefresh(n=>n+1);
+      }catch(e){if(live)setError(e.message);}
+    }
     async function load() {
       try {
-        const past = await api.defectOverview({ page: historyPage });
+        const past = await overview();
         if (!live) return;
         setHistory(past);
-        const current = id ?? past.items[0]?.id;
-        if (!current) {
+        const mode=past.maintenanceViews===1?view:'legacy';
+        const q=maintenanceQuery(mode,id ?? past.items[0]?.id,{page,fileStatus,sourceStatus,stage,follow:true});
+        if (!q) {
           setReport(null);
+          setError('');
           return;
         }
-        const next = await api.defectPage({
-          id: current,
-          page,
-          fileStatus,
-          sourceStatus,
-          stage,
-          follow: true
-        });
+        if(mode==='current' && reading.current){
+          try{await reading.current;}catch{}
+          if(!live)return;
+        }
+        const task=api.defectPage(q);
+        if(mode==='current')reading.current=task;
+        const next=await task;
         if (!live) return;
+        // The page can finish between the overview and detail reads.
+        // Apply its newer state only to the same run, never to another job.
+        let summaries=past.items;
+        if(mode!=='legacy' && next.id){
+          summaries=past.items.map(item=>item.id===next.id && next.version>=item.version
+            ? {...item,state:next.state,version:next.version,processed:next.processed,pendingJobs:next.pendingJobs}
+            : item);
+          setHistory({...past,items:summaries});
+        }
         if (next.page !== page) setPage(next.page);
         setReport(next);
         setError('');
         if (next.state === 'running' || next.pendingJobs > 0) timer = setTimeout(load, 450);
+        else if(mode!=='legacy' && summaries.some(item=>item.state==='running'))
+          timer=setTimeout(followOtherRun,450);
       } catch (e) {
         if (live) setError(e.message);
       }
@@ -145,14 +176,19 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
       live = false;
       clearTimeout(timer);
     };
-  }, [api, id, page, stage, sourceStatus, fileStatus, historyPage, refresh]);
+  }, [api, view, id, page, stage, sourceStatus, fileStatus, historyPage, refresh]);
   useEffect(
     () => () => {
       latest.current++;
     },
     []
   );
+  const modern=history?.maintenanceViews===1;
+  const current=modern && view==='current';
+  const historical=modern && view==='history';
+  const active=modern && history.items.find(item=>item.state==='running');
   const key = JSON.stringify([
+    view,
     report?.id,
     report?.version,
     report?.revision,
@@ -161,44 +197,64 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
     stage
   ]);
   const selected = marked.key === key ? marked : { key, ids: [], all: false };
-  const selection = report && {
-    id: report.id,
-    version: report.version,
-    revision: report.revision,
-    fileStatus,
-    sourceStatus,
-    stage,
-    ids: selected.ids,
-    all: selected.all
-  };
+  const filters={fileStatus,sourceStatus,stage};
+  const selection=maintenanceSelection(report,filters,selected);
+  const one=workId=>maintenanceSelection(report,filters,{ids:[workId],all:false});
+  const confirmed=modern && !historical && report?.kind==='files' && report.state==='complete';
+  const approved=confirmed?scopedRepair(report,selection):null;
+  const mustInspect=modern && !historical && !confirmed;
+  const confirmedOne=workId=>scopedRepair(report,one(workId));
   const count = selected.all ? (report?.count ?? 0) - selected.ids.length : selected.ids.length;
-  const pick = (next) => {
+  const pick = (next,mode='report',nextStage='all') => {
+    setView(mode);
+    setReport(null);
+    setError('');
+    setCoverResult(null);
+    if(modern && mode!=='history')setHistoryPage(1);
+    setRefresh(n=>n+1);
     setId(next);
     setPage(1);
     setFilter('all');
     setSource('all');
-    setStage('all');
+    setStage(nextStage);
     setMarked({ key: '', ids: [], all: false });
   };
-  async function act(fn, follow = true) {
+  async function act(fn, follow = true, nextStage='all') {
     const sequence = ++latest.current;
     setBusy(true);
     setError('');
     try {
       const result = await fn();
       if (sequence !== latest.current) return;
-      if (follow && result?.id) pick(result.id);
-      setRefresh((n) => n + 1);
+      if (follow && result?.id) pick(result.id,'report',nextStage);
+      else setRefresh((n) => n + 1);
     } catch (e) {
       if (sequence === latest.current) setError(e.message);
     } finally {
       if (sequence === latest.current) setBusy(false);
     }
   }
+  function nextCheck(range){
+    if(!range || !mustInspect)return;
+    // Keep the explicitly chosen issue type across the read-only file check.
+    const keep=current && Object.hasOwn(actionLabels,stage);
+    return act(()=>api.inspectDefects(range),true,keep?stage:'all');
+  }
   const running = report?.state === 'running';
   return (
     <>
-      <div className="modal-content defect-content" data-maintenance-history>
+      <div className={'modal-content defect-content'+(!history || modern?' maintenance-views':'')} data-maintenance-history>
+        {modern && (
+          <div className="defect-tabs" role="group" aria-label="检查视图">
+            <button disabled={busy} aria-pressed={current} className={current?'active':''}
+              onClick={()=>pick(null,'current')}>当前问题</button>
+            <button disabled={busy} aria-pressed={historical} className={historical?'active':''}
+              onClick={()=>{setHistoryPage(1);pick(null,'history');}}>历史检查</button>
+            {(active || view==='report') && <button disabled={busy} className={view==='report'?'active':''}
+              onClick={()=>pick(active?.id??id)}>本次进度</button>}
+            {current && <button className="maintenance-refresh" disabled={busy} onClick={()=>setRefresh(n=>n+1)}>刷新问题</button>}
+          </div>
+        )}
         {history?.problems && (
           <p>
             当前登记问题（按作品） ·{' '}
@@ -208,31 +264,33 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
           </p>
         )}
         <div className="defect-controls">
-          <button
+          {!historical && <button
             className="button primary"
-            disabled={busy || running}
+            disabled={busy || running || !!active}
             onClick={() => act(() => api.inspectDefects())}
           >
             检查全部文件
-          </button>
-          {history?.pendingArchive > 0 && (
+          </button>}
+          {!historical && (current?report?.pendingArchive:history?.pendingArchive)>0 && (
             <button
               className="button secondary"
-              disabled={busy || running}
-              onClick={() => act(() => api.resumeReconcile(history.revision))}
+              disabled={busy || running || !!active}
+              onClick={() => act(() => api.resumeReconcile(current?report.revision:history.revision))}
             >
-              继续整理 {history.pendingArchive} 个归档
+              {modern?'整理全库待办':'继续整理'} {current?report?.pendingArchive:history.pendingArchive} 个归档
             </button>
           )}
+          {(!modern || (historical && history.items.length>0)) && <>
           <select
+            disabled={busy}
             aria-label="检查记录"
             value={id ?? history?.items[0]?.id ?? ''}
-            onChange={(e) => pick(e.target.value)}
+            onChange={(e) => pick(e.target.value,historical?'history':'report')}
           >
             {!history?.items.length && <option value="">尚无检查记录</option>}
             {history?.items.map((r) => (
               <option key={r.id} value={r.id}>
-                {new Date(r.created).toLocaleString()} · {checkKinds[r.kind]} · {checkStates[r.state]}
+                {new Date(r.created).toLocaleString()} · {modern && r.kind==='repair'?'补齐处理':checkKinds[r.kind]} · {checkStates[r.state]}
               </option>
             ))}
           </select>
@@ -258,7 +316,15 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
               更早记录
             </button>
           )}
+          </>}
         </div>
+        {modern && !report && !error && (
+          <div className="maintenance-wait" role="status">
+            {historical && !history.items.length
+              ? <><strong>暂无历史检查</strong><p>完成文件检查或来源核验后，可在这里查看当时的结果。</p></>
+              : '正在读取检查结果…'}
+          </div>
+        )}
         {error && (
           <p role="alert" className="danger-text">
             {error}
@@ -266,10 +332,13 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
         )}
         {report && (
           <>
-            <p data-check-state={report.state}>
-              {checkKinds[report.kind]} · {checkStates[report.state]} · 已处理 {report.processed} /{' '}
+            {current ? <div>
+              <strong>当前问题涉及 {report.total} 件作品</strong>
+              <p className="defect-count-note">同一作品可能有多个问题。复查文件不会下载，确认缺项后再处理。</p>
+            </div> : <p data-check-state={report.state}>
+              {modern && report.kind==='repair'?'补齐处理':checkKinds[report.kind]} · {checkStates[report.state]} · 已处理 {report.processed} /{' '}
               {report.total} {report.reason}
-            </p>
+            </p>}
             {report.kind === 'storage' && report.totals && (
               <p>
                 归档 {report.totals.archiveBytes} 字节 · 暂存 {report.totals.stagingBytes} 字节
@@ -286,7 +355,7 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
                   }}
                 >
                   <option value="all">全部</option>
-                  {Object.entries(fileStates).map(([k, v]) => (
+                  {Object.entries(current?liveFileStates:fileStates).map(([k, v]) => (
                     <option key={k} value={k}>
                       {v}
                     </option>
@@ -328,7 +397,7 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
                 </select>
               </label>
             </div>
-            <div className="defect-select">
+            {!historical && <div className="defect-select">
               <button
                 disabled={busy || running || !report.count}
                 onClick={() => setMarked({ key, ids: [], all: true })}
@@ -339,11 +408,14 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
                 取消选择
               </button>
               <span>已选 {count} 个</span>
-            </div>
+            </div>}
+            {confirmed && count>0 && !approved && <p className="defect-count-note">请先在问题阶段中选择要处理的类型，再勾选作品。来源问题可直接核验。</p>}
+            {historical && <p className="defect-count-note">显示检查当时的记录。后续处理结果另列，最新情况请查看当前问题。</p>}
             <div className="defect-list">
+              {!report.items.length && <p className={modern?'maintenance-wait':'defect-count-note'}>{current && !report.total?'当前没有已登记的问题':'本页没有符合条件的作品'}</p>}
               {report.items.map((item) => (
                 <article key={item.workId}>
-                  <input
+                  {!historical && <input
                     type="checkbox"
                     aria-label={'选择作品 ' + item.workId}
                     disabled={busy || running}
@@ -356,13 +428,14 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
                           : [...selected.ids, item.workId]
                       })
                     }
-                  />
+                  />}
                   <div>
                     <button
                       className="text-button"
                       onClick={() =>
                         onDetail(item.workId, {
                           panel: 'serverChecks',
+                          view,
                           run: report.id,
                           page,
                           fileStatus,
@@ -376,13 +449,15 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
                       作品 {item.workId}
                     </button>
                     <p>
-                      {fileStates[item.fileStatus]}
+                      {(current?liveFileStates:fileStates)[item.fileStatus]}
                       {!item.jobs && item.downloadState && ' · 下载状态 ' + item.downloadState} · 来源
                       {sourceStates[item.sourceStatus]}{' '}
                       {item.verified !== undefined &&
                         ' · 已验证 ' + item.verified + ' 个文件，' + item.bytes + ' 字节'}
                     </p>
-                    {item.jobs?.map((j) => (
+                    {historical && <p>{item.observedAt?'检查时间 '+new Date(item.observedAt).toLocaleString():'早期记录，未保留原始检查时间与完整证据'}</p>}
+                    {item.followUp && <p>后续处理 · {fileStates[item.followUp.fileStatus]}</p>}
+                    {(item.followUp?.jobs??item.jobs)?.map((j) => (
                       <p key={j.id} data-repair-job={j.id} data-job-state={j.state}>
                         {{ audio: '配乐', 'cover-hd': '高清封面', media: '作品媒体' }[j.scope]} ·{' '}
                         {
@@ -396,7 +471,7 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
                             paused: '已暂停',
                             pausing: '正在暂停',
                             cancelling: '正在取消',
-                            unavailable: '来源不可用',
+                            unavailable: item.sourceStatus==='available'?'任务因来源失效而停止':'来源不可用',
                             'waiting-rate': '等待限流解除',
                             'waiting-auth': '等待登录',
                             'finalization-pending': '等待登记',
@@ -423,28 +498,38 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
                           { audio: '配乐', 'cover-hd': '高清封面', media: '作品媒体', archive: '归档登记' }[
                             i.scope
                           ] + ' · '}
-                        {i.key && ({ cover: '作品封面', 'cover-hd': '高清封面', video: '视频', metadata: '作品信息 JSON' }[i.key] ?? i.key) + ' · '}
-                        {maintenanceIssueText(i, item)}
+                        {i.key && ({ cover: '作品封面', 'cover-hd': '高清封面', video: '视频', audio: '配乐', metadata: '作品信息 JSON' }[i.key] ?? (/^image-\d+$/.test(i.key)?'第 '+(Number(i.key.slice(6))+1)+' 张原图':i.key)) + ' · '}
+                        {historical?i.reason:maintenanceIssueText(i, item)}
                       </p>
                     ))}
-                    {(item.repairable || item.issues.some(i => i.stage === 'cleanup' || (report.kind === 'reconcile' && i.stage === 'registration'))) && (
+                    {modern && !historical && mustInspect && (
+                      <button className="text-button" disabled={busy || running || !!active}
+                        onClick={()=>nextCheck(one(item.workId))}>复查此作品</button>
+                    )}
+                    {confirmed && confirmedOne(item.workId) && (
+                      <button className="text-button" disabled={busy || !!active}
+                        onClick={()=>act(()=>api.startDefectRepair(confirmedOne(item.workId)))}>
+                        {actionLabels[confirmedOne(item.workId).report.stage].replace('所选','此作品的')}
+                      </button>
+                    )}
+                    {!modern && (item.repairable || item.issues.some(i => i.stage === 'cleanup' || (report.kind === 'reconcile' && i.stage === 'registration'))) && (
                       <button className="text-button" disabled={busy || running}
                         onClick={() => act(() => api.startDefectRepair({ ...selection, all: false, ids: [item.workId] }))}>
                         {item.issues.some(i => i.stage === 'registration') && item.issues.some(i => i.stage === 'download')
                           ? '重试下载并登记' : '复查并处理此作品'}
                       </button>
                     )}
-                    {item.issues.some(i => i.stage === 'source') && (
-                      <button className="text-button" disabled={busy || running}
-                        onClick={() => act(() => api.verifySources({ ...selection, all: false, ids: [item.workId] }))}>
+                    {!historical && item.issues.some(i => i.stage === 'source') && (
+                      <button className="text-button" disabled={busy || running || !!active}
+                        onClick={() => act(() => api.verifySources(one(item.workId)))}>
                         核验此作品来源
                       </button>
                     )}
-                    {item.issues.some(i => i.code === 'COVER_DISPLAY_FAILED') && (
+                    {!historical && item.issues.some(i => i.code === 'COVER_DISPLAY_FAILED') && (
                       <button className="text-button" disabled={busy || running}
                         onClick={() => act(() => reloadCover(item.workId), false)}>重新加载封面</button>
                     )}
-                    {coverResult?.run === report.id && coverResult.workId === item.workId && (
+                    {coverResult && coverResult.run === report.id && coverResult.workId === item.workId && (
                       <p role="status">封面已重新加载，当前失败登记已清除。</p>
                     )}
                   </div>
@@ -478,7 +563,10 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
         )}
       </div>
       <footer className="modal-footer">
-        {running ? (
+        {historical ? (
+          report && ['running','paused','failed'].includes(report.state) &&
+            <button className="button secondary" disabled={busy} onClick={()=>pick(report.id)}>查看本次进度</button>
+        ) : running ? (
           <button
             className="button secondary"
             disabled={busy}
@@ -499,17 +587,17 @@ export function ServerMaintenancePanel({ api, initialId, initialState, onDetail,
             )}
             <button
               className="button secondary"
-              disabled={busy || !count}
+              disabled={busy || !selection || !count || !!active}
               onClick={() => act(() => api.verifySources(selection))}
             >
               核验所选来源
             </button>
             <button
               className="button primary"
-              disabled={busy || !count}
-              onClick={() => act(() => api.startDefectRepair(selection))}
+              disabled={busy || !selection || !count || !!active || (confirmed && !approved)}
+              onClick={() => mustInspect ? nextCheck(selection) : act(()=>api.startDefectRepair(modern?approved:selection))}
             >
-              复查并处理所选文件
+              {mustInspect?'复查所选文件':approved?actionLabels[approved.report.stage]:'复查并处理所选文件'}
             </button>
           </>
         )}

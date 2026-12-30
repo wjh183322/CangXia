@@ -1,11 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { sqlitePath, sqliteScratch } from './sqlite-path.mjs';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { DatabaseSync } from 'node:sqlite';
+import { sha256 } from '../shared/content-hash.mjs';
 
-export const digest = (value) => createHash('sha256').update(value).digest('hex');
+export const digest = (value) => sha256(value);
 export function segment(value) {
   if (
     typeof value !== 'string' ||
@@ -254,7 +256,7 @@ export async function readCopy(source, name, read, { signal, guard } = {}) {
     .filter((f) => [name, name + '-wal'].includes(f.relative))
     .reduce((sum, f) => sum + BigInt(f.size), 0n);
   if (space.bavail * space.bsize < 2n * bytes + 1048576n) throw Error('临时 SQLite/WAL 副本空间不足。');
-  const scratch = fs.mkdtempSync(path.join(temp, 'cangxia-legacy-'));
+  const scratch = sqliteScratch(path.join(temp, 'cangxia-legacy-'));
   try {
     const file = path.join(scratch, 'copy.sqlite');
     for (const suffix of ['', '-wal']) {
@@ -276,7 +278,7 @@ export async function readCopy(source, name, read, { signal, guard } = {}) {
       if (proof.size !== entry.size || proof.sha256 !== entry.sha256) throw Error('复制数据库期间输入变化。');
     }
     if (fs.existsSync(file + '-wal')) verifyWal(file + '-wal', check);
-    const db = new DatabaseSync(file, { readOnly: true });
+    const db = new DatabaseSync(sqlitePath(file), { readOnly: true });
     try {
       db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN');
       if (

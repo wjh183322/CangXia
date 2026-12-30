@@ -19,8 +19,12 @@ export function pendingLinkedFolders(db, step) {
   return db.prepare(`SELECT count(*) n FROM read_steps WHERE batch_id=? AND source_id LIKE 'folder:%'
     AND status IN ('waiting','paused','failed','review','finalizing')`).get(step.batch_id).n;
 }
-export function stepSummary(db, step, started) {
-  const run = db.prepare('SELECT received,cursor,active FROM source_read_runs WHERE job_id=?').get(step.id);
+// Completed steps never receive another page. Do not cache the full
+// summary: the batch, pending folders and resumability can still change.
+function stepCounts(db, step, completed) {
+  const cache = step.status === 'complete' ? completed : undefined;
+  const cached = cache?.get(step.id);
+  if (cached) return cached;
   const counts = db
     .prepare(
       `SELECT count(observed) checked,count(baseline) old,
@@ -35,15 +39,26 @@ export function stepSummary(db, step, started) {
     )
     .get(step.id);
   if (step.outcome === 'imported') counts.checked = 1;
-  const latest = db
-    .prepare('SELECT id FROM read_steps WHERE source_id=? AND mode=? ORDER BY rowid DESC LIMIT 1')
-    .get(step.source_id, step.mode);
   const restored = db.prepare('SELECT count(*) n FROM membership_restorations WHERE job_id=?').get(step.id).n;
   // Only uncommitted requests can be abandoned. State the predicate explicitly
   // so SQLite can seek through this run's live cursor index when polling.
   const pages = db
     .prepare('SELECT count(*) n FROM source_page_operations WHERE job_id=? AND abandoned=0 AND result IS NOT NULL')
     .get(step.id).n;
+  const result = { counts, added, front, fill, returned, newWorks, restored, pages };
+  if (cache) {
+    if (cache.size >= 256) cache.delete(cache.keys().next().value);
+    cache.set(step.id, result);
+  }
+  return result;
+}
+
+export function stepSummary(db, step, started, completed) {
+  const { counts, added, front, fill, returned, newWorks, restored, pages } = stepCounts(db, step, completed);
+  const run = db.prepare('SELECT received,cursor,active FROM source_read_runs WHERE job_id=?').get(step.id);
+  const latest = db
+    .prepare('SELECT id FROM read_steps WHERE source_id=? AND mode=? ORDER BY rowid DESC LIMIT 1')
+    .get(step.source_id, step.mode);
   const scope =
     step.source_id === 'total'
       ? '__all__'
@@ -89,7 +104,7 @@ export function stepSummary(db, step, started) {
     canResume: latest?.id === step.id && ['paused', 'failed', 'finalizing', 'review'].includes(step.status)
   };
 }
-export function jobSummary(db, id, { steps = true } = {}) {
+export function jobSummary(db, id, { steps = true, completed } = {}) {
   const job = db.prepare('SELECT * FROM read_batches WHERE id=?').get(id);
   if (!job) throw failure(404, 'UNKNOWN_READ', '找不到此次读取。');
   const rows = db
@@ -119,10 +134,10 @@ export function jobSummary(db, id, { steps = true } = {}) {
     paused: count(['paused', 'review', 'finalizing']),
     skipped: count(['skipped']),
     ...counts,
-    ...(steps ? { steps: rows.map((r) => stepSummary(db, r, job.started)) } : {})
+    ...(steps ? { steps: rows.map((r) => stepSummary(db, r, job.started, completed)) } : {})
   };
 }
-export function historyRuns(db, { batch, page: input } = {}) {
+export function historyRuns(db, { batch, page: input } = {}, completed) {
   const { page, offset } = pagination(input);
   const stats = db
     .prepare(
@@ -167,7 +182,7 @@ export function historyRuns(db, { batch, page: input } = {}) {
         'SELECT * FROM read_history_steps WHERE history_batch=? ORDER BY history_position LIMIT 50 OFFSET ?'
       )
       .all(batch, offset)
-      .map((r) => stepSummary(db, r, group.started));
+      .map((r) => stepSummary(db, r, group.started, completed));
   } else {
     total = db.prepare('SELECT count(*) n FROM read_batches WHERE NOT hidden').get().n + legacy.runs;
     items = db
@@ -181,7 +196,7 @@ export function historyRuns(db, { batch, page: input } = {}) {
           .prepare('SELECT * FROM read_history_steps WHERE history_batch=? ORDER BY history_position LIMIT 2')
           .all(b.id);
         return rows.length === 1
-          ? stepSummary(db, rows[0], b.started)
+          ? stepSummary(db, rows[0], b.started, completed)
           : jobSummary(db, b.id, { steps: false });
       });
   }

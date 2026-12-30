@@ -43,9 +43,20 @@ test('quick linked read keeps polling through NAS organization and then tracks t
   const folder = { token: 'f', name: '夹', scope: '77', mode: 'quick', status: 'waiting' };
   const job = { jobId: 'j', failed: 0, skipped: 0 };
   const states = [
+    { ...job, running: true, organizing: false, succeeded: 0, steps: [{...total,status:'running'}, folder],
+      archiveProgress:{stepId:'t',total:3,completed:1,working:1,waiting:1,pending:0} },
     { ...job, running: false, organizing: true, succeeded: 0, steps: [total, folder] },
-    { ...job, running: true, organizing: false, succeeded: 1, steps: [
-      { ...total, status: 'complete' }, { ...folder, status: 'running' }] },
+    { ...job, running: false, organizing: true, succeeded: 0, steps: [total, folder],
+      archiveProgress:{stepId:'t',total:4,completed:2,working:1,waiting:0,pending:1} },
+    { ...job, running: false, organizing: true, succeeded: 0, steps: [total, folder],
+      archiveProgress:{stepId:'obsolete',total:4,completed:2,working:1,waiting:0,pending:1} },
+    { ...job, running: true, organizing: false, succeeded: 1,
+      batchArchiveProgress:{batchId:'obsolete',total:10,completed:10},
+      steps: [{ ...total, status: 'complete' }, { ...folder, status: 'running' }] },
+    { ...job, running: true, organizing: false, succeeded: 1,
+      batchArchiveProgress:{batchId:'j',total:9,completed:7,waiting:1,working:1,pending:0,reopened:1},
+      archiveProgress:{stepId:'f',total:2,completed:0,working:1,waiting:1,pending:0},
+      steps: [{ ...total, status: 'complete' }, { ...folder, status: 'running' }] },
     { ...job, running: false, organizing: false, succeeded: 2, steps: [
       { ...total, status: 'complete' }, { ...folder, status: 'complete' }] }
   ];
@@ -54,9 +65,13 @@ test('quick linked read keeps polling through NAS organization and then tracks t
     ipc: (key, _scope, fn) => handlers.set(key, fn),
     client: { command: async () => ({ jobId: 'j' }), signal: () => new AbortController().signal,
       query: async route => route === 'state' ? { collector: {} } : states.shift() },
-    notify(view) { if (view.delta) stages.push([view.collector.readProgress.name, view.collector.readProgress.stage]); }
+    notify(view) { if (view.delta) {
+      const p=view.collector.readProgress;
+      stages.push([p.name,p.stage,p.archive?.completed]);
+    } }
   });
   const result = await handlers.get('sync')({ mode: 'quick', syncCollections: true });
-  assert.deepEqual(stages, [['总收藏', 'organizing'], ['夹', 'reading']]);
+  assert.deepEqual(stages, [['总收藏','reading',1],['总收藏','organizing',undefined],['总收藏','organizing',2],
+    ['总收藏','organizing',undefined],['夹','reading',undefined],['夹','reading',7]]);
   assert.equal(result.collector.collectionBatch.succeeded, 2);
 });

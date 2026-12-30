@@ -1,6 +1,6 @@
 import {ServerMedia,attachMedia} from './server-media.mjs';
 import {listDirectory,makeDirectory,pickerLocations} from './file-browser.mjs';
-import {registerCatalogueHandlers} from './server-ipc.mjs';
+import {registerCatalogueHandlers,registerWorkspaceStateHandlers} from './server-ipc.mjs';
 import {registerMaintenanceHandlers} from './server-maintenance.mjs';
 import { app, BrowserWindow, protocol, ipcMain, powerMonitor, safeStorage, screen,shell,dialog } from 'electron';
 import { randomUUID } from 'node:crypto';
@@ -172,7 +172,7 @@ function ipc(name, access, action) {
 async function openWorkspace(config, displayedEpoch) {
   if (!Number.isSafeInteger(displayedEpoch)) throw Error('资料库已锁定，请重新连接。');
   const { attempt } = await client.connect(config, displayedEpoch);
-  const state = await client.acquire(attempt),
+  const state = await client.acquire(attempt, { workspace: true }),
     epoch = state.epoch;
   client.assert(epoch);
   const win = createWindow('library');
@@ -271,6 +271,7 @@ app
     registerMaintenanceHandlers({ipc,client,diagnostics,cache:media.cache,openDirectory,chooseDiagnostic:options=>dialog.showSaveDialog(workspace,options)});
     handle('flatOpen',id=>openDirectory(media.queue.checkDirectory(media.queue.get(id).directory)));
     handle('openCache',()=>{const dir=media.cache.directory;if(!fs.lstatSync(dir).isDirectory()||fs.realpathSync(dir)!==dir)throw Error('缓存目录已变化。');return openDirectory(dir);});
+    handle('cancelGridCovers',ids=>media.cancelGridCovers(ids));
     handle('cacheSettings',input=>media.cache.setLimits(input));
     handle('cacheClear',scopes=>media.cache.clearCancellable(scopes,notifyMedia,client.signal()));
     handle('cacheStop',()=>media.cache.stopClear());
@@ -302,9 +303,10 @@ app
       handle('audio'+action,()=>client.command({kind:'control-audio',operationId:randomUUID(),entityVersion:0,payload:{action:action.toLowerCase()}}));
     registerCatalogueHandlers({ipc,client});
     registerReadHandlers({ipc,client,openExternal:url=>shell.openExternal(url),notify:value=>{
+      if (!value.delta) client.invalidateWorkspaceState();
       if(alive(workspace)&&client.state().owned)workspace.webContents.send('cangxia:change',workspaceState(value,workspace));
     }});
-    ipc('state', 'workspace', () => client.query('state'));
+    registerWorkspaceStateHandlers({ipc,client});
     ipc('startQrLogin', 'workspace', () => client.call('source/open', {}));
     ipc('showQrExternalPage','workspace',async viewId=>{
       const epoch=client.epoch;

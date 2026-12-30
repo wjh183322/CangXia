@@ -38,6 +38,44 @@ const settle=()=>new Promise(r=>setTimeout(r,15));
 const click=async text=>{let b;for(let attempt=0;attempt<100;attempt++){const root=document.querySelector('.modal')||document;b=[...root.querySelectorAll('button')].find(b=>b.textContent.trim()===text);if(b&&!b.disabled)break;await act(async()=>{await settle();});}assert.ok(b,'button: '+text);assert.equal(b.disabled,false,'enabled: '+text);await act(async()=>{b.click();await settle();});};
 const aria=async label=>{await act(async()=>{const b=document.querySelector(`[aria-label="${label}"]`);assert.ok(b,label);b.click();await settle();});};
 const check=(name,value)=>{assert.ok(value,name);checks.push(name);};
+async function checkUnavailableRetry() {
+  const api=window.cangxia, original={...api}, base=data(), verified=[], retries=[], pages=[];
+  const snapshot={...base,queue:{summary:true,revision:7,jobs:[],counts:{unavailable:52}}};
+  const jobs=Array.from({length:52},(_,i)=>({id:String(i+1),title:'失效任务 '+i,state:'unavailable'}));
+  jobs[50]={id:'hd:77',workId:'77',title:'失效高清图',state:'unavailable',coverOnly:true};
+  const retryVersion='recovered-hd-77';
+  api.state=async()=>snapshot;
+  api.checkSource=async id=>{verified.push(id);return {state:'available'};};
+  api.workDetail=async id=>({id,remoteState:'available'});
+  api.downloadPage=async({tab,page})=>{
+    if(tab!=='unavailable')return {jobs:[]};
+    pages.push(page);
+    const rows=jobs.slice((page-1)*50,page*50);
+    return {page,jobs:rows.map(j=>j.id==='hd:77'&&verified.includes(j.workId)?{...j,retryVersion}:j)};
+  };
+  api.retryDownloads=async(...args)=>{retries.push(args);return {queued:1};};
+  const retryButtons=()=>[...document.querySelectorAll('.modal button')].filter(b=>b.textContent.includes('重试'));
+  try{
+    await act(async()=>{notify(snapshot);document.querySelector('.downloads-nav').click();await settle();});
+    await click('已失效 · 52');await click('下一页');
+    check('unavailable tasks without a retry version only offer verification for recovery',
+      !retryButtons().length&&[...document.querySelectorAll('.job button')].filter(b=>b.textContent==='重新核验').length===2);
+    const before=pages.length;
+    await click('重新核验');
+    assert.deepEqual(verified,['77']);
+    check('source verification reloads the same unavailable page without a queue revision change or automatic retry',
+      pages.length>before&&pages.at(-1)===2&&!retries.length);
+    await aria('选择本页下载任务');
+    check('only the verified HD row offers retry, even with multiple tasks selected',
+      retryButtons().length===1&&retryButtons()[0].closest('.job')?.textContent.includes('失效高清图'));
+    await click('重试');
+    assert.deepEqual(retries,[[['hd:77'],{state:'unavailable',retryVersion}]]);
+    await aria('关闭弹窗');
+  }finally{
+    for(const key of Object.keys(api))if(!(key in original))delete api[key];
+    Object.assign(api,original);await act(async()=>{notify(base);await settle();});
+  }
+}
 async function checkDownloadHistory() {
   const api=window.cangxia, original={state:api.state,downloadBatch:api.downloadBatch,cancelDownloads:api.cancelDownloads,authorizeDownloadBatch:api.authorizeDownloadBatch};
   const base=data(), batch={id:'normal-batch',total:41816,state:'pending',pending:2,queued:437,existing:4,skipped:41372,removed:1,cancelled:0,changed:0,failed:0};
@@ -122,6 +160,7 @@ try{
  await aria('清除搜索');
  await act(async()=>{document.querySelector('.collection-list button').click();await settle();});
  await checkDownloadHistory();
+ await checkUnavailableRetry();
  window.cangxia.windowRole=undefined;
  await act(async()=>{notify(data());await settle();});
  // An empty, selected folder must offer reading when the account is connected.
@@ -334,16 +373,48 @@ try{
  await aria('选择本页下载任务');await click('取消所选任务（50）');check('selected cancellation passes exactly the checked page',cancelCalls[1].length===50&&queueFixture.jobs.length===29949);
  await act(async()=>{notify({...data(),storage:{mode:'backup',writable:false,connected:false},queue:queueFixture});await settle();});await click('取消全部未完成任务');check('cancel all remains available with NAS offline and uses one bulk command',cancelCalls[2]===null&&queueFixture.jobs.length===0&&document.querySelectorAll('.job').length===0);
  queueFixture.jobs=[{id:'1000',title:'高清重试',state:'failed',coverOnly:true}];let hdRetry=[];window.cangxia.retryDownloads=async ids=>{hdRetry=ids;return {queued:1};};await act(async()=>{notify({...data(),queue:queueFixture});await settle();});check('failed tasks are excluded from the active download tab',document.querySelectorAll('.job').length===0);await click('下载失败 · 1');await click('重试');check('failed HD retry stays an explicit HD task instead of ordinary download',hdRetry.join(',')==='1000'&&document.querySelector('.job').textContent.includes('高清图补齐'));
+ const previousRetry=window.cangxia.retryDownloads;
+ let retryAttempts=0;
+ window.cangxia.retryDownloads=async ids=>{
+   retryAttempts++;
+   assert.deepEqual(ids,['1000']);
+   throw Error('模拟未确认');
+ };
+ await aria('选择下载任务 高清重试');
+ await click('重试所选失败任务');
+ check('a rejected retry keeps the original checked task and is not replayed',
+   retryAttempts===1&&document.querySelector('[aria-label="选择下载任务 高清重试"]').checked&&document.querySelector('.toast').textContent.includes('模拟未确认'));
+ window.cangxia.retryDownloads=previousRetry;
+ await click('重试所选失败任务');
+ check('a confirmed retry clears the submitted checkmark',!document.querySelector('[aria-label="选择下载任务 高清重试"]').checked);
  const detailCalls=[];window.cangxia.workDetail=async id=>{detailCalls.push(id);return store.work(id);};
  await aria('查看失败作品详情 1000');check('failed task title opens the exact stored work detail without searching or altering its task',detailCalls.at(-1)==='1000'&&document.querySelector('.detail-info h2')?.textContent===store.work('1000').name&&!document.querySelector('.download-mode-tabs')&&queueFixture.jobs.length===1&&queueFixture.jobs[0].state==='failed');
- await aria('关闭弹窗');await act(async()=>{document.querySelector('.downloads-nav').click();await settle();});await click('普通下载');await click('下载失败 · 1');window.cangxia.workDetail=async()=>null;await aria('查看失败作品详情 1000');check('missing failed-work detail keeps the queue visible with an explanation',!!document.querySelector('.download-mode-tabs')&&document.querySelector('.toast').textContent.includes('没有此作品记录')&&!document.querySelector('.detail-info'));let finishDetail;window.cangxia.workDetail=()=>new Promise(resolve=>{finishDetail=resolve;});await aria('查看失败作品详情 1000');await aria('关闭弹窗');await act(async()=>{finishDetail(store.work('1000'));await settle();});check('closing the originating queue cancels a late detail navigation',!document.querySelector('.modal')&&!document.querySelector('.detail-info'));window.cangxia.workDetail=async id=>store.work(id);
+ await aria('关闭弹窗');await act(async()=>{document.querySelector('.downloads-nav').click();await settle();});await click('普通下载');await click('下载失败 · 1');window.cangxia.workDetail=async()=>null;await aria('查看失败作品详情 1000');check('missing failed-work detail keeps the queue visible with an explanation',!!document.querySelector('.download-mode-tabs')&&document.querySelector('.toast').textContent.includes('没有此作品记录')&&!document.querySelector('.detail-info'));
+ let finishDetail;
+ window.cangxia.workDetail=()=>new Promise(resolve=>{finishDetail=resolve;});
+ await aria('查看失败作品详情 1000');
+ await click('正在下载 · 0');
+ await act(async()=>{finishDetail(store.work('1000'));await settle();});
+ check('changing the download status tab drops a late work detail without leaving the queue',
+   document.querySelector('.download-mode-tabs')&&!document.querySelector('.detail-info')&&
+   [...document.querySelectorAll('.tag-mode button.active')].some(b=>b.textContent.includes('正在下载')));
+ await click('下载失败 · 1');
+ await aria('查看失败作品详情 1000');await aria('关闭弹窗');await act(async()=>{finishDetail(store.work('1000'));await settle();});check('closing the originating queue cancels a late detail navigation',!document.querySelector('.modal')&&!document.querySelector('.detail-info'));window.cangxia.workDetail=async id=>store.work(id);
  const removal={running:true,phase:'deleting',total:30,processed:2,deleted:2,failed:0,current:'fixture',message:'正在移入系统回收站'};let cancelledRemoval=0;
  const pagedJobs=Array.from({length:125},(_,i)=>({id:String(700000+i),title:'分页任务 '+i,state:'complete'}));let pageCalls=[];
  const pagedSummary={summary:true,revision:1,total:125,counts:{complete:125},jobs:[],paused:true,concurrency:3};
  window.cangxia.downloadPage=async options=>{pageCalls.push(options);return {jobs:pagedJobs.slice((options.page-1)*50,options.page*50),total:125,page:options.page,pageSize:50};};
  await act(async()=>{notify({...data(),queue:pagedSummary});document.querySelector('.downloads-nav').click();await settle();});await click('普通下载');await click('已下载 · 125');
  check('summary queue fetches just the visible completed page',pageCalls.at(-1).tab==='complete'&&document.querySelectorAll('.job').length===50&&document.querySelector('.job strong').textContent==='分页任务 0');
- await click('下一页');check('summary queue switches pages through the API',pageCalls.at(-1).page===2&&document.querySelector('.job strong').textContent==='分页任务 50');
+ const pageRequest=window.cangxia.downloadPage;
+ const nextPage=Promise.withResolvers();
+ window.cangxia.downloadPage=async options=>{await nextPage.promise;return pageRequest(options);};
+ await act(async()=>{notify({...data(),queue:{...pagedSummary,revision:2}});await settle();});
+ await click('下一页');
+ check('pending download pagination never shows the former page as the active one',
+   document.querySelectorAll('.job').length===0&&document.querySelector('.modal').textContent.includes('2 / 3'));
+ await act(async()=>{nextPage.resolve();await settle();});
+ check('summary queue switches pages through the API',pageCalls.at(-1).page===2&&document.querySelector('.job strong').textContent==='分页任务 50');
  await aria('关闭弹窗');
  window.cangxia.state=async()=>({...data(),localRemoval:removal});window.cangxia.cancelLocalRemoval=async()=>{cancelledRemoval++;Object.assign(removal,{running:false,phase:'cancelled',message:'已取消，未继续删除剩余作品'});};
  await act(async()=>{notify({...data(),localRemoval:removal});await settle();});

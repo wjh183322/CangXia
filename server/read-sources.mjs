@@ -7,7 +7,7 @@ import { isUuid } from './library.mjs';
 import { abortable } from '../electron/browser-api.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { resolveAuthorLink, authorURL } from '../electron/author-sources.mjs';
-import { parsePlatformJSON } from '../electron/model.mjs';
+import { parsePlatformJSON } from '../shared/work-model.mjs';
 import { pageResult, normalizeCollections } from '../electron/api-pagination.mjs';
 import { apiRequest } from '../electron/browser-api.mjs';
 import { failure } from './service-error.mjs';
@@ -55,6 +55,17 @@ export function readWorkDetail(db, { id }) {
       metadata.url=url.origin+url.pathname;
     }catch{metadata.invalidOriginal=true;}
   }
+  if (typeof work.lastRead?.sourceId === 'string' && /^(total|folder:\d+|author:[A-Za-z0-9_-]+)$/.test(work.lastRead.sourceId) &&
+      typeof work.lastRead.checkedAt === 'string') {
+    const {sourceId,checkedAt} = work.lastRead;
+    metadata.lastRead = {sourceId,checkedAt};
+  }
+  if (work.sourceAttempt?.state === 'unknown') {
+    const {code,reason,checkedAt} = work.sourceAttempt;
+    metadata.sourceAttempt = {state:'unknown',checkedAt,
+      ...(['SOURCE_TIMEOUT','SOURCE_ACCESS_DENIED','SOURCE_AUTH','SOURCE_UNKNOWN','SOURCE_RATE_LIMITED'].includes(code)
+        ? {code,reason} : {})};
+  }
   if(work.sourceStatus){
     const {state,reason,checkedAt,method}=work.sourceStatus;
     metadata.sourceStatus={state,reason,checkedAt,...(['manual','platform'].includes(method)&&{method})};
@@ -92,7 +103,7 @@ export const sourceFromKey = (key) =>
         id: key.slice(key.indexOf(':') + 1)
       };
 export function connectedIdentity(db, source) {
-  const identity = source?.account();
+  const identity = source?.account(db);
   if (!identity?.authEpoch) return null;
   const bound = db.prepare('SELECT uid,profile_id FROM source_account WHERE singleton=1').get();
   return bound?.profile_id && bound.uid === identity.uid ? identity : null;

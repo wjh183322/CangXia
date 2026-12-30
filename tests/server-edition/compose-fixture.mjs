@@ -29,6 +29,9 @@ if(mode==='seed'){
     assert.ok(downloads.store.resources(work.id).some(r=>r.key==='image-0'));
     library.write(db=>db.exec('UPDATE source_account SET profile_id=NULL'));
   }finally{await downloads.close();library.close();}
+}else if(mode==='mounted-index'){
+  const {verifyMountedIndex}=await import('./mounted-index.mjs');
+  await verifyMountedIndex('/library','/config','/approved','/rehearsal');
 }else if(mode==='native-roundtrip'){
   // This is a disposable Linux share. The simulated native UI action only verifies the mount topology.
   const a=new ServerClient();
@@ -82,11 +85,31 @@ if(mode==='seed'){
   fs.writeFileSync(path.join(area,'media','fixture.png'),png);
   db.prepare('INSERT INTO media_files VALUES(?,?,?,?,?)').run('m1','501','fixture.png',png.length,createHash('sha256').update(png).digest('hex'));
   db.close();
-}else if(mode==='upgrade'){
+}else if(mode==='upgrade'||mode==='upgrade-17'){
+  const from=mode==='upgrade'?1:17;
   const plan=inspectUpgrade(root,id),imageDigest=process.env.CANGXIA_DEPLOYED_DIGEST;
-  assert.equal(plan.state,'migration-required');assert.equal(plan.from,1);
-  const command={root,expectedId:id,from:1,to:plan.to,imageDigest};
+  assert.equal(plan.state,'migration-required');assert.equal(plan.from,from);
+  assert.equal(plan.to,34);
+  const old=new DatabaseSync(path.join(root,'cangxia-server','library.sqlite'),{readOnly:true});
+  const expectedTitle=from===1?'旧版作品':'重启核对图集';
+  try{
+    assert.equal(old.prepare('SELECT count(*) n FROM works').get().n,1);
+    assert.equal(old.prepare('SELECT title FROM works WHERE id=?').get('501')?.title,expectedTitle);
+  }finally{old.close();}
+  const command={root,expectedId:id,from,to:plan.to,imageDigest};
   await assert.rejects(applyUpgrade(command),/approval/i);
-  await applyUpgrade({...command,approval:{confirmed:true,operationId:randomUUID(),libraryId:id,from:1,to:plan.to,imageDigest}});
-  const library=openLibrary({root,expectedId:id});try{assert.equal(library.read(db=>db.prepare('SELECT title FROM works WHERE id=?').get('501')).title,'旧版作品');}finally{library.close();}
+  const approval={confirmed:true,operationId:randomUUID(),libraryId:id,from,to:plan.to,imageDigest};
+  const receipt=await applyUpgrade({...command,approval});
+  assert.equal(receipt.verified,true);
+  assert.deepEqual(await applyUpgrade({...command,approval}),receipt);
+  const snapshot=path.join(root,'cangxia-server',receipt.snapshot);
+  const hash=file=>createHash('sha256').update(fs.readFileSync(path.join(snapshot,file))).digest('hex');
+  assert.equal(hash('manifest.json'),receipt.manifestSha256);
+  const manifest=JSON.parse(fs.readFileSync(path.join(snapshot,'manifest.json')));
+  assert.equal(manifest.from,from);assert.equal(manifest.libraryId,id);
+  assert.equal(hash('library.sqlite'),manifest.databaseSha256);
+  const library=openLibrary({root,expectedId:id});
+  try{
+    assert.equal(library.read(db=>db.prepare('SELECT title FROM works WHERE id=?').get('501')).title,expectedTitle);
+  }finally{library.close();}
 }else throw Error('Unknown fixture action');

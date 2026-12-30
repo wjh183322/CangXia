@@ -34,25 +34,51 @@ for(const path of ["/approved","/approved/sources","/approved/restores","/approv
  assert.throws(()=>fs.writeFileSync(path+"/forbidden","test"),e=>e.code==="EROFS"||e.code==="EACCES");
 for(const path of ["/rehearsal/targets","/rehearsal/reports"]){fs.writeFileSync(path+"/probe","test");fs.unlinkSync(path+"/probe");}'
 "${compose[@]}" down --timeout 20
-# The installed 0.4.5 candidate must be able to retain its library.
-old_image='ghcr.io/wjh183322/cangxia-server@sha256:ad337586d9d33c45d0f445148eabc446cdfaa0a4d09906e477b8cf76995c0ed1'
-docker pull "$old_image"
-export CANGXIA_LIBRARY="$seed/library" CANGXIA_CONFIG="$seed/config"
-mkdir -m 700 "$CANGXIA_LIBRARY" "$CANGXIA_CONFIG" "$CANGXIA_LIBRARY/CREATE-NEW-CANGXIA" "$CANGXIA_CONFIG/CREATE-NEW-CANGXIA"
-CANGXIA_IMAGE="$old_image" up
-test "$("${compose[@]}" exec -T server node -p 'require("/opt/cangxia/build-info.json").version')" = '0.4.5'
-"${compose[@]}" down --timeout 20
-CANGXIA_IMAGE="$old_image" fixture_run seed
-identity_before=$(sha256sum "$CANGXIA_CONFIG/identity/"*.json "$CANGXIA_CONFIG/identity/server.crt" "$CANGXIA_CONFIG/identity/library-id" "$CANGXIA_LIBRARY/cangxia-server/identity.json")
-up
-test "$("${compose[@]}" exec -T server node -p 'require("/opt/cangxia/build-info.json").version')" = "$(jq -r .version server/package.json)"
-node tests/server-edition/compose-fixture.mjs populated "$CANGXIA_LIBRARY" "$CANGXIA_CONFIG/identity"
-test "$identity_before" = "$(sha256sum "$CANGXIA_CONFIG/identity/"*.json "$CANGXIA_CONFIG/identity/server.crt" "$CANGXIA_CONFIG/identity/library-id" "$CANGXIA_LIBRARY/cangxia-server/identity.json")"
-echo 'Direct upgrade from 0.4.5 verified'
-up
-node tests/server-edition/compose-fixture.mjs populated "$CANGXIA_LIBRARY" "$CANGXIA_CONFIG/identity"
-test "$identity_before" = "$(sha256sum "$CANGXIA_CONFIG/identity/"*.json "$CANGXIA_CONFIG/identity/server.crt" "$CANGXIA_CONFIG/identity/library-id" "$CANGXIA_LIBRARY/cangxia-server/identity.json")"
-"${compose[@]}" down --timeout 20
+fixture_run mounted-index
+check_upgrade() {
+  local version=$1 old_image="ghcr.io/wjh183322/cangxia-server@sha256:$2"
+  local db identity_before old_bytes snapshot original launch
+  docker pull "$old_image"
+  export CANGXIA_LIBRARY="$seed/library-$version" CANGXIA_CONFIG="$seed/config-$version"
+  mkdir -m 700 "$CANGXIA_LIBRARY" "$CANGXIA_CONFIG" "$CANGXIA_LIBRARY/CREATE-NEW-CANGXIA" "$CANGXIA_CONFIG/CREATE-NEW-CANGXIA"
+  CANGXIA_IMAGE="$old_image" up
+  test "$("${compose[@]}" exec -T server node -p 'require("/opt/cangxia/build-info.json").version')" = "$version"
+  "${compose[@]}" down --timeout 20
+  CANGXIA_IMAGE="$old_image" fixture_run seed
+  original="$CANGXIA_LIBRARY/cangxia-server"
+  db="$original/library.sqlite"
+  identity_before=$(sha256sum "$CANGXIA_CONFIG/identity/"*.json "$CANGXIA_CONFIG/identity/server.crt" "$CANGXIA_CONFIG/identity/library-id" "$original/identity.json")
+  local restored="$seed/restore-$version/cangxia-server"
+  mkdir -m 700 "$seed/restore-$version" "$restored" "$restored/snapshots"
+  cp -a "$original/identity.json" "$original/media" "$restored/"
+  old_bytes=$(sha256sum "$db")
+  refuse
+  grep -q migration-required "$seed/refusal"
+  test "$old_bytes" = "$(sha256sum "$db")"
+  test -z "$(ls -A "$original/snapshots")"
+  # Only the generated offline fixture approves migration of its own v17 database.
+  fixture_run upgrade-17
+  for launch in first restart; do
+    echo "Verifying $version migration ($launch)"
+    up
+    test "$("${compose[@]}" exec -T server node -p 'require("/opt/cangxia/build-info.json").version')" = "$(jq -r .version server/package.json)"
+    node tests/server-edition/compose-fixture.mjs populated "$CANGXIA_LIBRARY" "$CANGXIA_CONFIG/identity"
+    test "$identity_before" = "$(sha256sum "$CANGXIA_CONFIG/identity/"*.json "$CANGXIA_CONFIG/identity/server.crt" "$CANGXIA_CONFIG/identity/library-id" "$original/identity.json")"
+    "${compose[@]}" down --timeout 20
+  done
+  # Reopen a separate copy of the pre-upgrade snapshot with its original image.
+  snapshot=("$original"/snapshots/*/library.sqlite)
+  test "${#snapshot[@]}" = 1
+  export CANGXIA_LIBRARY="$seed/restore-$version"
+  install -m 600 "${snapshot[0]}" "$restored/library.sqlite"
+  CANGXIA_IMAGE="$old_image" up
+  node tests/server-edition/compose-fixture.mjs populated "$CANGXIA_LIBRARY" "$CANGXIA_CONFIG/identity"
+  "${compose[@]}" down --timeout 20
+  echo "Verified migration, restart and separate restore from $version"
+}
+check_upgrade 0.4.5 ad337586d9d33c45d0f445148eabc446cdfaa0a4d09906e477b8cf76995c0ed1
+check_upgrade 0.4.12 de8aefb08258651bc860bb381279de0ee27e8f6024ae6fca88d4cc5cfcd33a1e
+export CANGXIA_CONFIG="$seed/config-0.4.12"
 export CANGXIA_LIBRARY="$seed/empty"; refuse; test -z "$(ls -A "$seed/empty")"
 export CANGXIA_LIBRARY="$seed/old"; fixture_run old
 old_bytes=$(sha256sum "$seed/old/cangxia-server/library.sqlite" "$seed/old/cangxia-server/media/fixture.png")
@@ -78,7 +104,7 @@ refuse
 up
 node tests/server-edition/compose-fixture.mjs populated "$CANGXIA_LIBRARY/formal" "$CANGXIA_CONFIG/identity"
 "${compose[@]}" down --timeout 20
-export CANGXIA_CONFIG="$seed/config"; refuse
+export CANGXIA_CONFIG="$seed/config-0.4.12"; refuse
 export CANGXIA_LIBRARY="$seed/cutover-copy" CANGXIA_CONFIG="$seed/copy-config"
 mkdir -m 700 "$CANGXIA_LIBRARY" "$CANGXIA_CONFIG"; mkdir "$CANGXIA_CONFIG/PREPARE-IMPORTED-CANGXIA"
 sudo sed -i 's/existing-import/from-backup/' "$CANGXIA_APPROVED/cutover.json"
@@ -88,13 +114,12 @@ node tests/server-edition/compose-fixture.mjs populated "$CANGXIA_LIBRARY/formal
 "${compose[@]}" down --timeout 20
 unset CANGXIA_LIBRARY_CHILD
 export CANGXIA_APPROVED="$seed/approved"
-export CANGXIA_CONFIG="$seed/config"
-export CANGXIA_LIBRARY="$seed/library"
+export CANGXIA_CONFIG="$seed/config-0.4.12"
 # The browser/native tests run with synthetic inputs in a separate temporary library.
 mkdir -m 700 "$seed/browser"
 export CANGXIA_LIBRARY="$seed/browser"
 # Reuse the existing library identity in this disposable test copy.
-cp -a "$seed/library/cangxia-server" "$seed/browser/"
+cp -a "$seed/library-0.4.12/cangxia-server" "$seed/browser/"
 "${compose[@]}" run --rm --no-deps -T -v "$PWD/tests/server-edition:/opt/cangxia/tests/server-edition:ro" \
   -v "$PWD/electron/server-ipc.mjs:/opt/cangxia/electron/server-ipc.mjs:ro" -v "$PWD/node_modules:/opt/cangxia/node_modules:ro" \
   -e CANGXIA_TEST_COVER_PYTHON=/opt/cover-runtime/bin/python --entrypoint node server /opt/cangxia/tests/server-edition/container-smoke.mjs

@@ -1,18 +1,13 @@
-import {createHash} from 'node:crypto';
+import { validId, validCollection, validAuthor, validSource } from './source-identifiers.mjs';
 import {validateAudioBackup} from './music.mjs';
+export { validId, validCollection, validAuthor, validSource };
+export { stable, sha256, contentHash } from './content-hash.mjs';
 export const PROTOCOL=3;
 export const BACKUP_SCHEMA=4;
 export const TABLES=new Set(['works','collections','members','authors','author_members','local_tags','settings','downloads']);
 export const SHARED_SETTINGS=new Set(['account','browserAccountKey','readLimit']);
-export const sha256=bytes=>createHash('sha256').update(bytes).digest('hex');
-export function stable(value){if(Array.isArray(value))return '['+value.map(stable).join(',')+']';if(value&&typeof value==='object')return '{'+Object.keys(value).sort().filter(k=>value[k]!==undefined).map(k=>JSON.stringify(k)+':'+stable(value[k])).join(',')+'}';return JSON.stringify(value);}
-export const contentHash=value=>sha256(stable(value));
-export function validId(id){return typeof id==='string'&&/^\d{1,30}$/.test(id);}
-export function validCollection(id){return id==='__all__'||validId(id);}
-export function validAuthor(id){return typeof id==='string'&&/^MS4wLjAB[A-Za-z0-9_-]{8,240}$/.test(id);}
 const segment=(value,maxLength=150)=>typeof value==='string'&&value.length>0&&value.length<=maxLength&&!/[\\/:\x00-\x1f<>"|?*]/.test(value)&&!/[. ]$/.test(value)&&value!=='.'&&value!=='..'&&!/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(value);
 export function validHome(home){return !!home&&!Array.isArray(home)&&Object.keys(home).every(k=>['kind','id','folder','workFolder'].includes(k))&&['collection','author'].includes(home.kind)&&segment(home.workFolder)&&(home.kind==='author'?validAuthor(home.id)&&typeof home.folder==='string'&&home.folder.startsWith('作者作品/')&&segment(home.folder.slice(5)):validCollection(home.id)&&segment(home.folder));}
-export function validSource(id){return validCollection(id)||(typeof id==='string'&&id.startsWith('author:')&&validAuthor(id.slice(7)));}
 export function authorPublic(a){const fields=['id','uid','name','uniqueId','avatar','url','folder','reportedCount','updatedAt','archived'];const body={};for(const key of fields)if(a[key]!==undefined)body[key]=a[key];if(a.run)body.readSummary={count:a.run.count||0,pages:a.run.pages||0,complete:a.run.status==='complete',time:a.updatedAt};else if(a.readSummary)body.readSummary=a.readSummary;return body;}
 export function commitBatches(changes,{maxBytes=8*1024*1024,maxEntries=1000}={}){const priority={authors:0,works:1,collections:2,settings:3,members:4,author_members:5,local_tags:6,downloads:7};const ordered=[...changes].sort((a,b)=>(a.body===null?10:priority[a.table])-(b.body===null?10:priority[b.table]));const batches=[];let batch=[],bytes=1024;for(const e of ordered){const size=Buffer.byteLength(JSON.stringify(e))+1;if(size+1024>maxBytes)throw Error('单条记录过大，未提交备份');if(batch.length&&(bytes+size>maxBytes||batch.length>=maxEntries)){batches.push(batch);batch=[];bytes=1024;}batch.push(e);bytes+=size;}if(batch.length)batches.push(batch);return batches;}
 export function validateEntry(entry){

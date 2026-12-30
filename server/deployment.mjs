@@ -2,6 +2,7 @@ import {directory, segment, separatePaths} from './rehearsal-files.mjs';
 import {checkApprovalMount,prepareRecovery} from './deployment-recovery.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
+import { sqlitePath } from './sqlite-path.mjs';
 import {randomBytes, randomUUID, X509Certificate} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
@@ -112,7 +113,7 @@ export async function prepareImportHandoff({root,config,inputs,child,url}) {
   const restore={snapshot:path.join(backup,'snapshot'),mediaRoot:path.join(backup,'media'),libraryId,uid,manifestSha256};
   separatePaths([root,config,inputs]);
   if(!(await verifyRestore(restore)).verified)throw Error('独立备份的清单或媒体核对失败。');
-  const db=new DatabaseSync(pathToFileURL(path.join(restore.snapshot,'library.sqlite')).href+'?mode=ro&immutable=1',{readOnly:true});
+  const db=new DatabaseSync(sqlitePath(path.join(restore.snapshot,'library.sqlite'),'ro&immutable=1'),{readOnly:true});
   try {
     const marker=db.prepare('SELECT body FROM upgrade_receipts WHERE operation_id=?').get('populate-'+previewId);
     if(!marker||JSON.parse(marker.body).previewId!==previewId)throw Error('此恢复点不属于获准的旧库导入。');
@@ -151,7 +152,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const devices=JSON.parse(fs.readFileSync(process.env.CANGXIA_DEVICES_FILE,'utf8'));
     const configuration=prepareRecovery({dir:'/rehearsal',inputsDir:'/approved',accountId:Object.values(devices)[0].accountId,env:process.env});
     const {runService} = await import('./start.mjs');
-    const state = await runService(['start'],{inputsRoot:'/approved',configuration});
+    const state = await runService(['start'],{inputsRoot:'/approved',configuration},
+      {library:'/library',config:'/config',approved:'/approved',rehearsal:'/rehearsal'});
     console.log(JSON.stringify(state));
     if (state.state !== 'serving') process.exitCode=1;
     }

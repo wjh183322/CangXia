@@ -1,3 +1,4 @@
+import { withWorkFiles,workFileBarrier } from '../../server/files.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -511,8 +512,125 @@ test('late callbacks respect cancellation, including retained unknown stage file
   fs.renameSync(foreign + '.saved', path.join(f.d.layout.media, 'external-saved.txt'));
   f.control({ action: 'cancel', jobId: '41' });
   await f.d.run();
-  assert.equal(f.job('41').cleanupPending, false);
+  const retried = f.job('41');
+  assert.equal(retried.cleanupPending, false, JSON.stringify({
+    state: retried.state, step: retried.reason?.cleanupStep, code: retried.reason?.code,
+    commits: f.d.store.fileCommits('41').map(row=>row.stage)
+  }));
 });
+test('cancel cleanup retries transient scans and forgets stale directory entries only after a fresh empty confirmation', async t => {
+  let allow, scan = 0, confirm = 0, foreign;
+  const gate = Promise.withResolvers(), started = Promise.withResolvers();
+  const f = model(t, [album('410',1)], {
+    fetchAsset: async () => { started.resolve(); await gate.promise; return response(); },
+    fileHook(name) {
+      if (name === 'beforeCleanupScan' && ++scan === 1)
+        throw Object.assign(Error('private-path'),{code:'EBUSY'});
+      if (name === 'beforeCleanupConfirm') {
+        confirm++;
+        if (allow) {
+          allow = false;
+          fs.renameSync(foreign, path.join(f.d.layout.media,'retained.txt'));
+          throw Object.assign(Error('private-path'),{code:'EACCES'});
+        }
+      }
+    }
+  });
+  f.enqueue(['410']);
+  const running = f.d.run();
+  await started.promise;
+  const commit=f.d.store.fileCommits('410')[0];
+  foreign=path.join(f.d.layout.staging,'commits',commit.id,'external.txt');
+  fs.writeFileSync(foreign,'outside');
+  allow=true;
+  f.control({action:'cancel',jobId:'410'});
+  gate.resolve();
+  await running;
+  assert.equal(f.job('410').state,'cancelled');
+  assert.equal(f.job('410').cleanupPending,false);
+  assert.equal(scan,2);
+  assert.equal(confirm,2);
+  assert.equal(fs.readFileSync(path.join(f.d.layout.media,'retained.txt'),'utf8'),'outside');
+  assert.equal(f.assets('410').length,0);
+});
+test('cancel cleanup rechecks directory identity, bounds retries, retains unknown files and survives restart', async t => {
+  const gate = Promise.withResolvers(), started = Promise.withResolvers();
+  let failure = 'busy', attempts = 0, stage;
+  const f=model(t,[album('411',1)],{
+    fetchAsset:async()=>{ started.resolve(); await gate.promise; return response(); },
+    fileHook(name) {
+      if (name !== 'beforeCleanupConfirm') return;
+      attempts++;
+      if (failure === 'busy') throw Object.assign(Error('private-secret'),{code:'EPERM'});
+      if (failure === 'replace') {
+        failure=null;
+        fs.renameSync(stage,stage+'-saved');
+        fs.mkdirSync(stage);
+      }
+    }
+  });
+  f.enqueue(['411']);
+  const running=f.d.run();
+  await started.promise;
+  stage=path.join(f.d.layout.staging,'commits',f.d.store.fileCommits('411')[0].id);
+  const external=path.join(stage,'external.txt');
+  fs.writeFileSync(external,'foreign');
+  f.control({action:'cancel',jobId:'411'});
+  gate.resolve();
+  await running;
+  assert.equal(attempts,4);
+  assert.equal(f.job('411').cleanupPending,true);
+  assert.equal(f.job('411').reason.cleanupStep,'confirm');
+  assert.doesNotMatch(JSON.stringify(f.job('411').reason),/private-secret|external\.txt/);
+  await f.d.close();
+  f.open({fetchAsset:async()=>assert.fail('must not restart the download')});
+  assert.equal(f.job('411').reason.cleanupStep,'confirm');
+  const again=async()=>{
+    f.control({action:'cancel',jobId:'411'});
+    await f.d.run();
+    return f.job('411');
+  };
+  failure='replace';
+  assert.equal((await again()).cleanupPending,true,'empty replacement directory must not pass');
+  assert.equal(fs.readFileSync(path.join(stage+'-saved','external.txt'),'utf8'),'foreign');
+  fs.renameSync(stage,stage+'-replacement');
+  fs.renameSync(stage+'-saved',stage);
+  const retained=await again();
+  assert.equal(retained.reason.cleanupStep,'unowned');
+  assert.equal(retained.cleanupPending,true);
+  fs.renameSync(external,path.join(f.d.layout.media,'outside.txt'));
+  const final=await again();
+  assert.equal(final.state,'cancelled');
+  assert.equal(final.cleanupPending,false);
+  assert.equal(final.reason,null);
+  assert.equal(fs.readFileSync(path.join(f.d.layout.media,'outside.txt'),'utf8'),'foreign');
+});
+test('source evidence fences a failed download only after an unambiguous verdict',async t=>{
+  const {parseSourceDetail}=await import('../../server/source-parser.mjs');
+  const id='901';
+  const work={id,name:'synthetic',type:'video',author:{nickname:'fixture'},remoteState:'available',
+    videoUrls:['https://v3.douyinvod.com/video'],coverUrls:['https://p3.douyinpic.com/cover']};
+  const pages=[
+    {status_code:0,status_msg:'请完成安全验证',aweme_detail:{aweme_id:id,is_delete:1}},
+    {status_code:0,aweme_detail:null,filter_detail:{aweme_id:id,awemeId:'999',filter_reason:''}},
+    {status_code:42,status_msg:'该作品已下架'}
+  ];
+  let checks=0;
+  const f=model(t,[work],{
+    source:{account:()=>({uid:'42'}),readDownloadDetail:async({workId})=>
+      parseSourceDetail({workId,status:200,text:JSON.stringify(pages[checks++]),observedAt:'2026-12-20T00:00:00Z'})},
+    fetchAsset:async()=>new Response(null,{status:403})
+  });
+  f.enqueue([id]);
+  for(let i=0;i<pages.length;i++){
+    if(i)f.control({action:'retry',jobId:id});
+    await f.d.run();
+    assert.equal(checks,i+1);
+    assert.equal(f.job(id).state,i===2?'unavailable':'failed');
+    assert.equal(f.d.store.work(id).remoteState,i===2?'unavailable':'available');
+  }
+});
+
 test('an unreachable video is retired on a work-bound official page verdict, not on the media HTTP error alone', async t => {
   const id = '7714509006753302248';
   const work = { id, name:'样本', type:'video', author:{nickname:'作者'},
@@ -1198,3 +1316,865 @@ test('one queue snapshot keeps audio counts, cleanup failures, hidden history an
   f.library.write(db => db.exec("UPDATE download_jobs SET state='pausing' WHERE id='audio:4'"));
   assert.equal(f.library.read(f.d.states).audioQueue.paused, true);
 });
+
+test('an explicit media cooldown keeps later work queued and wakes it without retrying the refused work', async t=>{
+  const calls=[];
+  const f=model(t,['910','911','912'].map(id=>album(id,1)),{
+    fetchAsset:async url=>{
+      calls.push(new URL(url).pathname);
+      if(calls.length===1)return new Response(null,{status:429,headers:{'retry-after':'1'}});
+      return response();
+    }
+  });
+  f.control({action:'concurrency',value:1});
+  f.enqueue(['910','911','912']);
+  f.control({action:'hold',ids:['912']});
+  await f.d.run();
+  assert.equal(f.job('910').state,'waiting-rate');
+  assert.equal(f.job('910').reason.code,'SOURCE_RATE_LIMITED');
+  assert.equal(f.job('911').state,'queued');
+  assert.match(f.library.read(f.d.state).pauseReason,/限流/);
+  assert.deepEqual(calls,['/910-0']);
+  const deadline=Date.now()+8000;
+  while(f.job('911').state!=='complete' && Date.now()<deadline)await new Promise(r=>setTimeout(r,30));
+  assert.equal(f.job('911').state,'complete');
+  assert.equal(f.job('910').state,'waiting-rate');
+  assert.equal(f.job('912').state,'paused');
+  assert.equal(f.job('912').manualHold,true);
+  assert.deepEqual(calls,['/910-0','/911-0']);
+  assert.equal(f.library.read(f.d.state).pauseReason,undefined);
+  f.control({action:'retry',jobId:'910'});
+  await f.d.run();
+  assert.equal(f.job('910').state,'complete');
+  assert.deepEqual(calls,['/910-0','/911-0','/910-0']);
+});
+
+test('missing media Retry-After survives restart and only a manual decision releases untouched jobs',async t=>{
+  let calls=0;
+  const f=model(t,['920','921','922','923'].map(id=>album(id,1)),{
+    fetchAsset:async()=>++calls===1?new Response(null,{status:429}):response()
+  });
+  f.control({action:'concurrency',value:1});
+  f.enqueue(['920','921','922','923']);
+  await f.d.run();
+  assert.equal(calls,1);
+  assert.equal(f.job('920').state,'waiting-rate');
+  assert.equal(f.job('921').state,'queued');
+  assert.equal(f.library.read(f.d.state).paused,true);
+  f.control({action:'hold',ids:['922']});
+  f.control({action:'cancel',jobId:'923'});
+  await f.d.run();
+  assert.equal(f.job('923').state,'cancelled');
+  await f.d.close();
+  f.open();
+  await f.d.run();
+  assert.equal(calls,1);
+  assert.match(f.library.read(f.d.state).pauseReason,/继续下载/);
+  f.control({action:'resume',ids:null});
+  await f.d.run();
+  assert.equal(f.job('920').state,'waiting-rate');
+  assert.equal(f.job('921').state,'complete');
+  assert.equal(f.job('922').manualHold,true);
+  assert.equal(calls,2);
+});
+
+test('concurrent 429s retain the later account deadline after retry, cancellation, restart and queue pause',async t=>{
+  const start=Date.UTC(2026,0,1);
+  t.mock.timers.enable({apis:['Date'],now:start});
+  const both=Promise.withResolvers(), shorter=Promise.withResolvers();
+  let calls=0;
+  const f=model(t,['930','931','932'].map(id=>album(id,1)),{
+    fetchAsset:async()=>{
+      const order=++calls;
+      if(order===2)both.resolve();
+      if(order>2)return response();
+      await both.promise;
+      if(order===2)await shorter.promise;
+      return new Response(null,{status:429,headers:{'retry-after':order===1?'120':new Date(start+15000).toUTCString()}});
+    }
+  });
+  f.control({action:'concurrency',value:2});
+  f.enqueue(['930','931','932']);
+  const run=f.d.run();
+  await both.promise;
+  await new Promise(r=>setTimeout(r,30));
+  shorter.resolve();
+  await run;
+  const stored=()=>f.library.read(db=>db.prepare("SELECT * FROM media_limits WHERE uid='42'").get());
+  assert.equal(stored().resume_at,start+120000);
+  assert.equal(stored().manual,0);
+  assert.equal(calls,2);
+  f.control({action:'retry',jobId:'930'});
+  f.control({action:'cancel',jobId:'931'});
+  await f.d.run();
+  assert.equal(f.job('931').state,'cancelled');
+  await f.d.close();
+  f.open();
+  t.mock.timers.tick(119000);
+  await f.d.run();
+  assert.equal(calls,2);
+  f.control({action:'pause',ids:null});
+  t.mock.timers.tick(1001);
+  await f.d.run();
+  assert.equal(calls,2);
+  f.control({action:'resume',ids:null});
+  await f.d.run();
+  assert.equal(calls,4);
+  assert.equal(f.job('930').state,'complete');
+  assert.equal(f.job('932').state,'complete');
+  assert.equal(f.job('931').state,'cancelled');
+});
+
+function failQueueRead(t,f,fail){
+  const db=f.d.store.db,prepare=db.prepare.bind(db),counts=new Map();
+  t.mock.method(db,'prepare',sql=>{
+    const statement=prepare(sql);
+    if(sql!=='SELECT body FROM download_manifests WHERE id=?')return statement;
+    const get=statement.get.bind(statement);
+    statement.get=id=>{
+      counts.set(id,(counts.get(id)??0)+1);
+      fail(id,counts.get(id));
+      return get(id);
+    };
+    return statement;
+  });
+}
+
+test('queue completion settles a new dispatcher even if the active archive rejects',async t=>{
+  const f=model(t,[album('821',1)]);
+  const db=f.d.store.db,query=db.prepare.bind(db);
+  let dispatchReads=0,reentry;
+  t.mock.method(db,'prepare',sql=>{
+    if(sql.startsWith("SELECT * FROM download_batches WHERE state='pending'"))dispatchReads++;
+    return query(sql);
+  });
+  const error=Error('archive failure');
+  t.mock.method(f.d.archive,'run',async()=>{
+    reentry=f.d.run();
+    reentry.catch(()=>{});
+    throw error;
+  });
+  await assert.rejects(f.d.run(),err=>err===error);
+  await assert.rejects(reentry,err=>err===error);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(dispatchReads,1,'reentry must stop before another batch read');
+});
+
+test('queue completion waits for the active writer before propagating a dispatch loop error',async t=>{
+  const f=model(t,[album('800',1),album('801',1)]);
+  f.enqueue(['800','801']);
+  const problem=Error('dispatch read failed');
+  failQueueRead(t,f,(id,n)=>{if(id==='801'&&n===1)throw problem;});
+  let outcome,settled=false;
+  await withWorkFiles(f.d.layout,'800',async()=>{
+    outcome=Promise.allSettled([f.d.run()]).then(rows=>{settled=true;return rows[0];});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(settled,false);
+  });
+  assert.equal((await outcome).reason,problem);
+  assert.equal(f.job('800').state,'complete');
+  assert.equal(f.job('801').state,'queued');
+  await f.d.run();
+  assert.equal(f.job('801').state,'complete');
+});
+
+test('queue completion preserves simultaneous slot and loop failures and admits no later work',async t=>{
+  const f=model(t,['810','811','812'].map(id=>album(id,1)));
+  f.enqueue(['810','811','812']);
+  const slot=Error('slot read'),loop=Error('loop read');
+  failQueueRead(t,f,(id,n)=>{
+    if(id==='810'&&n===2)throw slot;
+    if(id==='811'&&n===1)throw loop;
+  });
+  await assert.rejects(f.d.run(),error=>{
+    assert.ok(error instanceof AggregateError);
+    assert.deepEqual(error.errors,[loop,slot]);
+    return true;
+  });
+  for(const id of ['810','811','812'])assert.equal(f.job(id).state,'queued');
+});
+
+for(const overlap of ['wake','close']){
+  test('queue completion propagates an unexpected slot failure during '+overlap,async t=>{
+    const f=model(t,[album('820',1)]);
+    f.enqueue(['820']);
+    const error=Error('unexpected slot failure');
+    failQueueRead(t,f,(id,n)=>{if(id==='820'&&n===2)throw error;});
+    const archiveClose=f.d.archive.close;
+    t.mock.method(f.d.archive,'close',async()=>{
+      await new Promise(resolve=>setImmediate(resolve));
+      await archiveClose();
+    });
+    const running=f.d.run();
+    const other=overlap==='wake'?f.d.run():f.d.close();
+    const results=await Promise.allSettled([running,other]);
+    assert.deepEqual(results.map(r=>r.reason),[error,error]);
+    assert.equal(f.job('820').state,'queued');
+    assert.equal(f.d.store.db.isOpen,overlap!=='close');
+  });
+}
+
+test('queue completion aborts a blocked response after the batch cancels its original partial job',{timeout:12000},async t=>{
+  const entered=Promise.withResolvers(),release=Promise.withResolvers();
+  let calls=0;
+  const f=model(t,[album('831',2)],{fetchAsset:async(url,{signal})=>{
+    calls++;
+    if(url.endsWith('831-0'))return response();
+    entered.resolve(signal);
+    await release.promise;
+    signal.throwIfAborted();
+    return response();
+  }});
+  f.control({action:'concurrency',value:1});
+  f.enqueue(['831']);
+  const running=f.d.run();
+  const signal=await Promise.race([entered.promise,running.then(()=>assert.fail('second image did not start'))]);
+  const before=f.assets('831').find(a=>a.key==='image-0');
+  let dispatch,timer;
+  try{
+    const rows=f.library.read(db=>f.d.admissionRows(db,['831']));
+    assert.equal(rows[0].unsaved,'remove');
+    f.library.write(db=>f.d.admitPreview(db,rows,'unsaved',{uid:'42',operationId:randomUUID(),account:'fixture'}));
+    dispatch=f.d.run();
+    await Promise.race([
+      new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true})),
+      new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('batch did not abort its blocked transfer')),3000);})
+    ]);
+    assert.equal(f.job('831').state,'cancelling');
+  }finally{
+    clearTimeout(timer);
+    release.resolve();
+    await Promise.all([running,dispatch]);
+  }
+  assert.equal(f.job('831').state,'cancelled');
+  assert.equal(calls,2);
+  assert.deepEqual(fs.readFileSync(f.file(before)),png);
+  assert.ok(!f.assets('831').some(a=>a.key==='image-1'));
+});
+
+test('queue completion rejects a failed batch query and can start a clean pass',async t=>{
+  const f=model(t,[album('832',1)]);
+  const db=f.d.store.db,prepare=db.prepare.bind(db),error=Error('batch query failed');
+  const hook=t.mock.method(db,'prepare',sql=>{
+    if(sql.startsWith("SELECT * FROM download_batches WHERE state='pending'"))throw error;
+    return prepare(sql);
+  });
+  await assert.rejects(f.d.run(),reason=>reason===error);
+  hook.mock.restore();
+  f.enqueue(['832']);
+  await f.d.run();
+  assert.equal(f.job('832').state,'complete');
+});
+
+
+async function pendingTagArchive(t,options) {
+  const f=model(t,['980','981','982','983'].map(id=>album(id,1)),options);
+  f.control({action:'concurrency',value:1});
+  f.enqueue(['980']);
+  await f.d.run();
+  assert.equal(f.job('980').state,'complete');
+  f.library.write(db=>db.exec("INSERT INTO work_tags VALUES('980','updated')"));
+  const pending=()=>f.library.read(db=>!!db.prepare(
+    "SELECT 1 FROM archive_state WHERE work_id='980' AND revision<>completed AND error IS NULL").get());
+  assert.ok(pending());
+  const tags=()=>JSON.parse(fs.readFileSync(f.file(f.assets('980').find(row=>row.key==='metadata')))).localTags;
+  return {f,pending,tags};
+}
+
+async function withParkedArchive(t,f,check,immediate=false) {
+  const entered=Promise.withResolvers(),run=f.d.archive.run,runs=[];
+  t.mock.method(f.d.archive,'run',(...args)=>{
+    const pass=run(...args);
+    entered.resolve();
+    return pass;
+  });
+  try {
+    await withWorkFiles(f.d.layout,'980',async()=>{
+      runs.push(f.d.run());
+      let timer;
+      const deadline=new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(Error('queue waited for the unrelated archive lock')),5000);
+      });
+      try {
+        if(!immediate)await Promise.race([entered.promise,deadline]);
+        await Promise.race([check(runs),deadline]);
+      } finally {clearTimeout(timer);}
+    });
+  } finally {await Promise.all(runs);}
+}
+
+test('archive handoff runs new downloads once in queue order before an unrelated lock releases',async t=>{
+  const calls=[],last=Promise.withResolvers();
+  const {f,pending,tags}=await pendingTagArchive(t,{fetchAsset:async url=>{
+    const file=new URL(url).pathname;
+    calls.push(file);
+    if(file==='/982-0')last.resolve();
+    return response();
+  }});
+  await withParkedArchive(t,f,async runs=>{
+    f.enqueue(['983','981','982']);
+    f.control({action:'hold',ids:['981']});
+    runs.push(f.d.run(),f.d.run(),f.d.run());
+    await last.promise;
+    assert.equal(f.job('983').state,'complete');
+    assert.equal(f.job('981').state,'paused');
+    assert.ok(pending());
+  });
+  assert.deepEqual(calls,['/980-0','/983-0','/982-0']);
+  assert.equal(f.job('982').state,'complete');
+  assert.equal(f.job('981').manualHold,true);
+  assert.deepEqual(tags(),['updated']);
+  assert.equal(pending(),false);
+});
+
+test('archive handoff cannot lose a same-turn enqueue before the idle wait',async t=>{
+  const incoming=Promise.withResolvers();
+  const {f,tags}=await pendingTagArchive(t,{fetchAsset:async url=>{
+    if(new URL(url).pathname==='/981-0')incoming.resolve();
+    return response();
+  }});
+  await withParkedArchive(t,f,async runs=>{
+    f.enqueue(['981']);
+    runs.push(f.d.run());
+    await incoming.promise;
+  },true);
+  assert.equal(f.job('981').state,'complete');
+  assert.deepEqual(tags(),['updated']);
+});
+
+test('archive handoff lets an active JSON replacement finish in its original pass',async t=>{
+  const {f,tags}=await pendingTagArchive(t);
+  const archive=t.mock.method(f.d.archive,'run');
+  let incoming,exchanges=0;
+  t.mock.method(f.d.store,'fileHook',name=>{
+    if(name==='beforeMetadataExchange' && ++exchanges===1){
+      f.enqueue(['981']);
+      incoming=f.d.run();
+    }
+  });
+  await f.d.run();
+  assert.ok(incoming);
+  await incoming;
+  const result=await archive.mock.calls[0].result;
+  assert.equal(result.completed,1);
+  assert.equal(result.pending,0);
+  assert.equal(exchanges,1);
+  assert.deepEqual(tags(),['updated']);
+  assert.equal(f.job('981').state,'complete');
+});
+
+test('archive handoff closes while parked and preserves the queue pause and pending revision',async t=>{
+  const {f,pending,tags}=await pendingTagArchive(t);
+  await withParkedArchive(t,f,async runs=>{
+    f.enqueue(['981']);
+    f.control({action:'pause',ids:null});
+    runs.push(f.d.run());
+    await f.d.close();
+    assert.ok(pending());
+  });
+  f.open();
+  await f.d.run();
+  assert.equal(f.job('981').state,'paused');
+  assert.deepEqual(f.assets('981'),[]);
+  assert.deepEqual(tags(),['updated']);
+  f.control({action:'resume',ids:null});
+  await f.d.run();
+  assert.equal(f.job('981').state,'complete');
+});
+
+test('queue coexistence fills idle slots on the first valid recovery headers before the body completes',async t=>{
+  const first=Promise.withResolvers(),others=Promise.withResolvers(),release=Promise.withResolvers();
+  const requests=[];
+  const f=model(t,['940','941','942','943','944'].map(id=>album(id,1)),{
+    fetchAsset:async url=>{
+      const id=new URL(url).pathname.slice(1).split('-')[0];
+      requests.push(id);
+      if(id==='940')return new Response(null,{status:429});
+      if(id==='941'){
+        first.resolve();
+        return new Response(new ReadableStream({async pull(controller){
+          await release.promise;
+          controller.enqueue(png);
+          controller.close();
+        }},{highWaterMark:0}),{headers:{'content-type':'image/png','content-length':String(png.length)}});
+      }
+      if(requests.includes('943')&&requests.includes('944'))others.resolve();
+      return response();
+    }
+  });
+  f.control({action:'concurrency',value:3});
+  f.enqueue(['940']);
+  await f.d.run();
+  assert.equal(f.job('940').state,'waiting-rate');
+  f.enqueue(['941','942','943','944']);
+  f.control({action:'hold',ids:['942']});
+  f.control({action:'resume',ids:null});
+  const running=f.d.run();
+  try{
+    await first.promise;
+    const timeout=AbortSignal.timeout(2500);
+    await Promise.race([others.promise,new Promise((_,reject)=>timeout.addEventListener('abort',
+      ()=>reject(Error('free slots stayed idle during the probe body')),{once:true}))]);
+    assert.equal(f.job('941').state,'running');
+    assert.equal(f.assets('941').length,0);
+    assert.equal(requests[1],'941');
+    assert.deepEqual(requests.slice(2).sort(),['943','944']);
+  }finally{release.resolve();await running;}
+  assert.equal(f.job('940').state,'waiting-rate');
+  assert.equal(f.job('942').manualHold,true);
+  for(const id of ['941','943','944']){
+    assert.equal(f.job(id).state,'complete');
+    assert.deepEqual(fs.readFileSync(f.file(f.assets(id).find(row=>row.key==='image-0'))),png);
+  }
+});
+
+for(const action of ['hold','cancel']){
+  test('queue coexistence keeps the account deadline when '+action+' races the 429',async t=>{
+    const start=Date.UTC(2026,0,1);
+    t.mock.timers.enable({apis:['Date'],now:start});
+    const requests=[];
+    const f=model(t,['945','946'].map(id=>album(id,1)),{
+      fetchAsset:async url=>{
+        const key=new URL(url).pathname;
+        requests.push(key);
+        if(key!=='/945-0')return response();
+        f.control({action,ids:['945']});
+        return new Response(null,{status:429,headers:{'retry-after':'90'}});
+      }
+    });
+    f.control({action:'concurrency',value:1});
+    f.enqueue(['945','946']);
+    await f.d.run();
+    assert.deepEqual(requests,['/945-0']);
+    assert.equal(f.job('945').state,action==='hold'?'paused':'cancelled');
+    assert.equal(f.job('946').state,'queued');
+    assert.equal(f.library.read(db=>db.prepare("SELECT resume_at FROM media_limits WHERE uid='42'").get()?.resume_at),start+90000);
+    await f.d.close();
+    f.open();
+    t.mock.timers.tick(89999);
+    await f.d.run();
+    assert.equal(requests.length,1);
+    t.mock.timers.tick(1);
+    await f.d.run();
+    assert.deepEqual(requests,['/945-0','/946-0']);
+    assert.equal(f.job('945').state,action==='hold'?'paused':'cancelled');
+    assert.equal(f.job('946').state,'complete');
+  });
+}
+
+function refreshingFixture(t,id='950',index=0,detail){
+  const work=album(id,index+1);
+  work.mediaQuality={identities:{imageCount:index+1,images:work.images.map((_,i)=>id+'-'+i)}};
+  const calls=[], requests=[], entered=Promise.withResolvers(), release=Promise.withResolvers();
+  const refreshed=()=>({...work,images:work.images.map(image=>({
+    ...image,urls:['https://p3.douyinpic.com/new/'+id+'-'+image.index]
+  }))});
+  const f=model(t,[work,album(id+'1',1)],{
+    source:{
+      account:()=>({uid:'42'}),
+      readDownloadDetail:async args=>{
+        calls.push(args.workId);
+        entered.resolve(args.signal);
+        await release.promise;
+        return detail ? detail(refreshed()) : refreshed();
+      }
+    },
+    fetchAsset:async url=>{
+      const path=new URL(url).pathname;
+      if (path==='/limit-fixture') return new Response(null,{status:429,headers:{'retry-after':'60'}});
+      requests.push(path);
+      return path==='/'+id+'-'+index ? new Response(null,{status:403}) : response();
+    }
+  });
+  f.control({action:'concurrency',value:1});
+  f.enqueue([id,id+'1']);
+  const running=f.d.run();
+  t.after(()=>release.resolve());
+  return {f,work,entered,release,running,calls,requests};
+}
+
+test('an expired second image releases the work lock for preparation but keeps its queue place and budget',async t=>{
+  const x=refreshingFixture(t,'950',1);
+  await x.entered.promise;
+  try {
+    assert.equal(workFileBarrier(x.f.d.layout,'950'),undefined,'a source lookup owns no file writer');
+    assert.equal(x.f.job('950').phase,'preparing');
+    assert.equal(x.f.job('9501').state,'queued');
+    assert.deepEqual(x.f.job('950').completedKeys,['image-0']);
+    await withWorkFiles(x.f.d.layout,'950',()=>x.f.library.write(db=>{
+      db.exec("UPDATE works SET title='renamed' WHERE id='950'");
+    }));
+    const held=Promise.withResolvers(), lock=Promise.withResolvers();
+    const holder=withWorkFiles(x.f.d.layout,'950',async()=>{held.resolve();await lock.promise;});
+    await held.promise;
+    try {
+      x.release.resolve();
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.deepEqual(x.requests,['/950-0','/950-1']);
+      assert.equal(x.f.job('950').candidates['image-1'][0],x.work.images[1].urls[0]);
+    } finally {lock.resolve();await holder;}
+  } finally {x.release.resolve();await x.running;}
+  assert.equal(x.f.job('950').state,'complete');
+  assert.equal(x.f.job('9501').state,'complete');
+  assert.deepEqual(x.calls,['950']);
+  assert.deepEqual(x.requests,['/950-0','/950-1','/new/950-1','/9501-0']);
+  for(const key of ['image-0','image-1']) {
+    const file=x.f.assets('950').find(a=>a.key===key);
+    assert.deepEqual(fs.readFileSync(x.f.file(file)),png);
+  }
+});
+
+for (const change of ['cancel','hold','profile','login','work','media','job','scope','journal','limited']) {
+  test('late download preparation cannot publish after '+change,async t=>{
+    const id='951';
+    const x=refreshingFixture(t,id,0,work=>({id:work.id,remoteState:'unavailable',statusOnly:true}));
+    const {f}=x;
+    const signal=await x.entered.promise;
+    const old=f.job(id);
+    f.control({action:'hold',ids:[id+'1']});
+    const expected={cancel:'cancelled',hold:'paused',profile:'waiting-auth',login:'waiting-auth',
+      work:'review',media:'review',job:'paused',scope:'review',journal:'review',limited:'waiting-rate'};
+    try {
+      if(change==='cancel'||change==='hold'){
+        f.control({action:change,ids:[id]});
+        const timeout=AbortSignal.timeout(5000);
+        await Promise.race([f.d.run(),new Promise((_,reject)=>timeout.addEventListener('abort',
+          ()=>reject(Error('still waiting for stale detail')),{once:true}))]);
+        assert.ok(signal.aborted);
+      } else if(change==='limited') {
+        // Same queue, different media request. The provider returns only after
+        // this deadline has expired. Its older result must still be discarded.
+        const now=Date.now();
+        t.mock.timers.enable({apis:['Date'],now});
+        const gate=f.d.fetchSourceMedia('https://p3.douyinpic.com/limit-fixture',{},()=>{});
+        await assert.rejects(gate,{code:'SOURCE_RATE_LIMITED'});
+        t.mock.timers.tick(61000);
+      } else f.library.write(db=>{
+        if(change==='profile')db.exec("UPDATE source_account SET profile_id='rotated'");
+        if(change==='login')db.exec("UPDATE download_auth SET session_key='different'");
+        if(change==='work')db.exec("INSERT OR REPLACE INTO works SELECT * FROM works WHERE id='951'");
+        if(change==='media')db.exec("UPDATE works SET body=json_set(body,'$.mediaQuality.identities.images[0]','replacement') WHERE id='951'");
+        if(change==='job')db.exec(`
+          UPDATE download_jobs SET state='paused' WHERE id='951';
+          UPDATE download_manifests SET body=json_set(body,'$.instanceId','replacement','$.manualHold',json('true'),'$.state','paused') WHERE id='951'`);
+        if(change==='scope')db.exec("UPDATE download_manifests SET body=json_set(body,'$.expected[0].identity','new') WHERE id='951'");
+        if(change==='journal')db.exec("INSERT INTO file_commits VALUES('foreign','951',NULL,'review','{}',1)");
+      });
+    } finally {
+      x.release.resolve();
+      await x.running;
+    }
+    assert.equal(f.job(id).state,expected[change],JSON.stringify(f.job(id).reason));
+    if(change==='job')assert.equal(f.job(id).instanceId,'replacement');
+    if(change==='hold'||change==='job')assert.equal(f.job(id).manualHold,true);
+    assert.notEqual(f.d.store.work(id).remoteState,'unavailable');
+    assert.deepEqual(f.job(id).candidates,old.candidates);
+    assert.equal(f.assets(id).length,0);
+    assert.deepEqual(x.calls,[id]);
+  });
+}
+
+test('an expired asset gets one refresh for the whole work, even if a later resource is also refused',async t=>{
+  const id='952',work=album(id,2);
+  let calls=0;
+  const requests=[];
+  const f=model(t,[work],{
+    source:{account:()=>({uid:'42'}),readDownloadDetail:async()=>{
+      calls++;
+      return {...work,images:work.images.map(image=>({index:image.index,urls:[image.urls[0]+'?x-signature=fresh']}))};
+    }},
+    fetchAsset:async url=>{
+      requests.push(url);
+      return url.includes('952-0?')?response():new Response(null,{status:403});
+    }
+  });
+  f.enqueue([id]);
+  await f.d.run();
+  assert.equal(calls,1);
+  assert.equal(f.job(id).state,'failed');
+  assert.deepEqual(f.job(id).completedKeys,['image-0']);
+  assert.equal(requests.length,3);
+  assert.deepEqual(fs.readFileSync(f.file(f.assets(id).find(a=>a.key==='image-0'))),png);
+});
+
+test('a manual hold releases the admitted slot while a refreshed detail waits for the work lock',async t=>{
+  const x=refreshingFixture(t,'953');
+  await x.entered.promise;
+  const entered=Promise.withResolvers(), release=Promise.withResolvers();
+  const owner=withWorkFiles(x.f.d.layout,'953',async()=>{entered.resolve();await release.promise;});
+  try {
+    await entered.promise;
+    x.release.resolve();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(x.f.job('9531').state,'queued');
+    x.f.control({action:'hold',ids:['953']});
+    const timeout=AbortSignal.timeout(5000);
+    await Promise.race([x.f.d.run(),new Promise((_,reject)=>timeout.addEventListener('abort',
+      ()=>reject(Error('pause blocked on another owner')),{once:true}))]);
+    assert.equal(x.f.job('953').manualHold,true);
+    assert.equal(x.f.job('9531').state,'complete');
+    assert.deepEqual(x.requests,['/953-0','/9531-0']);
+  } finally {release.resolve();await owner;await x.running;}
+});
+
+test('a service restart during source preparation preserves the first image and ignores the old provider',async t=>{
+  const x=refreshingFixture(t,'954',1);
+  await x.entered.promise;
+  const first=x.f.assets('954').find(r=>r.key==='image-0');
+  const before=fs.readFileSync(x.f.file(first));
+  await x.f.d.close();
+  x.release.resolve();
+  await x.running;
+  x.f.open();
+  await x.f.d.run();
+  assert.equal(x.f.job('954').state,'complete');
+  assert.deepEqual(x.requests,['/954-0','/954-1','/954-1','/new/954-1','/9541-0']);
+  assert.equal(x.calls.length,2);
+  const after=x.f.assets('954').find(r=>r.key==='image-0');
+  assert.equal(after.sha256,first.sha256);
+  assert.deepEqual(fs.readFileSync(x.f.file(after)),before);
+});
+
+test('an archive move can settle while a source lookup waits; the resumed image uses the new registered home',async t=>{
+  const x=refreshingFixture(t,'955',1);
+  await x.entered.promise;
+  const {f}=x;
+  try {
+    const previous=f.assets('955').find(row=>row.key==='image-0');
+    f.library.write(db=>db.exec(`
+      INSERT INTO read_sources VALUES('folder:75','42','fixture-folder','{}',1,0);
+      INSERT INTO source_members VALUES('folder:75','955',0,1);
+      INSERT INTO work_tags VALUES('955','fixture-tag');`));
+    const wait=AbortSignal.timeout(10000);
+    const result=await Promise.race([f.d.archive.run(),new Promise((_,reject)=>wait.addEventListener('abort',
+      ()=>reject(Error('archive blocked by provider')),{once:true}))]);
+    assert.equal(result.completed,1);
+    const moved=f.assets('955').find(row=>row.key==='image-0');
+    assert.equal(moved.sha256,previous.sha256);
+    assert.notEqual(moved.relative_path,previous.relative_path);
+    assert.deepEqual(x.requests,['/955-0','/955-1']);
+  } finally {x.release.resolve();await x.running;}
+  assert.equal(f.job('955').state,'complete');
+  const assets=f.assets('955');
+  assert.equal(assets.length,3);
+  assert.equal(new Set(assets.map(row=>path.dirname(row.relative_path))).size,1);
+  const info=JSON.parse(fs.readFileSync(f.file(assets.find(row=>row.key==='metadata'))));
+  assert.equal(info.collectionId,'75');
+  assert.deepEqual(info.localTags,['fixture-tag']);
+  assert.deepEqual(info.assets.map(row=>row.key).sort(),['image-0','image-1']);
+  assert.deepEqual(x.requests,['/955-0','/955-1','/new/955-1','/9551-0']);
+});
+
+test('a preparing work counts toward N and a lower concurrency delays the next queued work',async t=>{
+  const [a,b,c]=['956','957','958'].map(id=>album(id,1));
+  const lookup=Promise.withResolvers(),allow=Promise.withResolvers();
+  const transfer=Promise.withResolvers(),finish=Promise.withResolvers();
+  const requests=[];
+  const f=model(t,[a,b,c],{
+    source:{account:()=>({uid:'42'}),readDownloadDetail:async()=>{
+      lookup.resolve();
+      await allow.promise;
+      return {...a,images:[{index:0,urls:[a.images[0].urls[0]+'?x-signature=next']}]};
+    }},
+    fetchAsset:async url=>{
+      const address=new URL(url);
+      requests.push(address.pathname);
+      if(address.pathname==='/956-0' && !address.search)return new Response(null,{status:403});
+      if(address.pathname==='/957-0'){transfer.resolve();await finish.promise;}
+      return response();
+    }
+  });
+  f.control({action:'concurrency',value:2});
+  f.enqueue([a.id,b.id,c.id]);
+  const running=f.d.run();
+  try {
+    await Promise.all([lookup.promise,transfer.promise]);
+    assert.equal(f.job(c.id).state,'queued');
+    assert.equal(workFileBarrier(f.d.layout,a.id),undefined);
+    assert.ok(workFileBarrier(f.d.layout,b.id));
+    f.control({action:'concurrency',value:1});
+    finish.resolve();
+    const limit=Date.now()+8000;
+    while(f.job(b.id).state!=='complete' && Date.now()<limit)await new Promise(done=>setTimeout(done,25));
+    assert.equal(f.job(b.id).state,'complete');
+    assert.equal(f.job(a.id).state,'running');
+    assert.equal(f.job(c.id).state,'queued');
+    assert.ok(!requests.includes('/958-0'));
+  } finally {finish.resolve();allow.resolve();await running;}
+  assert.equal(f.job(a.id).state,'complete');
+  assert.equal(f.job(c.id).state,'complete');
+  assert.deepEqual(requests.slice(-2),['/956-0','/958-0']);
+});
+
+test('an older manifest with no instance identity retains its guarded refresh and byte verification',async t=>{
+  const work=album('959',1);
+  let locked,observed=0;
+  const f=model(t,[work],{
+    source:{account:()=>({uid:'42'}),readDownloadDetail:async()=>{
+      locked=!!workFileBarrier(f.d.layout,work.id);
+      observed++;
+      return {...work,images:[{index:0,urls:[work.images[0].urls[0]+'?x-signature=next']}]};
+    }},
+    fetchAsset:async url=>url.includes('x-signature')?response():new Response(null,{status:410})
+  });
+  f.enqueue([work.id]);
+  f.library.write(db=>db.exec("UPDATE download_manifests SET body=json_remove(body,'$.instanceId') WHERE id='959'"));
+  await f.d.run();
+  assert.equal(observed,1);
+  assert.equal(locked,true);
+  assert.equal(f.job(work.id).state,'complete');
+  const file=f.assets(work.id).find(row=>row.key==='image-0');
+  assert.deepEqual(fs.readFileSync(f.file(file)),png);
+});
+
+test('a foreign directory at the old download path is preserved when preparation returns',async t=>{
+  const x=refreshingFixture(t,'960',1);
+  await x.entered.promise;
+  const image=x.f.assets('960').find(row=>row.key==='image-0');
+  const home=path.dirname(x.f.file(image));
+  const held=home+'-original';
+  const sentinel=path.join(home,'outside.txt');
+  try {
+    fs.renameSync(home,held);
+    fs.mkdirSync(home);
+    fs.writeFileSync(sentinel,'outside');
+  } finally {x.release.resolve();await x.running;}
+  assert.equal(x.f.job('960').state,'review');
+  assert.equal(x.f.job('960').reason.code,'NAS_FILE_REVIEW');
+  assert.deepEqual(x.requests,['/960-0','/960-1','/9601-0']);
+  assert.deepEqual(fs.readdirSync(home),['outside.txt']);
+  assert.equal(fs.readFileSync(sentinel,'utf8'),'outside');
+  assert.deepEqual(fs.readFileSync(path.join(held,path.basename(image.relative_path))),png);
+});
+
+test('download slots cover open response bodies through cancellation and preserve each album order',async t=>{
+  const ids=['9601','9602','9603','9604'];
+  const first=Promise.withResolvers(),third=Promise.withResolvers(),release=Promise.withResolvers();
+  let peak=0;
+  const open=new Set(), requests=[];
+  let violation;
+  const f=model(t,ids.map(id=>album(id,2)),{
+    fetchAsset:async(url,{signal})=>{
+      const name=new URL(url).pathname.slice(1);
+      const [work,index]=name.split('-');
+      requests.push(name);
+      if(open.has(work))violation='duplicate transfer for '+work;
+      open.add(work);
+      peak=Math.max(peak,open.size);
+      const waiting=(work===ids[0] && index==='1') || (work===ids[1] && index==='0');
+      const body=new ReadableStream({
+        async pull(controller){
+          const stopped=Promise.withResolvers();
+          const cancel=()=>stopped.resolve();
+          signal.addEventListener('abort',cancel,{once:true});
+          try {
+            if(signal.aborted)cancel();
+            if(work===ids[0] && index==='1') first.resolve();
+            if(work===ids[2])third.resolve();
+            if(waiting)await Promise.race([release.promise,stopped.promise]);
+            if(signal.aborted)controller.error(signal.reason);
+            else {controller.enqueue(png);controller.close();}
+          } finally {
+            signal.removeEventListener('abort',cancel);
+            open.delete(work);
+          }
+        },
+        cancel(){open.delete(work);}
+      },{highWaterMark:0});
+      return new Response(body,{headers:{'Content-Type':'image/png','Content-Length':String(png.length)}});
+    }
+  });
+  f.control({action:'concurrency',value:2});
+  f.enqueue(ids);
+  const running=f.d.run();
+  const timeout=new Promise((_,reject)=>AbortSignal.timeout(12000).addEventListener('abort',()=>reject(Error('transfer stalled')),{once:true}));
+  try {
+    await Promise.race([first.promise,timeout]);
+    assert.equal(f.job(ids[2]).state,'queued');
+    assert.equal(f.job(ids[3]).state,'queued');
+    assert.deepEqual(f.job(ids[0]).completedKeys,['image-0']);
+    f.control({action:'cancel',jobId:ids[0]});
+    f.d.run();
+    await Promise.race([third.promise,timeout]);
+    assert.equal(f.job(ids[0]).state,'cancelled');
+    assert.equal(f.job(ids[1]).state,'running');
+    assert.equal(f.job(ids[3]).state,'queued');
+  } finally {
+    release.resolve();
+    await running;
+  }
+  assert.equal(violation,undefined);
+  assert.equal(peak,2);
+  assert.equal(open.size,0);
+  assert.deepEqual(ids.map(id=>f.job(id).state),['cancelled','complete','complete','complete']);
+  for(const id of ids)assert.deepEqual(requests.filter(path=>path.startsWith(id+'-')),[id+'-0',id+'-1']);
+  assert.ok(requests.indexOf('9603-0')<requests.indexOf('9604-0'));
+  assert.deepEqual(fs.readFileSync(f.file(f.assets(ids[0]).find(r=>r.key==='image-0'))),png);
+});
+
+for(const pauseFirst of [false,true]){
+  test('same-work retries share no completed detail between media and music, hold='+pauseFirst,
+    {timeout:15000},async t=>{
+      const id='971',audioId='audio:'+id;
+      const file=fs.readFileSync(new URL('./fixtures/generic-audio.m4a',import.meta.url));
+      const work={...album(id,2),music:{id:'81',title:'fixture'}};
+      const url='https://p3.douyinpic.com/music';
+      const hint=suffix=>({workId:id,music:work.music,sources:[{kind:'music',urls:[url+suffix]}]});
+      const entered=Promise.withResolvers(),release=Promise.withResolvers();
+      const scopes=[],requests=[];
+      const f=model(t,[work],{
+        source:{account:()=>({uid:'42'}),async readDownloadDetail({workId,signal,queueRefresh,verifyPage}){
+          const n=scopes.push({workId,signal,queueRefresh,verifyPage});
+          if(n===1){
+            entered.resolve(signal);
+            await release.promise;
+          }
+          const signature='?x-signature='+n;
+          return {...work,images:work.images.map(i=>({...i,urls:[i.urls[0]+signature]})),
+            audioSourceHints:hint(signature)};
+        }},
+        async fetchAsset(address){
+          const {pathname,searchParams}=new URL(address),version=searchParams.get('x-signature');
+          requests.push([pathname,version]);
+          if(!version)return new Response(null,{status:403});
+          return pathname==='/music'?response(file,200,{'Content-Type':'audio/mp4'}):response();
+        }
+      });
+      f.library.write(db=>db.prepare('INSERT INTO source_audio_hints VALUES(?,?)').run(id,JSON.stringify(hint(''))));
+      f.control({action:'concurrency',value:6});
+      assert.equal(f.enqueue([id],'missing').queued,1);
+      assert.equal(f.enqueue([id],'audio').queued,1);
+      const instance=f.job(id).instanceId,music=f.job(audioId).instanceId;
+      const task=f.d.run();
+      try{
+        const signal=await Promise.race([entered.promise,task.then(()=>assert.fail('no media lookup'))]);
+        assert.equal(workFileBarrier(f.d.layout,id),undefined);
+        assert.equal(f.job(audioId).state,'queued');
+        assert.equal(f.enqueue([id],'missing').queued,0);
+        assert.equal(f.enqueue([id],'audio').queued,0);
+        assert.equal(scopes.length,1);
+        if(pauseFirst){
+          f.control({action:'hold',ids:[id]});
+          await f.d.run();
+          assert.equal(signal.aborted,true);
+          assert.equal(f.job(id).state,'paused');
+          assert.equal(f.job(audioId).state,'complete');
+        }
+      }finally{release.resolve();await task;}
+      assert.equal(scopes.length,2);
+      assert.ok(scopes.every(s=>s.workId===id&&s.verifyPage==='note'&&s.queueRefresh===true));
+      assert.notEqual(scopes[0].signal,scopes[1].signal);
+      assert.equal(f.job(id).instanceId,instance);
+      assert.equal(f.job(audioId).instanceId,music);
+      assert.equal(f.job(audioId).state,'complete');
+      assert.equal(f.job(id).state,pauseFirst?'paused':'complete');
+      assert.deepEqual(requests,[['/971-0',null],
+        ...(pauseFirst?[]:[['/971-0','1'],['/971-1','1']]),['/music',null],['/music','2']]);
+      const audio=f.assets(id).find(a=>a.key==='audio');
+      assert.ok(fs.readFileSync(f.file(audio)).equals(file));
+      if(pauseFirst){
+        assert.deepEqual(f.job(id).candidates['image-0'],work.images[0].urls);
+        assert.equal(f.assets(id).some(a=>a.key.startsWith('image-')),false);
+      }
+    });
+}

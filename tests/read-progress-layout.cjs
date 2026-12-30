@@ -51,9 +51,20 @@ exports.checkReadProgressLayout=async function(){
       assert.ok(hasBatch&&title.includes('总收藏与自建收藏夹')&&count.includes('169'),'batch progress was replaced');
     }
     assert.deepEqual(preparing,live,'batch dialog moved when the first progress arrived');
+    push(batch,{...progress,stage:'reading',archive:{total:100000,completed:61000,working:1,waiting:37999,pending:1000}});
+    await until(()=>js("document.querySelector('.read-progress-caption')?.textContent.includes('读取中 · NAS 归档')"));
+    assert.deepEqual(await rect(),live,'batch dialog moved while processing committed pages');
     push(batch,{...progress,stage:'organizing'});
     await until(()=>js("document.querySelector('.read-progress-caption')?.textContent.includes('归档目录')"));
     assert.deepEqual(await rect(),live,'batch dialog moved when organizing started');
+    push(batch,{...progress,stage:'organizing',archive:{total:100000,completed:61000,working:4,waiting:37996,pending:1000}});
+    await until(()=>js("document.querySelector('.read-progress-caption')?.textContent.includes('完成 61,000 · 处理中 4 · 待处理 37,996 · 待复查 1,000')"));
+    assert.deepEqual(await rect(),live,'batch dialog moved when archive counts arrived');
+    assert.ok(await js("document.querySelector('.read-progress-main strong').textContent.includes('169')"));
+    push(batch,{...progress,stage:'reading',archive:{batchId:'batch-1',total:100000,completed:61000,working:1,waiting:37999,pending:1000,reopened:32000}});
+    await until(()=>js("document.querySelector('.collection-batch-progress small')?.textContent.includes('100,000 件 · 32,000 件重新整理')"));
+    assert.ok(await js("(()=>{const hint=document.querySelector('.collection-batch-progress small');return hint.scrollWidth<=hint.clientWidth+1})()"));
+    assert.deepEqual(await rect(),live,'batch progress moved while showing repeated work');
     push({...batch,currentName:'测试夹'.repeat(70),processed:1,succeeded:1},{...progress,name:'测试夹',checked:1});
     await until(()=>js("document.querySelector('.collection-batch-progress')?.textContent.includes('测试夹')"));
     assert.deepEqual(await rect(),live);

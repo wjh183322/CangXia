@@ -1,9 +1,10 @@
 import { isUuid } from './library.mjs';
 import { failure } from './service-error.mjs';
-import { sourceKey, publishMemberships } from './memberships.mjs';
+import { sourceKey, publishMemberships, removedObservations } from './memberships.mjs';
+import { collectProfiles } from './source-parser.mjs';
 import { mergeAudioCandidates, mergeObservedWork } from './source-work-merge.mjs';
 import { creatorKey, sameCreator, mergeCreator } from '../shared/creators.mjs';
-import { contentHash } from '../shared/backup-protocol.mjs';
+import { contentHash } from '../shared/content-hash.mjs';
 import {fenceUnavailable} from './download-records.mjs';
 
 const stale = () => failure(409, 'STALE_SOURCE_READ', '读取身份、代际或断点已变化。');
@@ -50,7 +51,7 @@ export function validatePage(ticket, page, bufferedCursor = null) {
   if (page.aux.audioSourceHints.some((h) => !ids.has(h.workId))) throw invalid();
 }
 
-export function saveWorks(db, page) {
+export function saveWorks(db, page, sourceId) {
   const titles = new Map();
   const find = db.prepare('SELECT title,body FROM works WHERE id=?');
   const put = db.prepare(`INSERT INTO works VALUES(?,?,?) ON CONFLICT(id)
@@ -64,6 +65,9 @@ export function saveWorks(db, page) {
     // Earlier formal rows may store the canonical name only in the title column.
     const previous = row && { ...old, id: work.id, name: old?.name || row.title };
     const merged = { ...work, ...mergeObservedWork(previous, work) };
+    if (sourceId && work.checkedAt)
+      merged.lastRead = {sourceId, checkedAt:work.checkedAt};
+    if (work.remoteState === 'unavailable') delete merged.sourceAttempt;
     titles.set(work.id, merged.name);
     put.run(work.id, merged.name, JSON.stringify(merged));
     if (merged.remoteState==='unavailable')fenceUnavailable(db,work.id);
@@ -104,14 +108,31 @@ export function saveWorks(db, page) {
       if (row.id !== creatorKey(profile))
         db.prepare('DELETE FROM source_creator_profiles WHERE id=?').run(row.id);
     }
-    putProfile.run(creatorKey(profile), JSON.stringify(profile));
+    // Replacing an identical profile would expire every text/author view.
+    // Keep the existing replacement order for edits and alias merges.
+    const id=creatorKey(profile),body=JSON.stringify(profile);
+    if(matches.length!==1 || matches[0].id!==id || matches[0].body!==body)putProfile.run(id,body);
   }
   return titles;
 }
 
-export function createReadStore({ session, browser, sampleJobId }) {
+// Keep bulk history writes local to this connection. Respect any explicit
+// non-default cache budget (including the positive page-count form).
+export function withHistoryCache(db, write) {
+  if (db.prepare('PRAGMA main.cache_size').get().cache_size !== -2000) return write();
+  db.exec('PRAGMA main.cache_size=-8192');
+  try {
+    return write();
+  } finally {
+    db.exec('PRAGMA main.cache_size=-2000');
+  }
+}
+
+export function createReadStore({ session, browser, sampleJobId, preserveRemovals = false }) {
   function account(db, authEpoch) {
-    const current = browser.account();
+    // A page can outlive its final browser check. Validate the persisted
+    // profile and credential epoch in the same snapshot as this operation.
+    const current = browser.account(db);
     const bound = db.prepare('SELECT uid,profile_id FROM source_account WHERE singleton=1').get();
     if (
       !isUuid(authEpoch) ||
@@ -165,11 +186,13 @@ export function createReadStore({ session, browser, sampleJobId }) {
           `INSERT INTO source_read_runs(job_id,job_epoch,auth_epoch,uid,source_id,active,cursor)
           VALUES(?,?,?,?,?,?,'0')`
         ).run(jobId, jobEpoch, authEpoch, uid, key, resumable ? 1 : 0);
-        if (resumable) db.prepare(
+        // Rank in collection order, then write in primary-key order. Later
+        // scans by job can follow the index without jumping between pages.
+        if (resumable) withHistoryCache(db, () => db.prepare(
           `INSERT INTO source_read_items(job_id,work_id,baseline)
           SELECT ?,work_id,row_number() OVER(ORDER BY order_generation DESC,position,work_id)-1
-          FROM source_members WHERE source_id=?`
-        ).run(jobId, key);
+          FROM source_members WHERE source_id=? ORDER BY work_id`
+        ).run(jobId, key));
         return { savedCursor: '0' };
       });
     },
@@ -289,12 +312,22 @@ export function createReadStore({ session, browser, sampleJobId }) {
               .get(run.job_id, page.nextCursor))
         )
           throw stale();
-        const titles = saveWorks(db, page);
+        const removed = preserveRemovals ? removedObservations(db, run, page) : null;
+        // Keep the full ordered page as evidence. A sighting alone must not
+        // change saved work metadata, download state or shared creator profiles.
+        const works = removed?.size ? page.works.filter(work => !removed.has(work.id)) : null;
+        const titles = saveWorks(db, works ? {works,aux:{
+          creatorProfiles:collectProfiles(works),
+          audioSourceHints:page.aux.audioSourceHints.filter(h => !removed.has(h.workId))
+        }} : page, run.source_id);
         const preserveNewerOrder = !!db
           .prepare('SELECT superseded FROM read_steps WHERE id=?')
           .get(run.job_id)?.superseded;
-        const restoredIds = publishMemberships(db, run, input, page, titles, preserveNewerOrder || run.job_id === sampleJobId);
+        const preserve = preserveNewerOrder || run.job_id === sampleJobId;
+        const publish = () => publishMemberships(db, run, input, page, titles, preserve, removed);
+        const restoredIds = page.terminal && !preserve ? withHistoryCache(db, publish) : publish();
         const result = { savedCursor: page.nextCursor, restoredIds };
+        if (removed?.size) result.removed = [...removed.values()];
         if (run.job_id === sampleJobId && input.inputCursor === '0') result.sampleHadHistory = input.sampleHadHistory;
         db.prepare('UPDATE source_read_runs SET cursor=?,received=received+? WHERE job_id=?').run(
           page.nextCursor,

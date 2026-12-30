@@ -1,4 +1,5 @@
 # Run both ordinary end-user entry points on a hosted, disposable Windows runner.
+param([switch]$PreviousBuild)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows') { throw 'Requires a disposable Windows Actions runner.' }
 . (Join-Path $PSScriptRoot 'windows-shortcut.ps1')
@@ -8,8 +9,6 @@ $version = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).ver
 $setup = (Resolve-Path -LiteralPath "release/server/CangXia-Server-$version-Setup-x64.exe").Path
 $portable = (Resolve-Path -LiteralPath "release/server/CangXia-Server-$version-Windows-x64.exe").Path
 $unpacked = (Resolve-Path -LiteralPath "release/server/win-unpacked/$product.exe").Path
-$expectedExeHash = (Get-FileHash -LiteralPath $unpacked).Hash
-$expectedAsarHash = (Get-FileHash -LiteralPath 'release/server/win-unpacked/resources/app.asar').Hash
 $installDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs/cangxia-server'
 $installed = Join-Path $installDir "$product.exe"
 $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) "$product.lnk"
@@ -30,8 +29,10 @@ function Get-SmokeEvents {
         }
     }
 }
-function Test-SmokeLaunch([string]$kind) {
-    if (@(Get-SmokeProcesses).Count -or (Test-Path -LiteralPath $profile)) { throw "Expected a new process and empty profile for $kind." }
+function Test-SmokeLaunch([string]$kind, [string]$expected, [string]$binary, [switch]$ReuseProfile) {
+    if (@(Get-SmokeProcesses).Count -or (Test-Path -LiteralPath $profile) -ne $ReuseProfile.IsPresent) { throw "Unexpected process or profile for $kind." }
+    $expectedExeHash = (Get-FileHash -LiteralPath $binary).Hash
+    $expectedAsarHash = (Get-FileHash -LiteralPath (Join-Path (Split-Path -Parent $binary) 'resources/app.asar')).Hash
     $launcher = $null
     $main = $null
     $proof = $null
@@ -50,7 +51,10 @@ function Test-SmokeLaunch([string]$kind) {
             } else {
                 $processes | Where-Object { $_.ParentProcessId -eq $launcher.Id -and $_.ExecutablePath -and $_.ExecutablePath -ne $installed } | Select-Object -First 1
             }
+            # Do not accept a renderer event from the previous installation.
             $events = @(Get-SmokeEvents)
+            $last = [Array]::LastIndexOf([object[]]@($events | ForEach-Object { $_.event }), [object]'startup')
+            if ($last -ge 0) { $events = $events[$last..($events.Length - 1)] }
             $proof = [ordered]@{
                 entry = $kind
                 processId = $main.ProcessId
@@ -62,12 +66,12 @@ function Test-SmokeLaunch([string]$kind) {
                 observedProcesses = @($processes | Select-Object -First 6)
             }
             if ($main) { $verifiedPath = $main.ExecutablePath }
-            if ($main -and $proof.startupVersion -eq $version -and 'connection-visible' -in $proof.stages -and !$proof.hasLocalLibrary) { break }
+            if ($main -and $proof.startupVersion -eq $expected -and 'connection-visible' -in $proof.stages -and !$proof.hasLocalLibrary) { break }
             if ($proof.hasLocalLibrary -or ($launcher -and $launcher.HasExited)) { break }
             Start-Sleep -Milliseconds 300
         } while ([DateTime]::UtcNow -lt $deadline)
         $proof | ConvertTo-Json -Depth 4
-        if (!$main -or $proof.startupVersion -ne $version -or 'connection-visible' -notin $proof.stages -or $proof.hasLocalLibrary) {
+        if (!$main -or $proof.startupVersion -ne $expected -or 'connection-visible' -notin $proof.stages -or $proof.hasLocalLibrary) {
             throw "Missing fresh renderer-confirmed NAS connection gate for $kind."
         }
         if ((Get-Item -LiteralPath $verifiedPath).VersionInfo.ProductName -ne $product -or
@@ -88,10 +92,29 @@ function Test-SmokeLaunch([string]$kind) {
     }
 }
 
-$installer = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru -WindowStyle Hidden
-if ($installer.ExitCode -ne 0 -or !(Test-Path -LiteralPath $installed -PathType Leaf)) { throw "NSIS installation failed ($($installer.ExitCode))." }
-Assert-ShortcutTarget $shortcut $installed
-Test-SmokeLaunch 'installed'
+function Install-SmokeBuild([string]$file, [string]$expected) {
+    $installer = Start-Process -FilePath $file -ArgumentList '/S' -Wait -PassThru -WindowStyle Hidden
+    if ($installer.ExitCode -ne 0 -or !(Test-Path -LiteralPath $installed -PathType Leaf)) { throw "NSIS installation failed ($($installer.ExitCode))." }
+    Assert-ShortcutTarget $shortcut $installed
+    $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\7be33a5c-bbe2-5006-b016-10aaff13bb57'
+    if ((Get-ItemPropertyValue -LiteralPath $key -Name DisplayVersion) -ne $expected) { throw "Wrong registered version for $expected." }
+}
+if ($PreviousBuild) {
+    $old = (Resolve-Path -LiteralPath 'previous-desktop/release/server').Path
+    $previous = Join-Path $old 'CangXia-Server-0.4.13-Setup-x64.exe'
+    Install-SmokeBuild $previous '0.4.13'
+    Test-SmokeLaunch 'installed' '0.4.13' (Join-Path $old "win-unpacked/$product.exe")
+    $marker = Join-Path $profile 'upgrade-smoke.txt'
+    $nonce = [Guid]::NewGuid().ToString('N')
+    [IO.File]::WriteAllText($marker, $nonce)
+}
+Install-SmokeBuild $setup $version
+Test-SmokeLaunch 'installed' $version $unpacked -ReuseProfile:$PreviousBuild
+if ($PreviousBuild) {
+    if ([IO.File]::ReadAllText($marker) -cne $nonce) { throw 'Profile marker lost during upgrade.' }
+    Write-Host "Verified in-place upgrade from 0.4.13 to $version"
+    return
+}
 # Only archive the fresh profile produced by our verified launch, on the same runner volume.
 $archive = Join-Path $appData ('cangxia-confirmed-smoke-' + [Guid]::NewGuid().ToString('N'))
 $entry = Get-Item -LiteralPath $profile
@@ -101,4 +124,4 @@ if ($entry.FullName -ne [IO.Path]::GetFullPath((Join-Path $appData $product)) -o
     throw 'The verified test profile cannot be isolated for the portable launch.'
 }
 Move-Item -LiteralPath $entry.FullName -Destination $archive
-Test-SmokeLaunch 'portable'
+Test-SmokeLaunch 'portable' $version $unpacked

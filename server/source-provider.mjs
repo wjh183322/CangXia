@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { chromium } from 'playwright-core';
 import { abortable, apiRequest, fetchInPage } from '../electron/browser-api.mjs';
-import { parsePlatformJSON } from '../electron/model.mjs';
+import { parsePlatformJSON } from '../shared/work-model.mjs';
 import { validAccountIdentity } from '../electron/account-identity.mjs';
 import { readVerificationPanel } from '../electron/verification-panel.mjs';
 import { readQrPage } from '../electron/qr-page.mjs';
 import { inspectLoginPanel, loginQrRegion } from './source-login-dom.mjs';
-import { SourceError } from './source-error.mjs';
+import { SourceError, retryAfterSeconds } from './source-error.mjs';
 import { inspectSourceResponse } from './source-parser.mjs';
 
 const origin = 'https://www.douyin.com',
@@ -181,21 +181,48 @@ function inspectLoginState(readPage) {
   return {phase,kind};
 }
 const stateScript = new Function(`return (${inspectLoginState})(${readQrPage})`);
+const launchBrowser = () => chromium.launch({ headless: true, chromiumSandbox: process.platform === 'linux' });
+const isolatedContext = (browser,saved) => browser.newContext({
+  viewport: { width: 1000, height: 760 },
+  storageState: saved || undefined,
+  serviceWorkers: 'block',
+  acceptDownloads: false
+});
+
 async function launchContext(saved) {
-  const browser = await chromium.launch({ headless: true, chromiumSandbox: process.platform === 'linux' });
+  const browser = await launchBrowser();
   try {
-    const context = await browser.newContext({
-      viewport: { width: 1000, height: 760 },
-      storageState: saved || undefined,
-      serviceWorkers: 'block',
-      acceptDownloads: false
-    });
+    const context = await isolatedContext(browser,saved);
     context.on('close', () => void browser.close().catch(() => {}));
     return context;
   } catch (error) {
     await browser.close();
     throw error;
   }
+}
+
+// Used only by the serial download-refresh queue. Never retain a context,
+// page or saved profile. Keep the process only for an already waiting request.
+export function createDownloadBrowser(launch = launchBrowser) {
+  let current;
+  async function release(keep = false) {
+    if (!current) return;
+    const {browser,uses} = current;
+    if (keep && uses < 16 && browser.isConnected() && browser.contexts().length === 0) return;
+    current = null;
+    await browser.close().catch(()=>{});
+  }
+  async function open(saved,scope,signal) {
+    signal.throwIfAborted();
+    if (current && (current.scope !== scope || !current.browser.isConnected() ||
+        current.browser.contexts().length > 0)) await release();
+    signal.throwIfAborted();
+    if (!current) current = {browser:await launch(),scope,uses:0};
+    signal.throwIfAborted();
+    current.uses++;
+    return isolatedContext(current.browser,saved);
+  }
+  return {open,release};
 }
 
 export async function openOfficialProvider(
@@ -583,7 +610,7 @@ export async function openOfficialProvider(
       stop.addEventListener('abort', cancel, { once: true });
       try {
         const result = await abortable(
-          fixed(() => page.evaluate(fetchInPage, { ...request, key: requestKey })),
+          fixed(() => page.evaluate(fetchInPage, { ...request, key: requestKey, preserveRetryAfter:true })),
           stop
         );
         if (result.error) {
@@ -598,6 +625,10 @@ export async function openOfficialProvider(
           };
           throw new SourceError(result.error === 'timeout' ? 'SOURCE_TIMEOUT' : 'SOURCE_READ_FAILED',
             stage + '时，' + (reasons[result.error] ?? '浏览器未能完成请求。'));
+        }
+        if (result.status===429) {
+          result.retryAfter=retryAfterSeconds(result.rateHeader);
+          delete result.rateHeader;
         }
         return result;
       } catch (error) {
@@ -622,12 +653,12 @@ export async function openOfficialProvider(
           .then(response => ({ response }), error => ({ error }));
         const doc = await abortable(page.goto(view.url, { waitUntil: 'commit', timeout: 16000 }), deadline);
         if (!doc || doc.url() !== view.url) throw sourceFailure();
-        if (doc.status() !== 200) return { status: doc.status(), text: '', retryAfter: Number(doc.headers()['retry-after']) || undefined };
+        if (doc.status() !== 200) return { status: doc.status(), text: '', retryAfter: retryAfterSeconds(doc.headers()['retry-after']) };
         const { response, error } = await abortable(reply, deadline);
         if (error) throw error;
         if (page.url() !== view.url || response.request().redirectedFrom()) throw sourceFailure();
         const status = response.status(), headers = response.headers();
-        const retryAfter = Number(headers['retry-after']) || undefined;
+        const retryAfter = retryAfterSeconds(headers['retry-after']);
         if (status !== 200) return { status, text: '', retryAfter };
         if (!/^application\/json\b/i.test(headers['content-type'] || '') ||
             Number(headers['content-length']) > 8 * 1024 * 1024)

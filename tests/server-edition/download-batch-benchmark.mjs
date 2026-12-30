@@ -51,7 +51,7 @@ if(process.env.CX_BATCH_CHILD){
   let child,client,port,heartbeat,monitoring,renewFailure;
   const renewals=[];
   async function launch(){
-    child=fork(fileURLToPath(import.meta.url),[String(count)],{env:{...process.env,CX_BATCH_CHILD:area},stdio:['ignore','inherit','inherit','ipc']});
+    child=fork(fileURLToPath(import.meta.url),[String(count)],{windowsHide:true,env:{...process.env,CX_BATCH_CHILD:area},stdio:['ignore','inherit','inherit','ipc']});
     const [ready]=await once(child,'message');port=ready.port;
   }
   async function stop(){if(child){const ended=once(child,'exit');child.kill('SIGKILL');await ended;child=null;}}

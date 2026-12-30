@@ -3,7 +3,8 @@ import { constants } from 'node:fs';
 import path from 'node:path';
 import { once } from 'node:events';
 import { addAbortListener } from 'node:events';
-import { contentHash } from '../shared/backup-protocol.mjs';
+import { contentHash } from '../shared/content-hash.mjs';
+import { abortable } from '../electron/browser-api.mjs';
 import { recordedWork } from './download-store.mjs';
 import { candidateDigest, verifyFormat, wantedResources } from './downloads.mjs';
 import {
@@ -132,35 +133,59 @@ export function mediaList(db, id) {
   const index = (item) => (/^image-\d+$/.test(item.key) ? Number(item.key.slice(6)) : Infinity);
   return [...describe(db, work).values()].map(({retainedRow, ...item}) => item).sort((a, b) => index(a) - index(b));
 }
+// The work revision includes download state. A pause alone must not
+// invalidate an independent media lookup, but a replacement of the same
+// ID (even with identical content) always ends it.
+function mediaObservation(db,id) {
+  const row=db.prepare(`SELECT v.revision, c.revision AS catalogue, a.profile_id
+    FROM download_work_versions v CROSS JOIN catalogue_version c CROSS JOIN source_account a
+    WHERE v.work_id=? AND a.singleton=1`).get(id);
+  if (!row?.profile_id) throw stale();
+  return {revision:row.revision,profile:row.profile_id,catalogue:row.catalogue};
+}
+function sameObservation(before,after,watch) {
+  if (after.profile!==before.profile || !Number.isSafeInteger(after.revision) ||
+      !Number.isSafeInteger(before.revision) || after.revision<before.revision) return false;
+  // Beyond the observer bound, require a completely stable catalogue.
+  return watch ? watch.matches(after.revision-before.revision) :
+    before.revision===after.revision && before.catalogue===after.catalogue;
+}
+
 export async function refreshAudio({ downloads, session, id }) {
   if (typeof id !== 'string' || !/^\d{1,40}$/.test(id)) throw unavailable();
-  const snapshot = session.read((db) => recordedWork(db, id));
-  if (snapshot?.type !== 'images') throw unavailable();
-  const auth = downloads.sourceAuthorization(),
-    observed = await downloads.readMediaDetail(id, auth, session.signal);
-  if (observed?.id !== id || !observed.music || observed.statusOnly) throw unavailable();
-  return session.write((db) => {
-    if (
-      contentHash(snapshot) !== contentHash(recordedWork(db, id)) ||
-      contentHash(auth) !== contentHash(downloads.sourceAuthorization())
-    )
-      throw stale();
-    const music = mergeMusic(snapshot.music, observed.music, new Set(observed.observedFields));
-    const previous = snapshot.audioSourceHints;
-    const sources = new Map((previous?.sources || []).map((s) => [s.kind, s]));
-    mergeAudioCandidates(sources, previous?.music, music, observed.music, observed.audioSourceHints?.sources);
-    db.prepare("UPDATE works SET body=json_set(body,'$.music',json(?)) WHERE id=?").run(
-      JSON.stringify(music),
-      id
-    );
-    if (sources.size) {
-      db.prepare('INSERT OR REPLACE INTO source_audio_hints VALUES(?,?)').run(
-        id,
-        JSON.stringify({ workId: id, music, sources: [...sources.values()], observedAt: observed.checkedAt })
-      );
-    } else db.prepare('DELETE FROM source_audio_hints WHERE work_id=?').run(id);
-    return { updated: true };
+  const {snapshot, auth, observation} = session.read(db => {
+    const snapshot = recordedWork(db,id);
+    if (snapshot?.type !== 'images') throw unavailable();
+    return {snapshot,auth:downloads.sourceAuthorization(),observation:mediaObservation(db,id)};
   });
+  const watch=downloads.store.observeMediaQueue(id);
+  try {
+    const observed = await abortable(downloads.readMediaDetail(id, auth, session.signal), session.signal);
+    if (observed?.id !== id || !observed.music || observed.statusOnly) throw unavailable();
+    return session.write((db) => {
+      if (
+        !sameObservation(observation,mediaObservation(db,id),watch) ||
+        contentHash(snapshot) !== contentHash(recordedWork(db, id)) ||
+        contentHash(auth) !== contentHash(downloads.sourceAuthorization())
+      )
+        throw stale();
+      const music = mergeMusic(snapshot.music, observed.music, new Set(observed.observedFields));
+      const previous = snapshot.audioSourceHints;
+      const sources = new Map((previous?.sources || []).map((s) => [s.kind, s]));
+      mergeAudioCandidates(sources, previous?.music, music, observed.music, observed.audioSourceHints?.sources);
+      db.prepare("UPDATE works SET body=json_set(body,'$.music',json(?)) WHERE id=?").run(
+        JSON.stringify(music),
+        id
+      );
+      if (sources.size) {
+        db.prepare('INSERT OR REPLACE INTO source_audio_hints VALUES(?,?)').run(
+          id,
+          JSON.stringify({ workId: id, music, sources: [...sources.values()], observedAt: observed.checkedAt })
+        );
+      } else db.prepare('DELETE FROM source_audio_hints WHERE work_id=?').run(id);
+      return { updated: true };
+    });
+  } finally { watch?.release(); }
 }
 export function displayCover(media) {
   const saved = media.filter(row => row.saved);
@@ -348,9 +373,10 @@ function responseSpan(result, range) {
 }
 // Only a strong entity tag or a whole-representation digest can bind bytes
 // from two requests. A platform media ID can cover multiple encodings.
+const strongTag = /^"[\x21\x23-\x7e\x80-\xff]+"$/;
 function representationValidator(headers) {
   const etag = headers.get('etag');
-  if (/^"[\x21\x23-\x7e\x80-\xff]+"$/.test(etag || '')) return etag;
+  if (strongTag.test(etag || '')) return etag;
   const digest = headers.get('repr-digest');
   if (/^(?:sha-256=:[A-Za-z0-9+/]{43}=:|sha-512=:[A-Za-z0-9+/]{86}==:)$/.test(digest || '')) return digest;
   return null;
@@ -615,7 +641,7 @@ async function anonymousBody(result, item, span, fetchRange) {
     }
   }
 }
-async function sourceMime({ result, item, range, head, fetchRange, proofs }) {
+async function sourceMime({ result, item, range, head, fetchRange, proofs, stamp }) {
   const declared = (result.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
   if (declared && declared !== 'application/octet-stream' && !mimeTypes[item.kind].test(declared))
     return null;
@@ -624,7 +650,7 @@ async function sourceMime({ result, item, range, head, fetchRange, proofs }) {
   const validator = representationValidator(result.headers);
   const key =
     validator &&
-    JSON.stringify([item.resourceId, item.version, result.url, span.total, validator, result.headers.get('repr-digest')]);
+    JSON.stringify([stamp, result.url, span.total, validator, result.headers.get('repr-digest')]);
   if (key && proofs.has(key) && (head || span.start > 0 || span.end < prefixLimit - 1))
     return proofs.get(key);
   let mime;
@@ -660,6 +686,45 @@ async function sourceMime({ result, item, range, head, fetchRange, proofs }) {
   }
   return mime;
 }
+// Range requests may discover the same expired URL together. Share only the
+// metadata lookup for the same lease and resource; each stream still fetches
+// and validates its own bytes. Never retain a completed result.
+const refreshes = new WeakMap();
+async function refreshMediaSource(downloads,lease,id,binding,stamp,exportRevision,signal) {
+  signal.throwIfAborted();
+  const {store}=downloads;
+  const snapshot=mediaObservation(store.db,id);
+  if(snapshot.profile!==binding.profileId)throw stale();
+  const key=contentHash([stamp,exportRevision ?? null]);
+  let entries=refreshes.get(lease);
+  if(!entries)refreshes.set(lease,entries=new Map());
+  let entry=entries.get(key);
+  if(!entry || entry.store!==store || entry.controller.signal.aborted || !sameObservation(entry.snapshot,snapshot,entry.watch)){
+    const controller=new AbortController();
+    entry={store,controller,users:0,snapshot,watch:store.observeMediaQueue(id)};
+    entries.set(key,entry);
+    entry.task=Promise.resolve().then(()=>{
+      controller.signal.throwIfAborted();
+      return downloads.readMediaDetail(id,binding,controller.signal);
+    }).finally(()=>{
+      entry.finished=true;
+      if(entries.get(key)===entry)entries.delete(key);
+    });
+  }
+  entry.users++;
+  try {
+    const detail=await abortable(entry.task,signal);
+    if(!sameObservation(entry.snapshot,mediaObservation(store.db,id),entry.watch))throw stale();
+    return detail;
+  } finally {
+    if(--entry.users===0){
+      entry.watch?.release();
+      if(entries.get(key)===entry)entries.delete(key);
+      if(!entry.finished)entry.controller.abort();
+    }
+  }
+}
+
 export async function serveMedia(req, res, { downloads, session, body }) {
   const { resourceId, version, head = false } = body;
   const match = /^(\d{1,40}):(image-\d+|video|cover|cover-hd|audio|thumbnail|retained-(?:video|image)-[a-f0-9]{64})$/.exec(resourceId);
@@ -698,7 +763,15 @@ export async function serveMedia(req, res, { downloads, session, body }) {
     'X-Content-Type-Options': 'nosniff',
     'Accept-Ranges': 'bytes'
   };
-  let timer, handle, upstream;
+  let timer, handle, upstream, starting;
+  let firstBlock;
+  function finishRangeStart() {
+    if (starting) {
+      starting.active--;
+      firstBlock?.();
+      starting = undefined;
+    }
+  }
   async function send(bytes) {
     if (!res.write(bytes)) await once(res, 'drain', { signal });
   }
@@ -706,6 +779,19 @@ export async function serveMedia(req, res, { downloads, session, body }) {
     const { work, item } = readCurrent();
     let guard;
     if (item.saved) {
+      // Parse early for scheduling, but only report a 416 after the file
+      // and lease checks, as for any other saved representation.
+      let range;
+      try {
+        range = parseRange(req.headers.range, item.size);
+      } catch {
+        range = null;
+      }
+      if (!head && range?.status === 206 && session.rangeStarts) {
+        starting = session.rangeStarts;
+        starting.active++;
+        firstBlock = starting.begin?.(signal);
+      }
       let resource, checkRetained, changeNs;
       try {
         if (item.retainedRow) {
@@ -753,11 +839,29 @@ export async function serveMedia(req, res, { downloads, session, body }) {
           stamp = current;
         }
       };
+      // A list-only hint. Older clients, export, range requests, online and
+      // retained assets always keep the original representation.
+      const edge = req.headers['x-cangxia-card-edge'];
+      if ((edge === '480' || edge === '960') && !req.headers.range && revision === undefined &&
+          !item.retainedRow && item.kind === 'image' && downloads.cardPreviews) {
+        let card;
+        try {
+          card = await downloads.cardPreviews.get({
+            item, edge:Number(edge), handle, head, signal, guard, lease:session.signal
+          });
+        } catch { throw stale(); }
+        if (card) {
+          await guard();
+          res.writeHead(200, {
+            ...common, 'Content-Type':'image/webp', 'Content-Length':card.bytes.length,
+            'X-Cangxia-Card-Edge':edge, ETag:card.etag
+          });
+          res.end(head ? undefined : card.bytes);
+          return;
+        }
+      }
       await guard();
-      let range;
-      try {
-        range = parseRange(req.headers.range, item.size);
-      } catch {
+      if (!range) {
         res.writeHead(416, { ...common, 'Content-Range': 'bytes */' + item.size, 'Content-Length': 0 }).end();
         return;
       }
@@ -784,6 +888,8 @@ export async function serveMedia(req, res, { downloads, session, body }) {
           const { bytesRead } = await handle.read(buf, 0, buf.length, pos);
           if (!bytesRead) throw stale();
           await guard();
+          // A slow client or a long transfer must not delay catalogue reads.
+          if (pos === range.start) finishRangeStart();
           await send(buf.subarray(0, bytesRead));
           pos += bytesRead;
         }
@@ -796,13 +902,15 @@ export async function serveMedia(req, res, { downloads, session, body }) {
         res.writeHead(204, common).end();
         return;
       }
-      guard = () => {
+      guard = status => {
         readCurrent();
         const auth = downloads.sourceAuthorization();
         if (
           binding.uid !== auth.uid ||
           binding.sessionKey !== auth.sessionKey ||
-          binding.authEpoch !== auth.authEpoch
+          binding.authEpoch !== auth.authEpoch ||
+          // A 429 is handled by the account gate before any bytes can be delivered.
+          (status !== 429 && binding.profileId !== auth.profileId)
         )
           throw stale();
       };
@@ -828,7 +936,7 @@ export async function serveMedia(req, res, { downloads, session, body }) {
                 item,
                 range,
                 head,
-                proofs: proofCache(store),
+                proofs: proofCache(store), stamp,
                 fetchRange: (range) =>
                   downloads.fetchSourceMedia(url, { signal, headers: { Range: range } }, guard)
               });
@@ -846,7 +954,8 @@ export async function serveMedia(req, res, { downloads, session, body }) {
       }
       upstream = await fetchCandidates(target);
       if (!upstream && [403, 404, 410].includes(lastStatus)) {
-        const refreshed = await downloads.readMediaDetail(workId, binding, signal);
+        guard();
+        const refreshed = await refreshMediaSource(downloads,session.signal,workId,binding,stamp,revision,signal);
         guard();
         const candidate = refreshed?.id === workId && sources(refreshed).find((t) => t.key === key);
         if (!candidate || sourceVersion(candidate) !== version) throw stale();
@@ -863,8 +972,13 @@ export async function serveMedia(req, res, { downloads, session, body }) {
         return;
       }
       const headers = { ...common, 'Content-Type': upstream.mime };
-      for (const h of ['content-length', 'content-range', 'etag'])
+      for (const h of ['content-length', 'content-range'])
         if (upstream.headers.has(h)) headers[h] = upstream.headers.get(h);
+      // The desktop revalidates cached source bytes by ETag and size. A CDN
+      // may reuse a tag across logins. Only scope an existing strong tag.
+      const tag = upstream.headers.get('etag');
+      if (strongTag.test(tag || ''))
+        headers.etag = '"source-' + contentHash([stamp, tag]) + '"';
       if (upstream.status === 206) {
         const part = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(headers['content-range']);
         if (!range || !part) throw stale();
@@ -889,6 +1003,7 @@ export async function serveMedia(req, res, { downloads, session, body }) {
     }
     res.end();
   } finally {
+    finishRangeStart();
     clearInterval(timer);
     res.off('close', close);
     cancel[Symbol.dispose]();

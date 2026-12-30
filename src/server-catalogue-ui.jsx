@@ -1,5 +1,30 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChoiceList, TagChoices } from './library-ui.jsx';
+import { serverSourceState } from '../shared/source-state.mjs';
+
+export const serverSourceLabels = {
+  all:'不限', available:'正常', unavailable:'已失效', unknown:'暂无法确认', unchecked:'未核验'
+};
+
+export function ServerSourceStatus({ work }) {
+  const {sourceStatus: verdict, sourceAttempt: attempt, lastRead} = work;
+  const state = serverSourceState(work);
+  const time = value => value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString('zh-CN') : '';
+  const verified = ['available','unavailable'].includes(verdict?.state) && verdict.state === state;
+  const recent = attempt?.state === 'unknown' ? attempt : verdict?.state === 'unknown' ? verdict : null;
+  return <div className="source-status-box">
+    <strong>原作品状态：{serverSourceLabels[state]}</strong>
+    {lastRead && <small>最近读取：{lastRead.name || lastRead.sourceId} · {time(lastRead.checkedAt)}</small>}
+    {state === 'available' && !verified && <small>列表中可见，尚未单独核验。</small>}
+    {verified && verdict.reason && <p>{verdict.reason}</p>}
+    {verified && time(verdict.checkedAt) &&
+      <small>{verdict.method === 'manual' ? '手动标记' : '核验时间'}：{time(verdict.checkedAt)}</small>}
+    {recent && <small>最近核验未能确认{time(recent.checkedAt) && ' · ' + time(recent.checkedAt)}
+      {recent.reason && ' · ' + recent.reason}{verified && '（保留此前结论）'}</small>}
+  </div>;
+}
+
+export {ServerGridCover} from './server-grid-cover.jsx';
 
 export function useSearchInput(delayed, scope) {
   const [draft, setDraft] = useState('');
@@ -23,102 +48,59 @@ export function useSearchInput(delayed, scope) {
   }};
 }
 
-export function useCatalogue(api, enabled, options, page, revision, onError, reload) {
-  const selectionKey = JSON.stringify([enabled, options, revision]);
-  const viewKey = JSON.stringify([enabled, options, page, reload]);
-  const searching = !!options.filter?.query;
-  // Let an in-flight text scan finish across background download revisions.
-  // Its response carries the revision of its final, grant-checked page read.
-  const [refresh, setRefresh] = useState(0);
-  const reading = useRef(null);
-  const key = JSON.stringify([viewKey, searching ? refresh : revision]);
-  const [result, setResult] = useState(null),
-    [choice, setChoice] = useState(null);
-  useEffect(() => setChoice(null), [selectionKey]);
-  useEffect(() => {
-    if (!enabled) return;
-    let current = true;
-    const requestId = crypto.randomUUID();
-    reading.current = requestId;
-    api
-      .listWorks({ ...options, page }, requestId)
-      .then((report) => {
-        if (current) { reading.current = null; setResult({ key, viewKey, report }); }
-      })
-      .catch((error) => {
-        if (current) {
-          reading.current = null;
-          setResult({ key, viewKey, revision, report: null, error: error.message });
-          onError(error.message);
-        }
-      });
-    return () => {
-      current = false;
-      reading.current = null;
-      api.cancelCatalogueSearch?.(requestId).catch(() => {});
-    };
-  }, [enabled, key]);
-  const stale = searching && result?.viewKey === viewKey &&
-    (result.report?.revision ?? result.revision) < revision;
-  useEffect(() => {
-    if (enabled && stale && !reading.current) setRefresh(value => value + 1);
-  }, [enabled, stale, revision, result]);
-  const report = !stale && result?.key === key ? result.report : null;
-  const active = !!report && choice?.scope === report.scope;
-  const all = active && choice.all;
-  const ids = active ? choice.ids : new Set();
-  function mark(members, checked) {
-    if (!report) return;
-    const next = new Set(ids);
-    for (const id of members) {
-      if (checked !== all) next.add(id);
-      else next.delete(id);
-    }
-    setChoice({ scope: report.scope, all, ids: next });
-  }
-  return {
-    report,
-    error: enabled && !stale && result?.key === key ? result.error : null,
-    previousPage: result?.viewKey === viewKey ? result.report : null,
-    pending: enabled && (stale || result?.key !== key),
-    has: (id) => active && (all ? !ids.has(id) : ids.has(id)),
-    count: active ? (all ? report.total - ids.size : ids.size) : 0,
-    mark,
-    selectAll() {
-      if (report) setChoice({ scope: report.scope, all: true, ids: new Set() });
-    },
-    clear() {
-      setChoice(null);
-    },
-    selection: active
-      ? { ...options, scope: choice.scope, revision: report.revision, all, ids: [...ids] }
-      : null
-  };
-}
+export {useCatalogue} from './server-catalogue.mjs';
 
 export function CatalogueChoices({ api, source, filter, kind, value, onChange, mode, onMode, onError }) {
   const [query, setQuery] = useState(''),
     [page, setPage] = useState(1),
     [loaded, setLoaded] = useState(null);
-  const pending = useRef(Promise.resolve());
+  const active = useRef(null);
   const key = JSON.stringify([source, filter, kind, query, page]);
+  const view = useMemo(() => ({key, api}), [key, api]);
+  // NAS builds the complete author list before applying the dialog's word
+  // and page. Let it finish once, then ask NAS for the latest verified page.
+  // A work keyword can itself require a long scan. Let the existing
+  // cancellation path handle that case and live download filters.
+  const reusable = kind === 'authors' && !filter?.query &&
+    (filter?.downloaded ?? 'all') === 'all' && filter?.content !== 'partial';
+  const scope = reusable ? JSON.stringify([source, filter, kind]) : key;
+  useEffect(() => () => active.current?.cancel(), [api, scope]);
   useEffect(() => {
     let current = true;
-    // Keep only the latest search after an outstanding NAS read completes.
-    pending.current = pending.current.then(async () => {
+    async function load() {
+      const previous = active.current;
+      if (previous) {
+        // Repeated edits must not keep a stalled request alive indefinitely.
+        previous.timer ??= setTimeout(previous.cancel, 1000);
+        await previous.done;
+      }
       if (!current) return;
+      const id = crypto.randomUUID();
+      const {promise:done, resolve} = Promise.withResolvers();
+      const request = {done, cancel() {
+        if (active.current !== request) return;
+        finish();
+        void api.cancelCatalogueSearch?.(id)?.catch(()=>{});
+      }};
+      function finish() {
+        clearTimeout(request.timer);
+        if (active.current === request) active.current = null;
+        resolve();
+      }
+      active.current = request;
       try {
-        const report = await api.catalogueChoices({ source, filter, kind, query, page });
-        if (current) setLoaded({ key, report });
+        const report = await api.catalogueChoices({ source, filter, kind, query, page }, id);
+        if (current) setLoaded({ view, report });
       } catch (error) {
         if (current) onError(error.message);
+      } finally {
+        finish();
       }
-    });
-    return () => {
-      current = false;
-    };
-  }, [key]);
-  const report = loaded?.key === key ? loaded.report : null,
+    }
+    void load();
+    return () => { current = false; };
+  }, [view]);
+  const report = loaded?.view === view ? loaded.report : null,
     items = report?.items ?? [];
   const search = {
     search: query,

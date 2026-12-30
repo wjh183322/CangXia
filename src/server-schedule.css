@@ -1,0 +1,29 @@
+.modal.schedule-dialog{display:flex;flex-direction:column;overflow:hidden}
+.schedule-dialog .modal-head,.schedule-dialog .modal-footer{flex:none}
+.schedule-dialog fieldset>*{flex-shrink:0}
+.schedule-dialog .schedule-summary .text-button{font-size:12px;color:#58697f}
+.schedule-dialog .schedule-summary .schedule-disable{color:#bc473a}
+.schedule-dialog fieldset>p,.schedule-dialog .schedule-summary p,.schedule-dialog small{font-size:12px;color:#657285}
+.schedule-dialog .schedule-choice span{min-width:0}
+.schedule-dialog .modal-content [role=alert]{font-size:12px;color:#b43b2b}
+.schedule-dialog .schedule-form{margin:0;display:flex;min-height:0;flex-direction:column}
+.schedule-dialog .modal-content{display:flex;flex-direction:column;gap:14px;overflow:auto;min-height:0}
+.schedule-dialog fieldset{display:flex;flex:none;flex-direction:column;gap:14px;border:none;margin:0;padding:0;min-width:0}
+.schedule-dialog .schedule-times{display:grid;grid-template-columns:1fr 2fr;gap:12px}
+.schedule-dialog label{display:flex;flex-direction:column;gap:6px;min-width:0;font-size:13px}
+.schedule-dialog input[type=time],.schedule-dialog select{width:100%;min-width:0;max-width:none;font-size:13px;padding:9px 12px;background:white;color:inherit;border:1px solid var(--line);border-radius:8px}
+.schedule-dialog .schedule-summary{padding:14px;border-radius:10px;background:#f6f8fa;display:grid;gap:7px}
+.schedule-dialog .schedule-summary>div{display:flex;justify-content:space-between;align-items:center}
+.schedule-dialog .schedule-choice{display:flex;gap:8px;flex-direction:row;align-items:flex-start;line-height:1.6;word-break:break-word}
+.schedule-dialog input[type=checkbox]{margin-top:4px;accent-color:var(--accent);flex:none}
+.schedule-dialog .schedule-folders{display:grid;gap:10px;max-height:180px;overflow:auto;padding:12px;border:1px solid var(--line);border-radius:8px}
+.schedule-dialog .schedule-folders small{display:block}
+.schedule-dialog p{margin:0;line-height:1.65;overflow-wrap:anywhere}
+
+.schedule-dialog summary{cursor:pointer;color:#465466}
+.schedule-dialog .schedule-names{margin:8px 0 0;list-style:none;padding:0 12px;max-height:170px;overflow:auto;background:#f6f8fa;border-radius:8px}
+.schedule-dialog .schedule-names li{padding:7px 0;display:flex;gap:12px;justify-content:space-between;overflow-wrap:anywhere}
+.schedule-dialog .schedule-names li+li{border-top:1px solid var(--line)}
+.schedule-dialog .schedule-names small{white-space:nowrap}
+.schedule-dialog .modal-footer .button.primary{background:var(--accent);color:white}
+.schedule-dialog .modal-footer .button.primary:hover:not(:disabled){background:var(--accent-dark)}

@@ -1,0 +1,17 @@
+.modal.schedule-history{width:760px;height:min(760px,90vh)}
+.schedule-history .schedule-tabs{display:flex;flex:none;align-items:center;flex-wrap:wrap;gap:5px;padding:14px 25px;border-bottom:1px solid var(--line)}
+.schedule-tabs button{font-size:12px;color:#657285;padding:8px 11px;border-radius:7px}
+.schedule-tabs [aria-pressed=true]{color:var(--accent-dark);background:var(--soft);font-weight:600}
+.schedule-history .schedule-tabs .text-button{margin-left:auto}
+.schedule-history .modal-content{flex:1;padding:17px 27px;gap:12px}
+.schedule-history .modal-content>label{flex-direction:row;align-items:center;gap:12px}
+.schedule-history .modal-content select{width:300px;max-width:70%}
+.schedule-entries{display:grid;gap:10px;list-style:none;padding:0;margin:0}
+.schedule-entries li{padding:14px 16px;display:grid;gap:6px;border:1px solid var(--line);border-radius:10px;overflow-wrap:anywhere}
+.schedule-entries li>div{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+.schedule-entries b{color:#53687e;font-size:12px;white-space:nowrap}
+.schedule-history p{font-size:12px;color:#657285}
+.schedule-entries nav{display:flex;gap:16px;flex-wrap:wrap}
+.schedule-entries .text-button{color:var(--accent-dark);font-size:12px;justify-self:start;white-space:normal}
+.schedule-history .modal-footer{align-items:center}
+.schedule-history .modal-footer button:first-child{margin-right:auto}

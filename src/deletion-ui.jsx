@@ -1,3 +1,4 @@
+import {removalPage} from './workspace-removals.mjs';
 import React,{useEffect,useRef,useState} from 'react';
 const choices={restore:'保留并上传 NAS','remove-local':'删除本机对应内容',later:'稍后处理'};
 export function ScopedDeleteDialog({Modal,api,request,storage,onClose,onStarted}){
@@ -51,10 +52,23 @@ const removalStates={preview:'等待确认',running:'正在处理',paused:'已�
 const sourceName=source=>source==='total'?'总收藏':source?.startsWith('folder:')?'收藏夹 '+source.slice(7):source?.startsWith('author:')?'作者 '+source.slice(7):'NAS 媒体库';
 export function ServerRemovalDialog({Modal,api,initial,onClose,onConfirm,onVerify}){
   const [plan,setPlan]=useState(initial),[busy,setBusy]=useState(false),[error,setError]=useState('');
-  async function action(fn){setBusy(true);setError('');try{await fn();}catch(e){setError(e.message);}finally{setBusy(false);}}
+  const active=useRef(false),submitted=useRef(false);
+  async function action(fn){
+    if(active.current)return;
+    active.current=true;setBusy(true);setError('');
+    try{await fn();}catch(e){setError(e.message);}finally{active.current=false;setBusy(false);}
+  }
   const readOnly=initial.state!=='preview';
-  async function confirm(){await api[plan.scope.startsWith('restore-')?'restoreRemoval':'confirmRemoval']({token:plan.token});await onConfirm();}
-  const dismiss=(after=onClose)=>action(async()=>{if(!readOnly)await api.controlRemoval({token:plan.token,action:'discard'});after();});
+  async function confirm(){
+    if(readOnly||submitted.current||plan.reason)return;
+    await api[initial.scope.startsWith('restore-')?'restoreRemoval':'confirmRemoval']({token:initial.token});
+    submitted.current=true;
+    await onConfirm();
+  }
+  const dismiss=(after=onClose)=>action(async()=>{
+    if(!readOnly&&!submitted.current)await api.controlRemoval({token:initial.token,action:'discard'});
+    after();
+  });
   return <Modal title={removalNames[plan.scope]} onClose={()=>dismiss()} dismissible={!busy}>
     <div className="modal-content"><h3>{plan.count} 个作品</h3>
       {plan.scope==='membership'&&<p>从{sourceName(plan.source)}移除 {plan.relations} 条归属。下次读取该来源且平台返回作品时，归属会自动恢复。其他来源和 {plan.files} 个已登记文件保留。</p>}
@@ -64,25 +78,46 @@ export function ServerRemovalDialog({Modal,api,initial,onClose,onConfirm,onVerif
       {plan.scope==='restore-records'&&<p>恢复作品在原来源和 NAS 媒体库中的显示，保留已登记的标签、文件和次序。</p>}
       {plan.manualReconcile&&<p>旧回执未记录持久卷标识。若无法重新绑定，请在绿联回收站逐项执行「还原」，然后核对下列对应文件。藏匣核对原位置的文件身份和 SHA-256 后更新登记。</p>}
       {plan.items.map((i,n)=><p key={n}>{i.title} · {i.workId}{i.path&&<><br/>{i.path} · {i.size} 字节<br/>原路径：{i.original||'待核对'}<br/>回收位置：{i.recycled||'待核对'}<br/>SHA-256：{i.sha256}{readOnly&&<><br/>处理结果：{({ready:'待处理',done:'已完成',cancelled:'已取消',restored:'已还原'})[i.state]}</>}{plan.manualReconcile&&(i.state==='ready'||(plan.scope==='files'&&i.state==='done'))&&<button className="button secondary" disabled={busy} onClick={()=>action(async()=>{await api.controlRemoval({token:plan.token,action:'manual',ordinal:i.ordinal,restored:true});onClose();})}>此文件已手动还原，核对并登记</button>}</>}</p>)}
-      <div><button className="text-button" disabled={busy||!plan.offset} onClick={()=>action(async()=>setPlan(await api.removalStatus({token:plan.token,offset:plan.offset-20})))}>上一页</button>
-      <button className="text-button" disabled={busy||plan.offset+20>=plan.total} onClick={()=>action(async()=>setPlan(await api.removalStatus({token:plan.token,offset:plan.offset+20})))}>下一页</button></div>
-      {plan.reason&&<p role="alert">{plan.reason}</p>}{plan.scope==='files'&&plan.reason&&<button className="text-button" onClick={()=>dismiss(onVerify)}>查看回收站验证</button>}{error&&<p role="alert">{error}</p>}
+      <div><button className="text-button" disabled={busy||!plan.offset} onClick={()=>action(async()=>setPlan(await removalPage(api,initial,plan.offset-20)))}>上一页</button>
+      <button className="text-button" disabled={busy||plan.offset+20>=plan.total} onClick={()=>action(async()=>setPlan(await removalPage(api,initial,plan.offset+20)))}>下一页</button></div>
+      {plan.reason&&<p role="alert">{plan.reason}</p>}{plan.scope==='files'&&plan.reason&&<button className="text-button" disabled={busy} onClick={()=>dismiss(onVerify)}>查看回收站验证</button>}{error&&<p role="alert">{error}</p>}
     </div><footer className="modal-footer"><button className="button secondary" onClick={()=>dismiss()} disabled={busy}>{readOnly?'返回记录':'取消'}</button>{!readOnly&&<button className="button danger solid" disabled={busy||!!plan.reason} onClick={()=>action(confirm)}>确认{removalNames[plan.scope]}</button>}</footer>
   </Modal>;
 }
-export function ServerRemovalHistory({Modal,api,onClose,onPlan}){
-  const [rows,setRows]=useState([]),[offset,setOffset]=useState(0),[error,setError]=useState(''),[refresh,setRefresh]=useState(0),[busy,setBusy]=useState(false);
-  useEffect(()=>{let live=true,timer;async function load(){try{const r=await api.removalHistory({offset});if(live){setRows(r);if(r.some(b=>b.state==='running'||b.state==='restoring'||b.state==='checking'))timer=setTimeout(load,800);}}catch(e){if(live)setError(e.message);}}void load();return()=>{live=false;clearTimeout(timer);};},[api,offset,refresh]);
-  async function action(fn){setBusy(true);try{setError('');await fn();setRefresh(n=>n+1);}catch(e){setError(e.message);}finally{setBusy(false);}}
+export function ServerRemovalHistory({Modal,api,onClose,onReceipt,onRestore}){
+  const [page,setPage]=useState(null),[offset,setOffset]=useState(0),[error,setError]=useState(''),[refresh,setRefresh]=useState(0),[busy,setBusy]=useState(false);
+  const rows=page?.offset===offset?page.rows:[];
+  const active=useRef(false);
+  useEffect(()=>{
+    let live=true,timer;
+    async function load(){
+      try{
+        const rows=await api.removalHistory({offset});
+        if(!live)return;
+        setPage({offset,rows});
+        if(rows.some(b=>['running','restoring','checking'].includes(b.state)))timer=setTimeout(load,800);
+      }catch(e){if(live)setError(e.message);}
+    }
+    setError('');
+    void load();
+    return ()=>{live=false;clearTimeout(timer);};
+  },[api,offset,refresh]);
+  async function action(fn){
+    if(active.current)return;
+    active.current=true;setBusy(true);
+    try{setError('');await fn();setRefresh(n=>n+1);}
+    catch(e){setError(e.message);}
+    finally{active.current=false;setBusy(false);}
+  }
   return <Modal title="删除与恢复记录" onClose={onClose}><div className="modal-content">
-    {!rows.length&&<p>此页没有已确认的删除操作。</p>}{rows.map(b=><article key={b.token}><h3>{removalNames[b.scope]} · {removalStates[b.state]}</h3>
+    {!rows.length&&!error&&<p>{page?.offset===offset?'此页没有已确认的删除操作。':'正在读取记录…'}</p>}{rows.map(b=><article key={b.token}><h3>{removalNames[b.scope]} · {removalStates[b.state]}</h3>
     <p>{new Date(b.created).toLocaleString()} · {b.count} 个作品 · 已处理 {b.done}/{b.total} 项{b.cancelled>0&&' · 已取消 '+b.cancelled+' 项'}</p>
-    {['files','restore-files'].includes(b.scope)&&<button className="text-button" disabled={busy} onClick={()=>action(async()=>onPlan(await api.removalStatus({token:b.token})))}>查看文件路径及摘要</button>}
+    {['files','restore-files'].includes(b.scope)&&<button className="text-button" disabled={busy} onClick={()=>action(()=>onReceipt(b))}>查看文件路径及摘要</button>}
     {b.scope==='membership'&&<p>{sourceName(b.source)}。重新读取此来源可恢复平台仍返回的作品。</p>}
     {b.reason&&<p role="alert">{b.reason}</p>}{b.rebindRequired&&<button className="button secondary" disabled={busy} onClick={()=>action(()=>api.controlRemoval({token:b.token,action:'rebind'}))}>确认重新绑定已验证的同一卷和目录</button>}
-    {['done','paused','cancelled'].includes(b.state)&&b.restorable>0&&['files','records'].includes(b.scope)&&<button className="button secondary" disabled={busy} onClick={()=>action(async()=>onPlan(await api.previewRestore({token:b.token})))}>预览恢复</button>}
+    {['done','paused','cancelled'].includes(b.state)&&b.restorable>0&&['files','records'].includes(b.scope)&&<button className="button secondary" disabled={busy} onClick={()=>action(()=>onRestore(b))}>预览恢复</button>}
     {['paused','running'].includes(b.state)&&<button className="button secondary" disabled={busy} onClick={()=>action(()=>api.controlRemoval({token:b.token,action:b.state==='paused'?'resume':'pause'}))}>{b.state==='paused'?(b.cancelling?'重新核对在途文件':'重试剩余项目'):'暂停后续项目'}</button>}{b.state==='paused'&&!b.cancelling&&<button className="button secondary" disabled={busy} onClick={()=>action(()=>api.controlRemoval({token:b.token,action:'cancel'}))}>取消剩余项目并核对在途文件</button>}</article>)}
-    {error&&<p role="alert">{error}</p>}<button className="text-button" disabled={!offset} onClick={()=>setOffset(v=>v-20)}>上一页</button><button className="text-button" disabled={rows.length<20} onClick={()=>setOffset(v=>v+20)}>下一页</button>
+    {error&&<p role="alert">{error}</p>}<button className="text-button" disabled={busy||!offset} onClick={()=>setOffset(v=>v-20)}>上一页</button><button className="text-button" disabled={busy||rows.length<20} onClick={()=>setOffset(v=>v+20)}>下一页</button>
     </div></Modal>;
 }
 export function TrashVerification({Modal,api,onClose}){

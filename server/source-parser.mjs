@@ -3,7 +3,7 @@ import { visit } from 'jsonc-parser';
 import { pageResult } from '../electron/api-pagination.mjs';
 import { goneMessage, filteredSourceState, detailSourceState } from '../shared/source-state.mjs';
 import { normalizeCreator, mergeCreator, sameCreator } from '../shared/creators.mjs';
-import { parsePlatformJSON, parseWork } from '../electron/model.mjs';
+import { parsePlatformJSON, parseWork } from '../shared/work-model.mjs';
 import { audioSources } from '../electron/work-audio.mjs';
 import { SourceError } from './source-error.mjs';
 import { mergeAudioCandidates, mergeObservedWork } from './source-work-merge.mjs';
@@ -88,6 +88,11 @@ function validateJson(text, checkIntegers = true) {
   );
 }
 
+const neutralMessage = /^(?:ok|success|成功|请求成功)$/i;
+function responseMessages(data) {
+  return [data?.status_msg, data?.message, data?.data?.status_msg, data?.data?.message];
+}
+
 export function inspectSourceResponse({ status, text, retryAfter }, countRows = false) {
   let data;
   let parsed = false;
@@ -101,7 +106,7 @@ export function inspectSourceResponse({ status, text, retryAfter }, countRows = 
     // malformed JSON can conceal an arbitrary section of the requested list.
   }
   const body = isRecord(data?.data) ? data.data : data;
-  const message = String(data?.status_msg || data?.message || body?.status_msg || body?.message || '');
+  const messages = responseMessages(data).filter(isText);
   const lists = [...new Set([data?.aweme_list, body?.aweme_list])].filter((items) => items !== undefined);
   const plainError = status !== 200 && isText(text) && !/^\s*[[{]/.test(text);
   const rows =
@@ -113,7 +118,7 @@ export function inspectSourceResponse({ status, text, retryAfter }, countRows = 
   if (status === 429) return { rows, code: 'SOURCE_RATE_LIMITED', retryAfter: retryAfter || 60 };
   if (status === 401 || status === 403) return { rows, code: 'SOURCE_AUTH', sourceOutcome: 'http-rejected' };
   if (status !== 200) return { rows };
-  if (/访问太频繁|访问过于频繁|操作频繁|请求过于频繁|too many requests/i.test(message)) {
+  if (messages.some(message => /访问太频繁|访问过于频繁|操作频繁|请求过于频繁|too many requests/i.test(message))) {
     return { rows, code: 'SOURCE_RATE_LIMITED', retryAfter: 60 };
   }
   if (!parsed) {
@@ -124,7 +129,7 @@ export function inspectSourceResponse({ status, text, retryAfter }, countRows = 
     };
   }
   const rejected = [data?.status_code, body?.status_code].find((code) => code != null && Number(code) !== 0);
-  if (rejected !== undefined && !goneMessage(message)) {
+  if (rejected !== undefined && !goneMessage(messages.find(s => s.trim() && !neutralMessage.test(s.trim())))) {
     const sourceCode = Number(rejected);
     return {
       rows,
@@ -336,6 +341,26 @@ function mediaQuality(raw, work) {
   };
 }
 
+// Only an unambiguous message about this work can stand in for a missing
+// detail. An example, alternative explanation or challenge is not evidence.
+function explicitRemoval(messages) {
+  let reason;
+  for (const message of messages) {
+    const match = /^(?:很?抱歉[，,]?\s*)?(?:该|此|本|[您你](?:访问|查看|打开)的)?(?:作品|视频)(已被?删除|不存在|已下架)[。.!！]?$/.exec(message);
+    if (!match) return;
+    const next = match[1].replace('被', '');
+    if (reason && reason !== next) return;
+    reason = next;
+  }
+  if (reason) return { state: 'unavailable', reason: '平台明确提示作品' + reason };
+}
+
+function conflictingDeletion(raw) {
+  const a = raw.is_delete, b = raw.status?.is_delete;
+  if (a == null || b == null) return false;
+  return (a === 1 || a === true) !== (b === 1 || b === true);
+}
+
 export function parseSourceDetail({ workId, status, text, retryAfter, observedAt }) {
   const access = inspectSourceResponse({ status, text, retryAfter });
   if (access.code) throw new SourceError(access.code, 'The queued work detail is temporarily unavailable.');
@@ -343,38 +368,52 @@ export function parseSourceDetail({ workId, status, text, retryAfter, observedAt
     throw invalid('作品详情不可用');
   validateJson(text);
   const data = parsePlatformJSON(text);
-  const first = data?.aweme_detail,
-    nested = data?.data?.aweme_detail;
-  if (first && nested) throw invalid('作品详情未提供唯一作品');
-  const statusRecord = (verdict) => ({ ...verdict, method: 'platform', checkedAt: observedAt });
-  if (!first && !nested) {
-    const filters = [data?.filter_detail, data?.data?.filter_detail].filter(Boolean);
-    if (filters.length > 1 || filters.some((f) => f.aweme_id !== workId))
-      throw invalid('过滤结果与目标作品不一致');
-    const ids = [data?.aweme_id, data?.awemeId, data?.data?.aweme_id, data?.data?.awemeId].filter(
-      (v) => v != null
-    );
-    if (ids.some((v) => String(v) !== workId)) throw invalid('业务响应与目标作品不一致');
-    const messages = [data?.status_msg, data?.message, data?.data?.status_msg, data?.data?.message]
-      .filter((v) => typeof v === 'string')
-      .join(' ');
-    const explicitGone =
-      !filters.length &&
-      goneMessage(messages) &&
-      !/失败|异常|错误|重试|频繁|timeout|error|retry/i.test(messages);
-    const reason = explicitGone
-      ? '平台明确提示' +
-        (/已下架/.test(messages) ? '作品已下架' : /不存在/.test(messages) ? '作品不存在' : '作品已删除')
-      : null;
-    const verdict =
-      filteredSourceState(data, workId) ??
-      (reason ? { state: 'unavailable', reason } : detailSourceState(null, workId));
-    return { id: workId, statusOnly: true, sourceStatus: statusRecord(verdict), remoteState: verdict.state };
+  if (!isRecord(data) || (data.data != null && !isRecord(data.data)) || !isCursor(workId) || !/[1-9]/.test(workId))
+    throw invalid('作品详情响应结构或目标无效');
+  const envelopes = data.data ? [data, data.data] : [data];
+  const details = envelopes.map(row => row.aweme_detail).filter(v => v != null);
+  const filters = envelopes.map(row => row.filter_detail).filter(v => v != null);
+  if (details.length > 1 || filters.length > 1 || details.some(v => !isRecord(v)) ||
+      filters.some(f => !isRecord(f) || f.aweme_id !== workId))
+    throw invalid('作品详情或过滤结果不唯一或无效');
+  for (const row of [...envelopes, ...details, ...filters]) {
+    for (const id of [row.aweme_id, row.awemeId]) {
+      if (id != null && integerText(id) !== workId) throw invalid('响应中的作品标识不一致');
+    }
   }
-  const raw = first || nested;
+  const raw = details[0], filter = filters[0];
+  const statusRecord = verdict => ({ ...verdict, method: 'platform', checkedAt: observedAt });
+  const statusOnly = verdict => {
+    const sourceStatus = statusRecord(verdict ?? detailSourceState(null, workId));
+    return { id: workId, statusOnly: true, sourceStatus, remoteState: sourceStatus.state };
+  };
+  const texts = responseMessages(data).filter(v => v != null);
+  if (texts.some(v => !isText(v))) return statusOnly();
+  const messages = texts.map(s => s.trim()).filter(s => s && !neutralMessage.test(s));
+  const codes = envelopes.filter(row => Object.hasOwn(row,'status_code')).map(row => integerText(row.status_code));
+  if (codes.some(code => !isCursor(code) || code !== codes[0])) return statusOnly();
+  if (!raw && !filter) return statusOnly(explicitRemoval(messages));
+  if (filter) {
+    const hints = [filter.notice, filter.detail_msg, filter.filter_reason].filter(v => v !== undefined);
+    if (hints.some(v => !isText(v))) return statusOnly();
+    if (raw && /登录|验证|访问受限|频繁|稍后|重试|异常|错误|失败|login|captcha|challenge|rate.?limit|timeout|network|error|retry/i.test(hints.join(' ')))
+      return statusOnly();
+  }
+  if (raw && conflictingDeletion(raw)) return statusOnly();
+  if (messages.length || codes.some(code => code !== '0')) {
+    // Agreeing removal signals remain valid. A playable detail with a
+    // rejection or an access warning must not revive a previously lost work.
+    if (raw && detailSourceState(raw, workId).state === 'unavailable')
+      return statusOnly(explicitRemoval(messages));
+    return statusOnly();
+  }
+  if (!raw) return statusOnly(filteredSourceState(data, workId));
   const { work, hints } = observe(raw, observedAt, { fullDetail: true });
   if (work.id !== workId) throw invalid('返回的作品详情与目标不一致');
-  const verdict = detailSourceState(raw, workId, work);
+  // On notes play_addr can be the soundtrack alone. It is still useful for
+  // audio recovery, but cannot prove the main images are accessible.
+  const note = raw.aweme_type === 68 || raw.aweme_type === '68' || imageRowsOf(raw)?.length;
+  const verdict = detailSourceState(raw, workId, note ? { images: work.images } : work);
   return {
     ...work,
     sourceStatus: statusRecord(verdict),
@@ -463,7 +502,7 @@ function verifiedCoCreators(rows) {
 }
 
 function observe(raw, observedAt, { fullDetail = false } = {}) {
-  if (!isRecord(raw)) throw invalid('来源页包含无效作品');
+  if (!isRecord(raw) || conflictingDeletion(raw)) throw invalid('来源页包含无效作品');
   const id = integerText(raw.aweme_id ?? raw.awemeId);
   if (!isCursor(id) || !/[1-9]/.test(id) || (raw.awemeId != null && integerText(raw.awemeId) !== id)) {
     throw invalid('来源页包含无效作品标识');

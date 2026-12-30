@@ -45,7 +45,29 @@ export function registerMaintenanceHandlers({
     handle(name, (input) => start('files', input));
   for (const name of ['cancelFileCheck', 'cancelRepairs', 'stopDefectRepair'])
     handle(name, (id) => control(id, 'stop'));
-  for (const name of ['repairPage', 'defectPage']) handle(name, (q) => client.query('check-page', q));
+  handle('repairPage', q=>client.query('check-page',q));
+  async function liveIssues(query){
+    const epoch=client.epoch;
+    const started=performance.now();
+    for(let attempt=1;;attempt++){
+      try{return await client.query('check-current',query);}
+      catch(error){
+        // Opening a live page may race a download or renewal. Never retry a
+        // selection, pinned snapshot, command or read under another grant.
+        if(attempt>=3 || performance.now()-started>2000 || query.version!==undefined ||
+          query.revision!==undefined || client.epoch!==epoch || error.status!==409 ||
+          !['CHECK_CHANGED','CHECK_BUSY'].includes(error.code))throw error;
+        await delay(100*attempt);
+        if(client.epoch!==epoch)throw error;
+      }
+    }
+  }
+  handle('defectPage', ({view,...query})=>{
+    if(view===undefined)return client.query('check-page',query);
+    if(view==='current' && !('id' in query))return liveIssues(query);
+    if(view==='history' && query.id)return client.query('check-history-page',query);
+    throw Error('检查视图或范围无效，请重新打开。');
+  });
   for (const name of ['startRepairs', 'startDefectRepair'])
     handle(name, (selection) => command('retry-repair', { selection }));
   handle('validateDefectSelection', (selection) => client.query('validate-check-selection', selection));
@@ -57,12 +79,17 @@ export function registerMaintenanceHandlers({
     const { id: run } = await start('source', [id]);
     for (;;) {
       const page = await client.query('check-page', { id: run });
-      if (page.state !== 'running')
+      if (page.state !== 'running') {
+        const item = page.items[0];
+        // A rejected observation can carry the previously saved verdict.
+        const confirmed = page.state === 'complete' && item?.workId === id && item?.fileStatus === 'complete' &&
+          !item.issues?.some(issue => issue.code === 'SOURCE_CHANGED');
         return {
-          state: page.items[0]?.sourceStatus ?? 'unknown',
-          reason: page.reason ?? page.items[0]?.issues[0]?.reason,
+          state: confirmed ? item.sourceStatus ?? 'unknown' : 'unknown',
+          reason: page.reason ?? item?.issues?.[0]?.reason,
           id: run
         };
+      }
       await delay(120, undefined, { signal: client.signal() });
     }
   });

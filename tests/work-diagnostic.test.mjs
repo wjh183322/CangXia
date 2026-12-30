@@ -34,3 +34,40 @@ test('diagnostic byte limit includes formatted JSON and long Unicode names',asyn
  f.store.put('downloads',f.id,{...f.d,assets:Array.from({length:256},(_,n)=>({key:'image-'+n,file:'图'.repeat(150)+'.jpg',kind:'image',size:12}))});
  const report=await buildWorkDiagnostic(f.store,f.id);assert.ok(Buffer.byteLength(JSON.stringify(report,null,2))<=128*1024);assert.equal(report.truncated,true);
 });
+
+// Avoid an unbounded loop even on a regressed implementation. The two
+// 256-entry lists can shrink at most nine times each before becoming empty.
+test('diagnostic clipping terminates on a malformed required image index',async t=>{
+ const {buildWorkDiagnostic}=await import('../electron/work-diagnostic.mjs');
+ const stringify=JSON.stringify;
+ let calls=0;
+ t.mock.method(JSON,'stringify',function(value,...options){
+  if(value?.schemaVersion===1&&++calls>20)throw Error('diagnostic clipping made no progress');
+  return stringify(value,...options);
+ });
+ const index='7'.repeat(128*1024);
+ const store={
+  work:()=>({type:'images',images:[{index:0},{index},{index:'private/fixture'},{index:7}]}),
+  download:()=>({path:'fixture',assets:[]}),
+  assertDirectory(){throw Error('not stored');}
+ };
+ const report=await buildWorkDiagnostic(store,'1');
+ assert.ok(Buffer.byteLength(stringify(report,null,2))<=128*1024);
+ assert.deepEqual(report.requiredKeys,['image-0','image-7','metadata']);
+ assert.equal(report.truncated,true);
+});
+
+test('diagnostic clipping covers unsaved works and preserves ordinary sparse image indices',async()=>{
+ const {buildWorkDiagnostic}=await import('../electron/work-diagnostic.mjs');
+ const images=[{index:0},{index:'3'},{index:7}];
+ const store={work:()=>({type:'images',images}),download:()=>undefined};
+ const ordinary=await buildWorkDiagnostic(store,'1');
+ assert.deepEqual(ordinary.requiredKeys,['image-0','image-3','image-7','metadata']);
+ assert.equal(ordinary.truncated,false);
+ images.push({index:'private/fixture'},...Array.from({length:256},(_,i)=>({index:i+10})));
+ const report=await buildWorkDiagnostic(store,'1');
+ assert.equal(report.truncated,true);
+ assert.ok(!JSON.stringify(report).includes('private/fixture'));
+ assert.ok(report.requiredKeys.length<=257);
+ await assert.rejects(buildWorkDiagnostic(store,'1'.repeat(128*1024)),/作品 ID 无效/);
+});

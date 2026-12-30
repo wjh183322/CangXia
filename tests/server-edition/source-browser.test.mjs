@@ -13,7 +13,7 @@ import { createSourceBrowser } from '../../server/source-browser.mjs';
 const fixtures = parsePlatformJSON(
   fs.readFileSync(new URL('../../feasibility/nas-b/fixtures/source-pages.json', import.meta.url), 'utf8')
 );
-function setup(t) {
+function setup(t,onIdentityChange) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-source-'));
   const library = openLibrary({ root, mode: 'init' }),
     sessions = createSessionService({ library });
@@ -69,6 +69,7 @@ function setup(t) {
     createSourceBrowser({
       library,
       root,
+      onIdentityChange,
       openProvider: async (saved) => {
         provider.restored = !!saved;
         provider.lastSaved = saved;
@@ -86,6 +87,228 @@ function setup(t) {
   });
   return { source, provider, session, library, make, sessions, who, grant, root, cleanups };
 }
+test('only a committed account change signals the scheduler, without credentials',async t=>{
+  const updates=[];
+  const f=setup(t,(...args)=>{updates.push(args);throw Error('unavailable wake');});
+  await f.source.verifyAccount(f.session);
+  assert.deepEqual(updates,[[]]);
+  await f.source.recover(f.session);
+  assert.deepEqual(updates,[[]]);
+  await f.source.logout(f.session);
+  assert.deepEqual(updates,[[],[]]);
+  assert.equal(savedAccess(f).profile_id,null);
+  f.provider.uid='55555';
+  await assert.rejects(f.source.verifyAccount(f.session),{code:'ACCOUNT_MISMATCH'});
+  assert.deepEqual(updates,[[],[]]);
+});
+
+function internalReader(f) {
+  const life=new AbortController();
+  return {session:{libraryId:f.library.libraryId,uid:f.provider.uid,signal:life.signal,
+    read:fn=>f.library.read(db=>{life.signal.throwIfAborted();return fn(db);})},stop:()=>life.abort()};
+}
+function savedAccess(f) {
+  return f.library.read(db=>db.prepare(
+    'SELECT uid,profile_id,auth_epoch FROM source_account CROSS JOIN download_options'
+  ).get());
+}
+function reconnect(f){
+  const next=f.sessions.acquire(f.who,{deviceId:f.who.deviceId,instanceId:randomUUID(),operationId:randomUUID()});
+  return {session:f.sessions.sourceSession(f.who,next),release:()=>f.sessions.release(f.who,next,randomUUID())};
+}
+async function onlyReader(t) {
+  const f=setup(t);
+  await f.source.verifyAccount(f.session);
+  const saved=savedAccess(f);
+  f.sessions.release(f.who,f.grant,randomUUID());
+  const reader=internalReader(f);
+  const identity=await f.source.recoverForRead(reader.session);
+  assert.equal(identity.uid,f.provider.uid);
+  assert.deepEqual(savedAccess(f),saved);
+  return {f,reader,identity,saved};
+}
+
+test('desktop recovery rechecks an internal reader without replacing it or rotating its binding',async t=>{
+  const {f,reader,identity,saved}=await onlyReader(t);
+  const desktop=reconnect(f);
+  for(const method of ['recover','verifyAccount']){
+    const result=await f.source[method](desktop.session);
+    assert.deepEqual(result,{uid:identity.uid,nickname:identity.nickname});
+    assert.deepEqual(f.source.account(),identity);
+    assert.deepEqual(savedAccess(f),saved);
+  }
+  desktop.release();
+  assert.deepEqual(f.source.account(),identity);
+  reader.stop();
+  assert.equal(f.source.account(),null);
+});
+
+test('a read-only owner never signs in, replaces a QR view or invalidates an existing desktop on release',async t=>{
+  const f=setup(t),reader=internalReader(f);
+  assert.equal(await f.source.recoverForRead(reader.session),null);
+  assert.equal(f.provider.restored,false);
+  const account=await f.source.verifyAccount(f.session);
+  const saved=savedAccess(f);
+  const view=await f.source.openLogin(f.session);
+  assert.equal(await f.source.recoverForRead(reader.session),null);
+  f.provider.phase='ready';
+  assert.equal((await f.source.loginView(f.session,view.viewId)).phase,'ready');
+  await f.source.cancelLogin(f.session,view.viewId);
+  const active=await f.source.recover(f.session);
+  assert.equal(active.uid,account.uid);
+  const before=savedAccess(f);
+  assert.equal(before.uid,saved.uid);
+  for(const edit of [{uid:'42'},{libraryId:randomUUID()}])
+    await assert.rejects(f.source.recoverForRead({...reader.session,...edit}));
+  assert.deepEqual(await f.source.recoverForRead(reader.session),active);
+  const second=internalReader(f);
+  await assert.rejects(f.source.recoverForRead(second.session));
+  second.stop();
+  reader.stop();
+  assert.deepEqual(f.source.account(),active);
+  assert.deepEqual(savedAccess(f),before);
+});
+
+test('a departed desktop late identity reply cannot clear the independently verified source',{timeout:10000},async t=>{
+  const {f,reader,identity,saved}=await onlyReader(t);
+  const desktop=reconnect(f);
+  const entered=Promise.withResolvers(),late=Promise.withResolvers();
+  const original=f.provider.self;
+  f.provider.self=()=>{entered.resolve();return late.promise;};
+  const pending=f.source.recover(desktop.session);
+  await entered.promise;
+  desktop.release();
+  late.resolve(null);
+  await assert.rejects(pending);
+  assert.deepEqual(f.source.account(),identity);
+  assert.deepEqual(savedAccess(f),saved);
+  f.provider.self=original;
+  assert.deepEqual(await f.source.recoverForRead(reader.session),identity);
+  reader.stop();
+});
+
+test('desktop sign-in and sign-out retire prior reader grants even when the UID stays the same',async t=>{
+  const {f,reader,identity}=await onlyReader(t);
+  const desktop=reconnect(f);
+  await f.source.recover(desktop.session);
+  const view=await f.source.openLogin(desktop.session);
+  assert.equal(f.source.account(),null);
+  await f.source.cancelLogin(desktop.session,view.viewId);
+  const active=await f.source.verifyAccount(desktop.session);
+  assert.notEqual(active.authEpoch,identity.authEpoch);
+  reader.stop();
+  assert.deepEqual(f.source.account(),active);
+  const other=internalReader(f);
+  await f.source.recoverForRead(other.session);
+  await f.source.logout(desktop.session);
+  assert.equal(f.source.account(),null);
+  assert.equal(savedAccess(f).profile_id,null);
+  assert.equal(await f.source.recoverForRead(other.session),null);
+  await assert.rejects(f.source.readSourcePage({source:{kind:'total',id:'__all__'},cursor:'0',authEpoch:active.authEpoch}),{code:'SOURCE_SESSION_LOST'});
+  assert.equal(f.provider.reads.length,0);
+});
+
+for(const action of ['openLogin','logout']){
+  test('an authorized '+action+' fences a pending internal response before the provider returns',{timeout:10000},async t=>{
+    const {f,identity}=await onlyReader(t);
+    const desktop=reconnect(f);
+    await f.source.recover(desktop.session);
+    const entered=Promise.withResolvers(),reply=Promise.withResolvers();
+    f.provider.read=async (_request,signal)=>{
+      entered.resolve(signal);
+      await reply.promise;
+      return {status:200,text:JSON.stringify(fixtures['unsafe-integer'])};
+    };
+    const pending=f.source.readSourcePage({source:{kind:'total',id:'__all__'},cursor:'0',authEpoch:identity.authEpoch});
+    const signal=await entered.promise;
+    const rejected=assert.rejects(f.source[action](f.session));
+    assert.equal(signal.aborted,false);
+    const switching=f.source[action](desktop.session);
+    const cancelled=signal.aborted;
+    const hidden=f.source.account()===null;
+    reply.resolve();
+    const [read,change]=await Promise.allSettled([pending,switching]);
+    await rejected;
+    assert.equal(cancelled,true);
+    assert.equal(hidden,true);
+    assert.equal(read.status,'rejected');
+    assert.equal(change.status,'fulfilled');
+    assert.equal(f.source.account(),null);
+  });
+}
+
+test('a new desktop cannot reclaim an account after the saved binding is removed',async t=>{
+  const {f,reader}=await onlyReader(t);
+  const desktop=reconnect(f);
+  f.library.write(db=>db.exec('UPDATE source_account SET profile_id=NULL'));
+  assert.equal(await f.source.recover(desktop.session),null);
+  assert.equal(f.source.account(),null);
+  reader.stop();
+});
+
+test('a reader discards a page when the saved session changes and changes back during transfer',async t=>{
+  const {f,identity}=await onlyReader(t);
+  const desktop=reconnect(f);
+  await f.source.recover(desktop.session);
+  const original=f.provider.read.bind(f.provider);
+  let fetched=0;
+  f.provider.read=async request=>{
+    fetched++;
+    f.library.write(db=>db.exec("UPDATE download_auth SET session_key='temporary'; UPDATE download_auth SET session_key='synthetic-session'"));
+    return original(request);
+  };
+  await assert.rejects(f.source.readSourcePage({source:{kind:'total',id:'__all__'},cursor:'0',
+    authEpoch:identity.authEpoch}),{code:'SOURCE_SESSION_LOST'});
+  assert.equal(fetched,1);
+  assert.equal(f.source.account(),null);
+});
+
+test('stopping an attaching reader cannot consume or retire an active desktop identity',{timeout:10000},async t=>{
+  const f=setup(t);
+  const account=await f.source.verifyAccount(f.session);
+  const reader=internalReader(f),entered=Promise.withResolvers(),late=Promise.withResolvers();
+  f.provider.self=()=>{entered.resolve();return late.promise;};
+  const pending=f.source.recoverForRead(reader.session);
+  await entered.promise;
+  reader.stop();
+  late.resolve({uid:'999',nickname:'late'});
+  await assert.rejects(pending);
+  assert.deepEqual(f.source.account(),account);
+});
+
+for(const scenario of ['new key','new UID','changed binding','challenge','limited','timeout']){
+  test('cross-owner check respects credential and provider changes: '+scenario,async t=>{
+    const {f,reader,identity,saved}=await onlyReader(t);
+    const desktop=reconnect(f);
+    const error=code=>Object.assign(Error('fixture'),{code,retryAfter:60});
+    let checks=0;
+    if(scenario==='new key')f.provider.sessionKey=async()=> 'rotated';
+    else if(scenario==='new UID')f.provider.uid='999';
+    else if(scenario==='changed binding'){
+      const original=f.provider.self.bind(f.provider);
+      f.provider.self=async()=>{
+        f.library.write(db=>db.prepare('UPDATE source_account SET profile_id=?').run(randomUUID()));
+        return original();
+      };
+    }else f.provider.self=async()=>{
+      checks++;
+      throw error(scenario==='timeout'?'SOURCE_TIMEOUT':scenario==='limited'?'SOURCE_RATE_LIMITED':'SOURCE_REFUSED');
+    };
+    const expected={'new key':'SOURCE_SESSION_LOST','new UID':'ACCOUNT_MISMATCH','changed binding':'SOURCE_SESSION_LOST',
+      challenge:'SOURCE_REFUSED',limited:'SOURCE_RATE_LIMITED',timeout:'SOURCE_TIMEOUT'};
+    await assert.rejects(f.source.recover(desktop.session),{code:expected[scenario]});
+    if(scenario==='limited'){
+      await assert.rejects(f.source.recoverForRead(reader.session),{code:'SOURCE_RATE_LIMITED'});
+      await assert.rejects(f.source.openLogin(desktop.session),{code:'SOURCE_RATE_LIMITED'});
+      assert.equal(checks,1);
+    }
+    if(scenario!=='changed binding')assert.deepEqual(savedAccess(f),saved);
+    if(scenario==='limited'||scenario==='timeout')assert.deepEqual(f.source.account(),identity);
+    else assert.equal(f.source.account(),null);
+    reader.stop();
+  });
+}
+
 test('restored NAS state is verified against self, and another UID makes no change', async (t) => {
   const { source, provider, session, make, library } = setup(t);
   const first = await source.verifyAccount(session);
@@ -426,7 +649,7 @@ test('official self lookup distinguishes temporary upstream failures from expire
     if (url.pathname === '/fixture.js')
       return route.fulfill({contentType:'application/javascript',body:'document.title="bootstrap ready"'});
     assert.equal(url.pathname, '/aweme/v1/web/user/profile/self/');
-    return route.fulfill({status, contentType:'application/json', body:'{}'});
+    return route.fulfill({status, contentType:'application/json', body:'{}',headers:{'retry-after':'7200'}});
   });
   const stop = new AbortController().signal;
   const provider = await openOfficialProvider(null, stop, {createContext:async () => context});
@@ -439,7 +662,7 @@ test('official self lookup distinguishes temporary upstream failures from expire
   status = 403;
   await assert.rejects(provider.self(stop), {code:'SOURCE_REFUSED'});
   status = 429;
-  await assert.rejects(provider.self(stop), {code:'SOURCE_RATE_LIMITED'});
+  await assert.rejects(provider.self(stop), {code:'SOURCE_RATE_LIMITED',retryAfter:7200});
 });
 
 test('bundled Chromium handles late official 4.0.8 dialog, repaint, expiry and explicit human OTP offline', async (t) => {
@@ -1122,3 +1345,205 @@ test(
     await testNavigation(t, openOfficialProvider);
   }
 );
+
+for(const verifyPage of [undefined,'video'])for(const step of [1,2]){
+  test('same UID with a changed browser key cannot pass detail verification '+step+' '+(verifyPage??'queue'),async t=>{
+    const {source,session,provider,library}=setup(t);
+    const {uid}=await source.verifyAccount(session);
+    const auth=library.read(db=>db.prepare('SELECT session_key sessionKey,auth_epoch authEpoch FROM download_auth,download_options').get());
+    const workId='101';
+    let key=auth.sessionKey,checks=0,requests=0;
+    provider.sessionKey=async()=>key;
+    provider.self=async()=>{
+      if(++checks===step)key='rotated';
+      return {uid,nickname:'same'};
+    };
+    provider.read=provider.readWorkPage=async()=>{
+      requests++;
+      return {status:200,text:JSON.stringify({status_code:0,aweme_detail:{aweme_id:workId,desc:'fixture'}})};
+    };
+    await assert.rejects(source.readDownloadDetail({
+      workId,uid,...auth,verifyPage,queueRefresh:!verifyPage,signal:session.signal
+    }),{code:'SOURCE_SESSION_LOST'});
+    assert.equal(requests,step-1);
+  });
+}
+
+test('a profile-only change cannot start a queued detail with an earlier profile',async t=>{
+  const {source,session,provider,library}=setup(t);
+  const {uid}=await source.verifyAccount(session);
+  const auth=library.read(db=>db.prepare(`SELECT session_key sessionKey,auth_epoch authEpoch,profile_id profileId
+    FROM source_account,download_auth,download_options`).get());
+  let pages=0;
+  provider.readWorkPage=async()=>{
+    pages++;
+    return {status:200,text:JSON.stringify({status_code:0,aweme_detail:{aweme_id:'101',desc:'fixture'}})};
+  };
+  const request=profileId=>source.readDownloadDetail({workId:'101',uid,...auth,profileId,signal:session.signal,verifyPage:'video'});
+  await assert.rejects(request(randomUUID()),{code:'SOURCE_SESSION_LOST'});
+  assert.equal(pages,0);
+  await request(auth.profileId);
+  assert.equal(pages,1);
+});
+
+test('a profile-only switch during a detail 429 keeps the browser wait in force',async t=>{
+  const {source,session,provider,library}=setup(t);
+  const {uid}=await source.verifyAccount(session);
+  const request=()=>source.readDownloadDetail({workId:'101',uid,signal:session.signal,verifyPage:'video',
+    ...library.read(db=>db.prepare(`SELECT session_key sessionKey,auth_epoch authEpoch,profile_id profileId
+      FROM source_account,download_auth,download_options`).get())});
+  let pages=0;
+  provider.readWorkPage=async()=>{
+    pages++;
+    library.write(db=>db.prepare('UPDATE source_account SET profile_id=?').run(randomUUID()));
+    return {status:429,retryAfter:60,text:'busy'};
+  };
+  await assert.rejects(request(),{code:'SOURCE_RATE_LIMITED'});
+  await assert.rejects(request(),{code:'SOURCE_RATE_LIMITED'});
+  assert.equal(pages,1);
+});
+
+test('a saved profile replacement during a download identity check blocks the source request',async t=>{
+  const {source,session,provider,library}=setup(t);
+  const {uid}=await source.verifyAccount(session);
+  const auth=library.read(db=>db.prepare('SELECT session_key sessionKey,auth_epoch authEpoch FROM download_auth,download_options').get());
+  provider.self=async()=>{
+    library.write(db=>db.prepare('UPDATE source_account SET profile_id=?').run(randomUUID()));
+    return {uid,nickname:'same'};
+  };
+  await assert.rejects(source.readDownloadDetail({uid,workId:'101',...auth,signal:session.signal}),{code:'SOURCE_SESSION_LOST'});
+  assert.equal(provider.reads.length,0);
+});
+
+for(const edit of ['replace','rotate']){
+  test('desktop binding invalidation after same UID credentials '+edit+' is visible before source reads',async t=>{
+    const {source,sessions,library,who,grant,provider}=setup(t);
+    sessions.release(who,grant,randomUUID());
+    sessions.close();
+    const service=createSessionService({library,source});
+    t.after(()=>service.close());
+    const next=service.acquire(who,{deviceId:who.deviceId,instanceId:randomUUID(),operationId:randomUUID()});
+    const session=service.sourceSession(who,next);
+    const account=await source.verifyAccount(session);
+    const state=()=>service.query(who,next,{kind:'state',payload:{}});
+    assert.ok(state().collector.connected);
+    session.write(db=>{
+      if(edit==='replace')db.prepare('UPDATE source_account SET profile_id=?').run(randomUUID());
+      else db.exec("UPDATE download_auth SET session_key='temporary'; UPDATE download_auth SET session_key='synthetic-session'");
+    });
+    assert.equal(state().account,null);
+    assert.equal(state().collector.connected,false);
+    await assert.rejects(service.sourceOperation(who,next,'folders',{}),{code:'LOGIN_REQUIRED'});
+    await assert.rejects(source.readSourcePage({source:{kind:'total',id:'__all__'},cursor:'0',
+      authEpoch:account.authEpoch,signal:session.signal}),{code:'SOURCE_SESSION_LOST'});
+    assert.equal(provider.reads.length,0);
+  });
+}
+
+test('a saved profile survives an initial source timeout and is reverified without opening login',async t=>{
+  const f=setup(t);
+  const first=await f.source.verifyAccount(f.session);
+  const saved=savedAccess(f);
+  await f.source.close();
+  const restored=f.make();
+  f.cleanups.push(()=>restored.close());
+  const self=f.provider.self.bind(f.provider);
+  let checks=0;
+  f.provider.self=async()=>{
+    if(!checks++)throw Object.assign(Error('synthetic timeout'),{code:'SOURCE_TIMEOUT'});
+    return self();
+  };
+  f.provider.beginLogin=()=>assert.fail('no login UI for a valid saved profile');
+  await assert.rejects(restored.recover(f.session),{code:'SOURCE_TIMEOUT'});
+  assert.equal(restored.account(),null);
+  assert.deepEqual(savedAccess(f),saved);
+  const second=await restored.recover(f.session);
+  assert.equal(second.uid,first.uid);
+  assert.notEqual(second.authEpoch,first.authEpoch);
+  assert.equal(checks,2);
+  assert.ok(f.provider.restored);
+  assert.equal(f.provider.reads.length,0);
+});
+
+for(const when of ['checking','reply']){
+  test('a changed and restored desktop binding discards a late source '+when,async t=>{
+    const f=setup(t);
+    const account=await f.source.verifyAccount(f.session);
+    const name=when==='checking'?'self':'read';
+    const original=f.provider[name].bind(f.provider);
+    const change=()=>f.session.write(db=>db.exec(
+      "UPDATE download_auth SET session_key='temporary'; UPDATE download_auth SET session_key='synthetic-session'"));
+    f.provider[name]=async(...args)=>{
+      const reply=await original(...args);
+      change();
+      return reply;
+    };
+    const page=authEpoch=>f.source.readSourcePage({
+      source:{kind:'total',id:'__all__'},cursor:'0',authEpoch,signal:f.session.signal
+    });
+    await assert.rejects(page(account.authEpoch),{code:'SOURCE_SESSION_LOST'});
+    assert.equal(f.provider.reads.length,when==='checking'?0:1);
+    assert.equal(f.source.account(),null);
+    f.provider[name]=original;
+    const fresh=await f.source.recover(f.session);
+    assert.equal(fresh.uid,account.uid);
+    assert.notEqual(fresh.authEpoch,account.authEpoch);
+    await assert.rejects(page(account.authEpoch),{code:'SOURCE_SESSION_LOST'});
+    await page(fresh.authEpoch);
+    assert.equal(f.provider.reads.length,when==='checking'?1:2);
+  });
+}
+
+test('a late desktop verification cannot overwrite a newly installed profile for the same UID',async t=>{
+  const f=setup(t);
+  await f.source.verifyAccount(f.session);
+  const replacement=randomUUID();
+  const storage=f.provider.storage.bind(f.provider);
+  f.provider.storage=async()=>{
+    const data=await storage();
+    f.session.write(db=>db.prepare('UPDATE source_account SET profile_id=?').run(replacement));
+    return data;
+  };
+  await assert.rejects(f.source.verifyAccount(f.session),{code:'SOURCE_SESSION_LOST'});
+  assert.equal(savedAccess(f).profile_id,replacement);
+  assert.equal(f.source.account(),null);
+  assert.equal(await f.source.recover(f.session),null,'unavailable replacement must not revive the old provider');
+});
+
+test('a completed login view cannot replay success after the durable binding changes',async t=>{
+  const f=setup(t);
+  const {viewId}=await f.source.openLogin(f.session);
+  f.provider.loginView=async()=>({phase:'connecting',signedIn:true});
+  const completed=await f.source.loginView(f.session,viewId);
+  assert.equal(completed.phase,'success');
+  assert.deepEqual(await f.source.loginView(f.session,viewId),completed);
+  f.session.write(db=>db.prepare('UPDATE source_account SET profile_id=?').run(randomUUID()));
+  await assert.rejects(f.source.loginView(f.session,viewId),{code:'SOURCE_SESSION_LOST'});
+  assert.equal(f.source.account(),null);
+});
+
+for(const change of ['profile','epoch']){
+  test('a verified page cannot be committed after a same-UID binding change: '+change,async t=>{
+    const {createReadStore}=await import('../../server/read-store.mjs');
+    const f=setup(t);
+    const {authEpoch}=await f.source.verifyAccount(f.session);
+    const source={kind:'total',id:'__all__'};
+    const store=createReadStore({session:f.session,browser:f.source});
+    const job={jobId:randomUUID(),jobEpoch:1,authEpoch,source};
+    store.startRead(job);
+    const ticket=store.prepareSourcePage({...job,operationId:randomUUID()});
+    const page=await f.source.readSourcePage({source,cursor:ticket.inputCursor,authEpoch,signal:f.session.signal});
+    assert.ok(page.works.length);
+    f.session.write(db=>{
+      if(change==='profile')db.prepare('UPDATE source_account SET profile_id=?').run(randomUUID());
+      else db.exec("UPDATE download_auth SET session_key='temporary'; UPDATE download_auth SET session_key='synthetic-session'");
+    });
+    assert.throws(()=>store.commitSourcePage({...ticket,page}),{code:'STALE_SOURCE_READ'});
+    f.session.read(db=>{
+      assert.equal(db.prepare('SELECT result FROM source_page_operations WHERE operation_id=?').get(ticket.operationId).result,null);
+      assert.equal(db.prepare('SELECT cursor FROM source_read_runs WHERE job_id=?').get(job.jobId).cursor,'0');
+      assert.equal(db.prepare('SELECT count(*) n FROM works').get().n,0);
+      assert.equal(db.prepare('SELECT count(*) n FROM source_members').get().n,0);
+    });
+  });
+}

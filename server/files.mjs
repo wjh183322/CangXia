@@ -5,7 +5,8 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { getSystemErrorName, promisify } from 'node:util';
-import { safeName } from '../electron/model.mjs';
+import { safeName } from '../shared/work-model.mjs';
+import { singleRow } from './sqlite-statement.mjs';
 import { SourceError } from './source-error.mjs';
 
 export function currentHDCover(db, workId) {
@@ -30,6 +31,15 @@ const problem = (code, message) => new SourceError(code, message);
 const review = () => problem('NAS_FILE_REVIEW', '文件或目录的身份与登记不一致，已保留现场供核对。');
 const unsafe = () => problem('NAS_FILE_PATH', '归档路径超出已核对的 NAS 目录。');
 const missing = () => problem('NAS_FILE_MISSING', '已登记的文件或其目录缺失。');
+// Only a specific registered file inside its verified parent may produce this
+// evidence. An inaccessible directory or generic review error is insufficient.
+class RegisteredFileConflict extends SourceError {}
+function registeredConflict(reason, identity) {
+  // Legacy records without a physical file identity are not enough evidence.
+  return identity?.dev != null && identity.ino != null
+    ? new RegisteredFileConflict(reason.code, reason.message)
+    : reason;
+}
 const idOf = (stat) => ({ dev: String(stat.dev), ino: String(stat.ino) });
 const same = (stat, identity) =>
   !!stat && !!identity && String(stat.dev) === identity.dev && String(stat.ino) === identity.ino;
@@ -237,8 +247,15 @@ async function exchangeMetadata(staged, formal, displaced) {
   }
 }
 
+const workLockKey = (layout,workId) => path.resolve(layout.root) + '\0' + workId;
+// The current tail settles when its owner leaves the critical section.
+// Callers must still recheck before dispatch because another owner can queue.
+export function workFileBarrier(layout,workId) {
+  return locks.get(workLockKey(layout,workId));
+}
+
 export async function withWorkFiles(layout, workId, callback) {
-  const key = path.resolve(layout.root) + '\0' + workId;
+  const key = workLockKey(layout,workId);
   const before = locks.get(key);
   const task = Promise.resolve(before)
     .catch(() => {})
@@ -307,12 +324,15 @@ export function planDestination({
   return validHome({ kind: author ? 'author' : 'collection', id: source.id, folder, workFolder });
 }
 
+const readRevision = singleRow('SELECT revision FROM archive_state WHERE work_id=?');
+const readHome = singleRow('SELECT body FROM archive_homes WHERE work_id=?');
+
 export function archiveRevision(store, workId) {
-  return store.db.prepare('SELECT revision FROM archive_state WHERE work_id=?').get(workId)?.revision ?? 0;
+  return readRevision(store.db, workId)?.revision ?? 0;
 }
 
 function savedHome(store, workId) {
-  const row = store.db.prepare('SELECT body FROM archive_homes WHERE work_id=?').get(workId);
+  const row = readHome(store.db, workId);
   return row ? JSON.parse(row.body) : null;
 }
 function saveHome(db, workId, value) {
@@ -384,6 +404,32 @@ function sourceFor(store, work, saved) {
   return { kind: 'total', id: '__all__', name: '收藏' };
 }
 const archiveOwnerIndexes = new WeakMap();
+export const hasArchiveOwners=db=>archiveOwnerIndexes.has(db);
+
+// Only the connection-local table keeps a copy. Never compare a truncated
+// record. Recompute the path for up to 64 oversized rows or rebuild instead.
+const ownerCopyBytes = 1024;
+const ownerPathIndex = 'CREATE INDEX IF NOT EXISTS temp.archive_owner_by_path ON archive_owner_paths(path)';
+const ownerRows = `SELECT rowid,work_id,archive_owner_key(body),
+  CASE WHEN octet_length(body)<=${ownerCopyBytes} THEN body END FROM main.archive_homes`;
+const ownerChange = `INSERT OR REPLACE INTO archive_owner_paths(rowid,work_id,path,prior)
+  VALUES(NEW.rowid,NEW.work_id,archive_owner_key(NEW.body),
+    CASE WHEN octet_length(NEW.body)<=${ownerCopyBytes} THEN NEW.body END)`;
+
+// The prefix probe can only reject a partial build. A changed pass
+// always requires the exact check against the whole live snapshot.
+function matchingOwners(prefix) {
+  const range = prefix ? 'WHERE rowid < :next' : '';
+  const bound = prefix ? 'a.rowid < :next AND' : '';
+  return `SELECT CASE WHEN
+      (SELECT count(*) FROM temp.archive_owner_paths ${range})=(SELECT count(*) FROM main.archive_homes ${range})
+      AND NOT EXISTS(SELECT 1 FROM temp.archive_owner_paths WHERE prior IS NULL LIMIT 1 OFFSET 64)
+    THEN NOT EXISTS(SELECT 1 FROM main.archive_homes a NOT INDEXED LEFT JOIN temp.archive_owner_paths b
+      ON b.rowid=a.rowid WHERE ${bound} (b.rowid IS NULL OR b.work_id IS NOT a.work_id
+        OR CASE WHEN b.prior IS NULL THEN b.path IS NOT archive_owner_key(a.body)
+                ELSE b.prior IS NOT a.body END))
+    ELSE 0 END AS ok`;
+}
 
 function archiveOwnerIndex(db) {
   let index = archiveOwnerIndexes.get(db);
@@ -397,14 +443,13 @@ function archiveOwnerIndex(db) {
     }
   });
   db.exec(`
-    CREATE TEMP TABLE IF NOT EXISTS archive_owner_paths(work_id TEXT PRIMARY KEY, path TEXT);
-    CREATE INDEX IF NOT EXISTS temp.archive_owner_by_path ON archive_owner_paths(path);
+    CREATE TEMP TABLE IF NOT EXISTS archive_owner_paths(work_id TEXT PRIMARY KEY, path TEXT, prior TEXT);
     CREATE TEMP TRIGGER IF NOT EXISTS archive_owner_insert AFTER INSERT ON main.archive_homes BEGIN
-      INSERT OR REPLACE INTO archive_owner_paths VALUES(NEW.work_id, archive_owner_key(NEW.body));
+      ${ownerChange};
     END;
     CREATE TEMP TRIGGER IF NOT EXISTS archive_owner_update AFTER UPDATE ON main.archive_homes BEGIN
       DELETE FROM archive_owner_paths WHERE work_id=OLD.work_id;
-      INSERT OR REPLACE INTO archive_owner_paths VALUES(NEW.work_id, archive_owner_key(NEW.body));
+      ${ownerChange};
     END;
     CREATE TEMP TRIGGER IF NOT EXISTS archive_owner_delete AFTER DELETE ON main.archive_homes BEGIN
       DELETE FROM archive_owner_paths WHERE work_id=OLD.work_id;
@@ -413,10 +458,82 @@ function archiveOwnerIndex(db) {
   index = {
     version: null,
     currentVersion: db.prepare('PRAGMA main.data_version'),
+    // An unrelated writer can change data_version. Every row must have
+    // the same owner and exact body (or a freshly validated path). The
+    // ordinary lookup below also rejects invalid paths after a match.
+    unchanged: db.prepare(matchingOwners(false)),
     lookup: db.prepare('SELECT work_id,path FROM temp.archive_owner_paths WHERE path IN (?,?) OR path IS NULL')
   };
   archiveOwnerIndexes.set(db, index);
   return index;
+}
+
+// The home allocation lock serializes lookups. Local edits continue to
+// run the temporary triggers. After an external commit publish only
+// a verified mapping or let ownerMap reload. Never yield in a transaction.
+async function prepareOwnerPaths(db, index, version, guard) {
+  const first = db.prepare('SELECT min(rowid) AS id FROM main.archive_homes');
+  const next = db.prepare('SELECT rowid AS id FROM main.archive_homes WHERE rowid>=? ORDER BY rowid LIMIT 1 OFFSET ?');
+  // The first unread row can be negative or outside the safe integer
+  // range. Use it directly, without incrementing a 64-bit maximum.
+  first.setReadBigInts(true);
+  next.setReadBigInts(true);
+  let start = first.get().id;
+  let size = 1024;
+  if (start === null || !next.get(start, size)) return;
+
+  const insert = db.prepare(
+    `INSERT OR REPLACE INTO temp.archive_owner_paths(rowid,work_id,path,prior)
+      ${ownerRows} WHERE rowid>=? ORDER BY rowid LIMIT ?`
+  );
+  index.version = null;
+  let copied = 0;
+  let remaining;
+  do {
+    db.exec('SAVEPOINT rebuild_archive_owners');
+    try {
+      if (copied === 0) {
+        // A live statement on this connection can prevent schema changes.
+        // Keep the existing index in that case and maintain it as we write.
+        try {
+          db.exec('DROP INDEX IF EXISTS temp.archive_owner_by_path');
+        } catch (error) {
+          // SQLITE_LOCKED on DROP only. A rolled-back transaction must fail.
+          if (error.code !== 'ERR_SQLITE_ERROR' || error.errcode !== 6 || !db.isTransaction) throw error;
+        }
+        db.exec('DELETE FROM temp.archive_owner_paths');
+      }
+      insert.run(start, size);
+      start = next.get(start, size)?.id;
+      db.exec('RELEASE rebuild_archive_owners');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK TO rebuild_archive_owners; RELEASE rebuild_archive_owners');
+      throw error;
+    }
+    copied += size;
+    await new Promise((resolve) => setImmediate(resolve));
+    guard?.();
+    if (db.isTransaction) return;
+    if (start === undefined) break;
+    // Only once. Reject a detected conflict now, and never let
+    // continual external appends stretch the remaining pass.
+    if (remaining !== undefined) {
+      remaining -= size;
+      if (remaining <= 0) return;
+    } else if (index.currentVersion.get().data_version !== version) {
+      // An early rebuild is cheaper than finishing and validating
+      // a mostly empty map. Use the count only to cap work, never to
+      // accept a result. Both checks still compare exact records.
+      if (copied === size) return; // Never add a probe after just the first slice.
+      remaining = db.prepare('SELECT count(*) AS n FROM main.archive_homes').get().n - copied;
+      if (remaining > copied || remaining <= 0 || !db.prepare(matchingOwners(true)).get({ next: start }).ok) return;
+    }
+    size = 4096;
+  } while (true);
+  const latest = index.currentVersion.get().data_version;
+  if (latest !== version && !index.unchanged.get().ok) return;
+  db.exec(ownerPathIndex);
+  index.version = latest;
 }
 
 function ownerMap(db, base, workId) {
@@ -442,11 +559,13 @@ function ownerMap(db, base, workId) {
     db.exec('SAVEPOINT rebuild_archive_owners');
     try {
       db.exec(`DELETE FROM temp.archive_owner_paths;
-        INSERT INTO temp.archive_owner_paths SELECT work_id, archive_owner_key(body) FROM main.archive_homes;
+        INSERT INTO temp.archive_owner_paths(rowid,work_id,path,prior)
+          ${ownerRows};
+        ${ownerPathIndex};
         RELEASE rebuild_archive_owners`);
       index.version = version;
     } catch (error) {
-      db.exec('ROLLBACK TO rebuild_archive_owners; RELEASE rebuild_archive_owners');
+      if (db.isTransaction) db.exec('ROLLBACK TO rebuild_archive_owners; RELEASE rebuild_archive_owners');
       throw error;
     }
   }
@@ -461,10 +580,21 @@ function collectionName(source) {
 }
 
 async function chooseHome({ store, work, saved, layout, guard }) {
+  const db = store.db;
+  if (!db.isTransaction) {
+    const index = archiveOwnerIndex(db);
+    const version = index.currentVersion.get().data_version;
+    if (version !== index.version) {
+      if (index.version !== null && index.unchanged.get().ok) index.version = version;
+      else await prepareOwnerPaths(db, index, version, guard);
+    }
+  }
   const source = sourceFor(store, work, saved);
   const existingHome = saved?.home;
   const base = planDestination({ work, source, existingHome });
-  const owners = ownerMap(store.db, base, work.id);
+  // Check data_version again even after a successful comparison. A
+  // concurrent commit must not let a stale or partial table escape.
+  const owners = ownerMap(db, base, work.id);
   let home = planDestination({ work, source, owners, existingHome });
   const media = (await roots(layout)).media.file;
   const parent = await directory(media, home.folder, { create: true, guard });
@@ -556,7 +686,7 @@ async function commitDirectory(layout, commit) {
 // Older writers linked an already tracked payload.part to a second name and then
 // unlinked the first before recording the second. Only its original inode proves
 // ownership; a copied file with identical bytes does not.
-async function recoverLegacyStage(dir, commit) {
+async function recoverLegacyStage(dir, commit, cleanupGuard) {
   if (commit.body.transfer || commit.body.kind === 'metadata') return;
   for (const [part, identity] of Object.entries(commit.body.files)) {
     if (!stageName.test(part) || !part.endsWith('.part')) continue;
@@ -567,6 +697,7 @@ async function recoverLegacyStage(dir, commit) {
     const alias = await status(from),
       original = await status(to);
     if (!alias?.isFile() || !same(alias, identity)) continue;
+    cleanupGuard?.();
     if (!original && alias.nlink === 1n) await moveExclusive(from, to);
     else if (original?.isFile() && same(original, identity) && original.nlink === 2n && alias.nlink === 2n)
       await fs.unlink(from);
@@ -755,13 +886,15 @@ async function digestFile(file, expected, limitLinks, signal) {
     const first = await handle.stat({ bigint: true });
     if (!first.isFile() || first.nlink > BigInt(limitLinks) || !same(first, expected)) throw review();
     const hash = createHash('sha256');
-    let remaining = Number(first.size);
+    let remaining = Number(first.size), whole;
     const chunk = Buffer.allocUnsafe(Math.min(remaining, 512 * 1024));
     while (remaining > 0) {
       signal?.throwIfAborted();
       const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, remaining), null);
       if (!bytesRead) throw review();
       hash.update(chunk.subarray(0, bytesRead));
+      // Only retain the existing buffer if one read filled it with the whole file.
+      if (bytesRead === Number(first.size)) whole = chunk;
       remaining -= bytesRead;
     }
     signal?.throwIfAborted();
@@ -776,18 +909,19 @@ async function digestFile(file, expected, limitLinks, signal) {
       first.mtimeNs !== named.mtimeNs
     )
       throw review();
-    return { size: Number(first.size), sha256: hash.digest('hex'),changeNs:String(last.ctimeNs) };
+    return { size: Number(first.size), sha256: hash.digest('hex'),changeNs:String(last.ctimeNs), whole };
   } finally {
     await handle.close();
   }
 }
 
-async function assertDigest({ file, stat }, spec, links = 1, signal) {
+async function assertDigest({ file, stat }, spec, links = 1, signal, onVerified) {
   if (!stat || !same(stat, spec.identity)) throw review();
   if (Number(stat.size) !== spec.size || (spec.mtimeNs && String(stat.mtimeNs) !== spec.mtimeNs))
     throw review();
   const actual = await digestFile(file, spec.identity, links, signal);
   if (actual.sha256 !== spec.sha256 || actual.size !== spec.size) throw review();
+  if (actual.whole) onVerified?.(actual.whole);
   return actual.changeNs;
 }
 
@@ -869,10 +1003,10 @@ export async function verifyAndPlace({
   return placeVerified({ store, layout, commit, guard, signal, onRegistered });
 }
 
-function registerFile(store, commit, hdGuard) {
+function registerFile(store, commit, hdGuard, authorize) {
   const { workId, resourceId, body } = commit;
   return store.withWrite((db) => {
-    store.assertDownloadSource?.(db,workId,body.jobId);
+    authorize(db);
     assertWorkFiles(store, workId);
     hdGuard?.();
     const previous = store.resources(workId).find((asset) => asset.key === body.key);
@@ -967,9 +1101,75 @@ async function placeMetadataReplacement({ store, commit, dir, destination, stage
   }
 }
 
-async function settlePlacement({ store, commit, destination, dir, staged, hdGuard, onRegistered }) {
+// A scoped offline repair may settle one already published JSON. It must
+// never create a link, initiate an exchange or recover another resource.
+export async function registerLinkedMetadata({ store, workId, commit, guard, afterRegistration }) {
   const { body } = commit;
-  store.assertDownloadSource?.(store.db,commit.workId,body.jobId);
+  const home = savedHome(store, workId);
+  const exchanged = !!body.exchange;
+  const retiring = commit.stage === 'registered';
+  if (!home || commit.workId !== workId || commit.resourceId !== workId + ':metadata' ||
+      (retiring ? !exchanged || body.recoveredExchange !== true || body.discardPrevious !== true :
+       ![exchanged ? 'swapping' : 'verified','placed'].includes(commit.stage) || body.discardPrevious) ||
+      body.kind !== 'metadata' || body.key !== 'metadata' || body.hdInputs ||
+      body.stagedName !== 'payload.json' || body.mime !== 'application/json' ||
+      body.resourceIdentity !== body.sha256 || body.relative !== portable(homePath(home.home), metadataName) ||
+      !Number.isSafeInteger(body.archiveRevision) || body.archiveRevision < 0 ||
+      body.archiveRevision > archiveRevision(store, workId)) throw review();
+  const dir = await commitDirectory(store.layout, commit);
+  const staged = { file: path.join(dir, body.stagedName) };
+  const destination = await fileAt(store.layout.media, body.relative);
+  if (!same(destination.parent.stat, home.identity) || !same(destination.parent.stat, body.homeIdentity) ||
+      !same(destination.stat, body.identity) || !same(destination.stat, body.files?.[body.stagedName])) throw review();
+  const names = await fs.readdir(dir);
+  if (!exchanged) {
+    if (body.previous !== null || readResource(store.db, workId, 'metadata') ||
+        names.some(name => name !== body.stagedName)) throw review();
+    return settlePlacement({ store, commit, destination, dir, staged, localGuard: guard });
+  }
+
+  // Windows puts the old file in escrow. Linux leaves it at the staged
+  // name. Only the exact post-exchange pair can resume this download.
+  const windows = process.platform === 'win32';
+  const oldName = windows ? metadataEscrow : body.stagedName;
+  if (body.exchange !== (windows ? 'windows-replace' : 'linux-exchange') ||
+      names.some(name => name !== oldName) || !body.previous || body.previous.missing ||
+      body.previous.superseded || body.previous.relative !== body.relative) throw review();
+  let version;
+  if (!retiring) {
+    const old = path.join(dir, oldName);
+    const oldChange = await assertDigest({file:old,stat:await status(old)}, body.previous);
+    await syncDirectory(dir);
+    // Only this bounded recovery can leave a disposal for a fresh inspection.
+    body.recoveredExchange = true;
+    version = await settlePlacement({ store, commit, destination, dir, localGuard(db) {
+      guard(db);
+      assertSingleFile(old, body.previous, oldChange);
+    }});
+  }
+  // Finish only the original download's discardPrevious obligation. Its
+  // registration changed the work version, so use the version it produced.
+  const registered = JSON.stringify(commit.body);
+  await discardPrevious(store, store.layout, commit, () => {
+    if (retiring) guard(store.db);
+    else afterRegistration(store.db, version);
+    const [current, other] = store.cleanupFileCommits(workId);
+    if (other || current?.id !== commit.id || current.stage !== 'registered' ||
+        current.resourceId !== commit.resourceId || current.revision !== commit.revision ||
+        JSON.stringify(current.body) !== registered)
+      throw problem('NAS_ARCHIVE_STALE','原任务的归档登记已变化，请重新检查。');
+  }, retiring ? 'resume' : 'registered');
+}
+
+function assertSingleFile(file, expected, changeNs) {
+  const stat = lstatSync(file, {bigint:true, throwIfNoEntry:false});
+  if (!same(stat, expected.identity) || stat.nlink !== 1n || String(stat.ctimeNs) !== changeNs) throw review();
+}
+
+async function settlePlacement({ store, commit, destination, dir, staged, hdGuard, onRegistered, localGuard }) {
+  const { body } = commit;
+  const authorize = localGuard ?? (db => store.assertDownloadSource?.(db,commit.workId,body.jobId));
+  authorize(store.db);
   destination.stat = await status(destination.file);
   const stagingAlias = staged && (await status(staged.file));
   if (destination.stat?.nlink === 2n && (!same(stagingAlias, body.identity) || stagingAlias.nlink !== 2n))
@@ -979,8 +1179,20 @@ async function settlePlacement({ store, commit, destination, dir, staged, hdGuar
   await syncDirectory(destination.parent.file);
   if (stagingAlias) {
     await retry(async () => {
-      if (!same(await status(staged.file), body.identity)) throw review();
-      store.assertDownloadSource?.(store.db,commit.workId,body.jobId);
+      if (localGuard) {
+        store.fileHook('beforeStagingUnlink', {workId:commit.workId, file:destination.file});
+        authorize(store.db);
+        // Either name could have been replaced while the directory was syncing.
+        // Never remove a sole remaining link or an unrelated staging file.
+        for (const file of [destination.file, staged.file]) {
+          const stat = lstatSync(file, { bigint:true, throwIfNoEntry:false });
+          if (!same(stat, body.identity) || stat.nlink !== 2n || String(stat.ctimeNs) !== changeNs) throw review();
+        }
+      } else {
+        const stat = await status(staged.file);
+        if (!same(stat, body.identity) || stat.nlink !== 2n) throw review();
+        authorize(store.db);
+      }
       await fs.unlink(staged.file);
     });
     await syncDirectory(dir);
@@ -992,6 +1204,13 @@ async function settlePlacement({ store, commit, destination, dir, staged, hdGuar
     throw review();
   if(String(final.ctimeNs)!==changeNs)throw review();
   body.registeredChangeNs = changeNs;
+  // Keep the exact inspected journal on failure. No new file was published
+  // during recovery. The final guard runs inside the registration write.
+  if (localGuard) return store.withWrite(db => {
+    registerFile(store, commit, undefined, localGuard);
+    if (body.exchange)
+      return db.prepare('SELECT revision FROM download_work_versions WHERE work_id=?').get(commit.workId).revision;
+  });
   // The file and both directories are durable. Commit placement and catalogue registration together.
   // If the catalogue write fails, retain just the placement proof for the existing recovery path.
   let registrationError;
@@ -1000,7 +1219,7 @@ async function settlePlacement({ store, commit, destination, dir, staged, hdGuar
     putCommit(db, commit, store.nextRevision());
     db.exec('SAVEPOINT register_placed_file');
     try {
-      const registered = registerFile(store, commit, hdGuard);
+      const registered = registerFile(store, commit, hdGuard, authorize);
       onRegistered?.();
       db.exec('RELEASE register_placed_file');
       return registered;
@@ -1045,7 +1264,7 @@ async function hdPublicationGuard({ store, layout, commit, guard, signal }) {
   return check;
 }
 
-async function withholdHD({ store, layout, commit }) {
+async function withholdHD({ store, layout, commit, cleanupGuard }) {
   const { body } = commit;
   if (!body.hdInputs || body.key !== 'cover-hd' || !stageName.test(body.stagedName)) throw review();
   if (commit.stage !== 'hd-withdrawing') updateCommit(store, commit, 'hd-withdrawing');
@@ -1068,9 +1287,11 @@ async function withholdHD({ store, layout, commit }) {
       throw review();
     // An old journal may contain an unrelated file in staging. Only attempt
     // automatic return for a move armed while its recovery name was vacant.
+    cleanupGuard?.();
     body.hdWithdrawalArmed = true;
     updateCommit(store, commit);
     store.fileHook('beforeHDWithdrawal', { file: formal });
+    cleanupGuard?.();
     await moveExclusive(formal, withheld);
     store.fileHook('afterHDWithdrawal', { file: formal });
     await syncDirectory(parent.file);
@@ -1189,25 +1410,24 @@ async function placeBytes({ store, layout, commit, recoverOnly = false, guard, o
   });
 }
 
+const readProof = singleRow(`SELECT body FROM file_commits WHERE work_id=? AND resource_id=?
+  AND stage='registered' AND json_extract(body,'$.sha256')=? AND json_extract(body,'$.size')=?
+  ORDER BY revision DESC LIMIT 1`);
+const readPermit = singleRow('SELECT 1 FROM works WHERE id=?');
+const readRegistration = singleRow("SELECT * FROM archive_resources WHERE id=? AND work_id=? AND key=? AND state='complete'");
+const readResource = singleRow("SELECT * FROM archive_resources WHERE work_id=? AND key=? AND state='complete' ORDER BY id LIMIT 1");
+
 export function registeredAssetProof(db, workId, asset) {
-  const row = db
-    .prepare(
-      `SELECT body FROM file_commits WHERE work_id=? AND resource_id=?
-    AND stage='registered' AND json_extract(body,'$.sha256')=? AND json_extract(body,'$.size')=?
-    ORDER BY revision DESC LIMIT 1`
-    )
-    .get(workId, asset.id, asset.sha256, asset.size);
+  const row = readProof(db, workId, asset.id, asset.sha256, asset.size);
   return row && JSON.parse(row.body);
 }
 
 function permitsResource(store, workId) {
-  return !!store.db.prepare('SELECT 1 FROM works WHERE id=?').get(workId);
+  return !!readPermit(store.db, workId);
 }
 
 function assertResourceRegistration(store, resource) {
-  const row = store.db
-    .prepare("SELECT * FROM archive_resources WHERE id=? AND work_id=? AND key=? AND state='complete'")
-    .get(resource.id, resource.work_id, resource.key);
+  const row = readRegistration(store.db, resource.id, resource.work_id, resource.key);
   if (
     !row ||
     ['id', 'revision', 'relative_path', 'size', 'sha256', 'mime', 'kind'].some(
@@ -1237,18 +1457,18 @@ export function assertResourceCurrent({ store, resource, stat }) {
 
 export async function resolveResource(options) {
   const { store, workId, key } = options;
-  const row = store.db
-    .prepare("SELECT * FROM archive_resources WHERE work_id=? AND key=? AND state='complete' ORDER BY id LIMIT 1")
-    .get(workId, key);
+  const row = readResource(store.db, workId, key);
   if (!row) return null;
   return resolveRegisteredResource(options, row, registeredAssetProof(store.db, workId, row));
 }
 
-async function resolveRegisteredResource({ store, layout, workId, verify, allowMissing, signal }, row, proof) {
+async function resolveRegisteredResource({ store, layout, workId, verify, allowMissing, signal, onMetadata }, row, proof) {
   if (!permitsResource(store, workId)) return null;
   if (!proof) throw review();
-  const { media } = await roots(layout);
-  const located = await fileAt(media.file, row.relative_path);
+  // Refresh the store pins for every asset. Never reuse the work directory
+  // or leaf identity, even for two assets in the same album.
+  const media = layout.checkedMediaRoot?.() ?? (await roots(layout)).media.file;
+  const located = await fileAt(media, row.relative_path);
   if (!permitsResource(store, workId)) return null;
   const home = savedHome(store, workId);
   if (!home || !same(located.parent.stat, home.identity)) throw review();
@@ -1268,22 +1488,25 @@ async function resolveRegisteredResource({ store, layout, workId, verify, allowM
       assertResourceRegistration(store, asset);
       return { ...asset, missing: true };
     }
-    throw missing();
+    assertResourceRegistration(store, asset);
+    throw registeredConflict(missing(), proof.identity);
   }
   if (
     !same(located.stat, proof.identity) ||
     located.stat.nlink !== 1n ||
     Number(located.stat.size) !== row.size ||
     String(located.stat.mtimeNs) !== proof.mtimeNs
-  )
-    throw review();
+  ) {
+    assertResourceRegistration(store, asset);
+    throw registeredConflict(review(), proof.identity);
+  }
   // A quick collection read may reuse the digest taken after final placement.
   // Path, parent, inode, link count, size and mtime have already been checked above.
   const unchanged = verify === 'if-changed' && located.stat.ctimeNs > 0n &&
     proof.registeredChangeNs === String(located.stat.ctimeNs);
   if (verify && !unchanged) {
     store.fileHook('beforeResourceVerify', asset);
-    await assertDigest(located, proof, 1, signal);
+    await assertDigest(located, proof, 1, signal, row.kind === 'metadata' ? onMetadata : undefined);
   }
   signal?.throwIfAborted();
   if (!permitsResource(store, workId)) return null;
@@ -1363,9 +1586,74 @@ export async function playbackChangeStamp(store,resource,signal) {
   return promise;
 }
 
-export async function cleanFileStages({ store, layout, workId, jobId, key, onReview }) {
+// Cleanup errors cross the desktop/diagnostic boundary. Do not persist paths,
+// native error text or names found in a staging directory.
+const cleanupReasons = {
+  directory: '暂存目录身份尚未确认，已保留现场。',
+  scan: '暂存目录读取未完成，可稍后重试。',
+  verify: '暂存文件身份核对未完成，已保留现场。',
+  unlink: '暂存文件清理未完成，请检查占用和权限后重试。',
+  unowned: '暂存目录仍有未确认归属的文件，已保留，请核对后重试。',
+  confirm: '清理后的目录复查未完成，请核对暂存目录后重试。',
+  previous: '旧版本文件清理未完成，已保留登记依据。'
+};
+
+export function cleanupReason(step) {
+  if (typeof step !== 'string' || !Object.hasOwn(cleanupReasons, step)) return null;
+  return {code:'CLEANUP_PENDING', cleanupStep:step, message:cleanupReasons[step]};
+}
+
+async function discardPrevious(store, layout, commit, checkOwner, scoped = false) {
+  const { body, workId } = commit;
+  const current = await resolveResource({ store, layout, workId, key: body.key, verify: true });
+  if (!current || current.sha256 !== body.sha256) throw review();
+  let old;
+  if (body.previous.superseded) old = await fileAt(layout.media, body.previous.relative);
+  else {
+    const dir = await commitDirectory(layout, commit),
+      file = path.join(dir, body.exchange === 'windows-replace' ? metadataEscrow : body.stagedName);
+    old = { file, stat: await status(file) };
+  }
+  if (scoped && !old.stat && scoped !== 'resume') throw review();
+  if (old.stat) {
+    const change = await assertDigest(old, body.previous);
+    if (scoped) {
+      store.fileHook('beforeDisplacedCleanup', {workId, file:old.file});
+      const dir = await commitDirectory(layout, commit);
+      const names = await fs.readdir(dir);
+      if (names.length !== 1 || names[0] !== path.basename(old.file) ||
+          !same((await fileAt(layout.media, body.relative)).parent.stat, body.homeIdentity)) throw review();
+    }
+    checkOwner();
+    if (scoped) {
+      assertSingleFile(current.file, body, body.registeredChangeNs);
+      assertSingleFile(old.file, body.previous, change);
+    }
+    await fs.unlink(old.file);
+    if (scoped) store.fileHook('afterDisplacedCleanup', {workId, file:old.file});
+  }
+  if (old.stat || scoped) await syncDirectory(path.dirname(old.file));
+  if (scoped && (await fs.readdir(await commitDirectory(layout, commit))).length) throw review();
+  store.withWrite(db => {
+    if (scoped) {
+      checkOwner();
+      assertSingleFile(current.file, body, body.registeredChangeNs);
+    }
+    delete body.recoveredExchange;
+    delete body.discardPrevious;
+    putCommit(db, commit, store.nextRevision());
+  });
+}
+
+export async function cleanFileStages({
+  store, layout, workId, jobId, key, onReview, stillCurrent, registrationPending = false
+}) {
+  const checkOwner = () => {
+    if (stillCurrent && !stillCurrent()) throw review();
+  };
   let pending = false;
   for (const commit of store.cleanupFileCommits(workId)) {
+    if (stillCurrent && !stillCurrent()) return true;
     if (
       commit.stage === 'registered' &&
       commit.body.jobId === jobId &&
@@ -1373,24 +1661,9 @@ export async function cleanFileStages({ store, layout, workId, jobId, key, onRev
       commit.body.discardPrevious
     ) {
       try {
-        const { body } = commit;
-        const current = await resolveResource({ store, layout, workId, key: body.key, verify: true });
-        if (!current || current.sha256 !== body.sha256) throw review();
-        let old;
-        if (body.previous.superseded) old = await fileAt(layout.media, body.previous.relative);
-        else {
-          const dir = await commitDirectory(layout, commit),
-            file = path.join(dir, body.exchange === 'windows-replace' ? metadataEscrow : body.stagedName);
-          old = { file, stat: await status(file) };
-        }
-        if (old.stat) {
-          await assertDigest(old, body.previous);
-          await fs.unlink(old.file);
-          await syncDirectory(path.dirname(old.file));
-        }
-        delete body.discardPrevious;
-        updateCommit(store, commit);
+        await discardPrevious(store, layout, commit, checkOwner);
       } catch {
+        onReview?.(cleanupReason('previous'));
         pending = true;
       }
       continue;
@@ -1402,7 +1675,7 @@ export async function cleanFileStages({ store, layout, workId, jobId, key, onRev
       ['verified', 'placed', 'hd-withdrawing'].includes(commit.stage)
     ) {
       try {
-        await withholdHD({ store, layout, commit });
+        await withholdHD({ store, layout, commit, cleanupGuard:checkOwner });
       } catch (error) {
         if (error.code === 'NAS_FILE_REVIEW') onReview?.(fileReason(error));
         pending = true;
@@ -1417,39 +1690,81 @@ export async function cleanFileStages({ store, layout, workId, jobId, key, onRev
       )
     )
       continue;
+    // An initial or missing JSON may already have its final name before
+    // 'placed' is durable. Only recovery can verify and retire that journal.
+    const { body } = commit;
+    if (commit.stage === 'verified' && body.kind === 'metadata' && (!body.previous || body.previous.missing)) {
+      try {
+        const target = await fileAt((await roots(layout)).media.file, body.relative);
+        if (!same(target.parent.stat, body.homeIdentity)) throw review();
+        if (same(target.stat, body.identity)) {
+          if (!registrationPending) pending = true;
+          continue;
+        }
+      } catch {
+        onReview?.(cleanupReason('verify'));
+        pending = true;
+        continue;
+      }
+    }
+    let step = 'directory';
     try {
-      const dir = await commitDirectory(layout, commit);
-      await recoverLegacyStage(dir, commit);
-      const names = await fs.readdir(dir);
+      const dir = await retry(() => commitDirectory(layout, commit));
+      await recoverLegacyStage(dir, commit, checkOwner);
+      step = 'scan';
+      const names = await retry(async () => {
+        store.fileHook('beforeCleanupScan', { workId });
+        return fs.readdir(await commitDirectory(layout, commit));
+      });
+      let unowned = false;
       for (const name of names) {
+        step = 'verify';
         const file = path.join(dir, name);
         const withheld = !!commit.body.hdInputs && name === withheldName;
         const owned = withheld ? commit.body.identity : commit.body.files?.[name];
-        const stat = await status(file);
+        const stat = await retry(() => status(file));
         if (
           (!stageName.test(name) && !withheld) ||
           !stat?.isFile() ||
           stat.nlink !== 1n ||
           !same(stat, owned)
         ) {
-          pending = true;
+          unowned = true;
           continue;
         }
+        step = 'unlink';
         store.fileHook('beforeFileCleanup', { workId, file });
         await retry(async () => {
+          await commitDirectory(layout, commit);
           const current = await status(file);
           if (!current) return;
           if (!current.isFile() || current.nlink !== 1n || !same(current, owned)) throw review();
           if (commit.body.hdInputs && (withheld || name === commit.body.stagedName))
             await assertDigest({ file, stat: current }, commit.body);
+          checkOwner();
           await fs.unlink(file);
         });
       }
+      step = 'confirm';
+      // A prior listing can include an entry already moved away by the user.
+      // Only an empty, still-owned directory can retire this commit.
+      const remains = await retry(async () => {
+        store.fileHook('beforeCleanupConfirm', { workId });
+        const current = await commitDirectory(layout, commit);
+        const entries = await fs.readdir(current);
+        await commitDirectory(layout, commit);
+        return entries.length > 0;
+      });
+      if (remains) {
+        pending = true;
+        onReview?.(cleanupReason(unowned ? 'unowned' : 'confirm'));
+      }
+      checkOwner();
       delete commit.body.checkpoint;
-      const remains = (await fs.readdir(dir)).length !== 0;
-      pending ||= remains;
       updateCommit(store, commit, remains ? 'cancel-cleanup' : 'cancelled');
-    } catch {
+    } catch (error) {
+      if (stillCurrent && !stillCurrent()) return true;
+      onReview?.(cleanupReason(['NAS_FILE_REVIEW','NAS_FILE_PATH'].includes(error.code) ? 'verify' : step));
       pending = true;
       updateCommit(store, commit, 'cancel-cleanup');
     }
@@ -1472,7 +1787,7 @@ export async function recoverFileCommits({ store, layout, workId, jobId, guard }
             store.db.prepare('SELECT state FROM download_jobs WHERE id=?').get(commit.body.jobId);
           return (
             job &&
-            (!['queued', 'running'].includes(job.state) || !store.canPublishDownload?.(commit.body.jobId))
+            (!['queued', 'running'].includes(job.state) || !store.canPublishDownload?.(commit.body.jobId, commit.body))
           );
         };
         const hdChanged = commit.body.hdInputs && !store.hdCommitCurrent?.(commit);
@@ -1515,7 +1830,8 @@ export async function recoverFileCommits({ store, layout, workId, jobId, guard }
           !['moving', 'hd-withdrawing', 'hd-withheld'].includes(commit.stage)
         )
           markCommitForReview(store, commit);
-        return { id: commit.id, workId: commit.workId, stage: commit.stage, error: fileReason(error) };
+        return { id: commit.id, workId: commit.workId, stage: commit.stage, error: fileReason(error),
+          ...(error instanceof RegisteredFileConflict ? { registeredConflict:true } : {}) };
       }
     });
     if (result) results.push(result);
@@ -1554,6 +1870,10 @@ async function verifyMoveDirectory({ store, layout, commit, where, guard }) {
     guard?.();
     const located = await fileAt(layout.media, portable(homePath(where), item.name));
     if (!same(located.parent.stat, body.before.identity)) throw review();
+    // Only before the rename. A conflict after publication requires recovery.
+    if (where === body.before.home && (!located.stat || !same(located.stat, item.identity) ||
+        Number(located.stat.size) !== item.size || (item.mtimeNs && String(located.stat.mtimeNs) !== item.mtimeNs)))
+      throw registeredConflict(review(), item.identity);
     await assertDigest(located, item);
     verified.push([located.file, located.stat]);
   }
@@ -1634,7 +1954,40 @@ async function applyMove({ store, layout, commit, recoverOnly = false, guard }) 
   return { id: commit.id, workId, stage: commit.stage };
 }
 
-async function writeMetadata({ store, layout, work, home, jobId, signal, guard, reuseMediaProof, verificationLane }) {
+// Only canonical image keys carry an album position. Leave audio, metadata,
+// retained resources and unfamiliar keys in their original slots.
+const numberedImage = row => /^image-(?:0|[1-9]\d*)$/.test(row.key) &&
+  Number.isSafeInteger(Number(row.key.slice(6)));
+export function inImageOrder(rows) {
+  const images = rows.filter(numberedImage);
+  if (images.length < 2) return rows;
+  const byIndex = (a,b) => Number(a.key.slice(6)) - Number(b.key.slice(6));
+  if (!images.some((row,i) => i && byIndex(images[i-1],row)>0)) return rows;
+  images.sort(byIndex);
+  let index = 0;
+  return rows.map(row => numberedImage(row) ? images[index++] : row);
+}
+
+// The only ignorable field is the top-level observation time. Reconstruct the
+// expected bytes with the original time; additions, unknown fields, nested
+// dates, order changes and noncanonical old documents still force publication.
+function canonicalObservation(value) {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
+}
+
+function unchangedExceptObservation(bytes, info) {
+  if (!bytes || !canonicalObservation(info.checkedAt)) return false;
+  let checkedAt;
+  try {
+    checkedAt = JSON.parse(bytes.toString('utf8'))?.checkedAt;
+  } catch {
+    return false;
+  }
+  if (!canonicalObservation(checkedAt)) return false;
+  return bytes.equals(Buffer.from(JSON.stringify({...info, checkedAt}, null, 2), 'utf8'));
+}
+
+async function writeMetadata({ store, layout, work, home, jobId, jobInstanceId, signal, guard, reuseMediaProof, verificationLane }) {
   guard();
   const { id: workId } = work;
   const hdCover = currentHDCover(store.db, workId);
@@ -1664,11 +2017,13 @@ async function writeMetadata({ store, layout, work, home, jobId, signal, guard, 
   if (!reuseMediaProof && verificationLane !== undefined)
     await withWorkFiles(layout, '\0read-media-' + verificationLane, verifyMedia);
   else await verifyMedia();
+  let priorBytes;
   const previous = await resolveResource({
     store,
     layout,
     workId,
     key: 'metadata',
+    onMetadata: bytes => { priorBytes = bytes; },
     verify: true,
     allowMissing: true,
     signal
@@ -1709,11 +2064,20 @@ async function writeMetadata({ store, layout, work, home, jobId, signal, guard, 
     remoteState: work.remoteState,
     sourceStatus: work.sourceStatus,
     checkedAt: work.checkedAt,
-    assets: mediaInfo
+    assets: inImageOrder(mediaInfo)
   };
   const bytes = Buffer.from(JSON.stringify(info, null, 2), 'utf8');
   const sha256 = createHash('sha256').update(bytes).digest('hex');
-  if (!previous?.missing && previous?.sha256 === sha256) return true;
+  if (previous && !previous.missing) {
+    if (previous.sha256 === sha256 || unchangedExceptObservation(priorBytes, info)) return true;
+    // Before 0.4.32 the serializer used the registry's exact ID order.
+    // Reconstruct that specific document, never normalize the file on disk.
+    if (info.assets !== mediaInfo) {
+      const legacy = {...info,assets:mediaInfo};
+      const digest = createHash('sha256').update(JSON.stringify(legacy,null,2)).digest('hex');
+      if (previous.sha256 === digest || unchangedExceptObservation(priorBytes,legacy)) return true;
+    }
+  }
   const stage = await openFileStage({
     store,
     layout,
@@ -1725,6 +2089,7 @@ async function writeMetadata({ store, layout, work, home, jobId, signal, guard, 
     guard
   });
   stage.commit.body.archiveRevision = archiveRevision(store, workId);
+  stage.commit.body.jobInstanceId = jobInstanceId;
   const file = path.join(stage.dir, 'payload.json');
   store.fileHook('beforeFileWrite', { workId, kind: 'metadata', file });
   const existing = await status(file);
@@ -1765,6 +2130,7 @@ export async function finalizeWorkFiles({
   layout,
   workId,
   jobId = 'reconcile',
+  jobInstanceId,
   reuseMediaProof = false,
   verificationLane,
   signal,
@@ -1813,11 +2179,12 @@ export async function finalizeWorkFiles({
       }
       return after;
     });
-    const verifiedMetadata = await writeMetadata({ store, layout, work, home: after, jobId, signal, guard, reuseMediaProof, verificationLane });
+    const verifiedMetadata = await writeMetadata({ store, layout, work, home: after, jobId, jobInstanceId, signal, guard, reuseMediaProof, verificationLane });
     guard();
     return { ...success(), home: after.home, verifiedMetadata };
   } catch (error) {
-    return { ok: false, pending: true, errors: [{ workId, ...fileReason(error) }] };
+    return { ok: false, pending: true, errors: [{ workId, ...fileReason(error) }],
+      ...(error instanceof RegisteredFileConflict ? { registeredConflict:true } : {}) };
   }
 }
 

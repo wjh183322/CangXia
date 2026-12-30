@@ -1,13 +1,16 @@
+import { INDEX_SCHEMA, isIndexTable } from './catalogue-ledger.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
+import { sqlitePath, sqliteScratch } from './sqlite-path.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { openLibrary, inspectLayout, connect, syncDirectory, CURRENT_SCHEMA } from './library.mjs';
+import { openLibrary, inspectLayout, connect, syncDirectory, digestTables, verifyIdentity, CURRENT_SCHEMA } from './library.mjs';
 import { moveExclusive } from './files.mjs';
 import { reconcile } from './legacy-rehearsal.mjs';
 import { child, directory, disjoint, fileProof, segment, validateSeal } from './rehearsal-files.mjs';
 import { preserveBeforeRollback, verifyRestore } from './recovery.mjs';
-import { contentHash, validId } from '../shared/backup-protocol.mjs';
+import { validId } from '../shared/source-identifiers.mjs';
+import { contentHash } from '../shared/content-hash.mjs';
 import {freeze,legacyObservation} from './download-resources.mjs';
 export { sealSource } from './rehearsal-files.mjs';
 
@@ -325,16 +328,15 @@ function populate(db, uid, rows, assets, media) {
 }
 function databaseDigest(db, ...exclude) {
   const hash = createHash('sha256');
-  for (const { name } of db
-    .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
-    .iterate()) {
+  for (const { name,table,order } of digestTables(db)) {
+    if(CURRENT_SCHEMA===INDEX_SCHEMA && isIndexTable(name))continue;
     hash.update(JSON.stringify(name));
     const skip =
       name === 'upgrade_receipts'
         ? ' WHERE operation_id NOT IN (' + exclude.map(() => '?').join(',') + ')'
         : '';
     for (const row of db
-      .prepare('SELECT * FROM "' + name + '"' + skip + ' ORDER BY rowid')
+      .prepare('SELECT * FROM ' + table + skip + ' ORDER BY ' + order)
       .iterate(...(skip ? exclude : [])))
       hash.update(JSON.stringify(row) + '\n');
   }
@@ -345,6 +347,10 @@ export async function verifyImportedTarget(target, previewId, guard = () => {}) 
     db = connect(layout);
   try {
     db.exec('BEGIN');
+    // The receipt covers table rows, not missing indexes or triggers.
+    // Check the live target on the same snapshot before reading the receipt.
+    if (verifyIdentity(db, layout.libraryId) !== CURRENT_SCHEMA)
+      throw Error('导入目标版本已变化，请重新核对。');
     const r = db.prepare('SELECT body FROM upgrade_receipts WHERE operation_id=?').get(previewId);
     if (!r) throw Error('目标已存在且无匹配的迁移批准。');
     const receipt = JSON.parse(r.body),
@@ -383,7 +389,7 @@ export async function importApproved(input) {
   const parent = path.dirname(target),
     scratch = path.join(parent, '.cx-' + previewId.slice(0, 32));
   if (!fs.existsSync(scratch)) {
-    const fresh = fs.mkdtempSync(path.join(parent, '.cangxia-rehearsal-init-'));
+    const fresh = sqliteScratch(path.join(parent, '.cangxia-rehearsal-init-'));
     try {
       const stage = path.join(fresh, 'volume');
       fs.mkdirSync(stage);
@@ -426,7 +432,7 @@ export async function importApproved(input) {
     contentHash(binding.identity) !== contentHash(idOf(fs.statSync(scratch, { bigint: true })))
   )
     throw Error('彩排暂存身份不符。');
-  const lock = new DatabaseSync(lockFile, { timeout: 0 }),
+  const lock = new DatabaseSync(sqlitePath(lockFile), { timeout: 0 }),
     stage = child(scratch, 'volume');
   try {
     lock.exec('BEGIN IMMEDIATE');

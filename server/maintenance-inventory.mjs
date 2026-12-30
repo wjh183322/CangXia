@@ -1,4 +1,4 @@
-import { resolveResource } from './files.mjs';
+import { inImageOrder, resolveResource } from './files.mjs';
 
 export const inventoryReasons = {
   NAS_FILE_MISSING: '已登记文件缺失，可重新核对并补齐。',
@@ -62,7 +62,7 @@ export async function inspectInventory({ store, layout, work, signal, wantedReso
     }
   }
 
-  return { issues, verified, bytes, metadataVerified, resources };
+  return { issues:inImageOrder(issues), verified, bytes, metadataVerified, resources };
 }
 export function inventoryStatus(issues) {
   if (!issues.length) return null;

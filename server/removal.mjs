@@ -69,13 +69,12 @@ function fileBusy(db, id, except = '', also = '') {
     )
     .get(id, id, id, id, except, also);
 }
-export function removalOwnsFiles(db, id) {
-  return !!db
-    .prepare(
-      `SELECT 1 FROM removal_items i JOIN removal_batches b ON b.token=i.token WHERE i.work_id=?
+export function removalOwnsFiles(db, id, statements={}) {
+  statements.removal??=db.prepare(
+    `SELECT 1 FROM removal_items i JOIN removal_batches b ON b.token=i.token WHERE i.work_id=?
     AND b.scope IN ('files','restore-files') AND ((b.state IN ('running','paused','restoring','checking') AND i.state='ready') OR (b.state='checking' AND i.ordinal=json_extract(b.body,'$.manual.ordinal'))) LIMIT 1`
-    )
-    .get(id);
+  );
+  return !!statements.removal.get(id);
 }
 function resource(db, file) {
   const row = db.prepare('SELECT * FROM archive_resources WHERE id=?').get(file.id);

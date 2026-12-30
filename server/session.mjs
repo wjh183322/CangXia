@@ -1,26 +1,88 @@
+import {hasArchiveOwners} from './files.mjs';
+import {backupRuns,backupRunSources,backupRunWorks,removedSightings} from './backup-history.mjs';
+import {createBackupSettings,includeAddedFolders} from './backup-settings.mjs';
+import {controlBackup} from './backup-control-actions.mjs';
+import {beginManualEvidence,recordManualEvidence} from './backup-manual.mjs';
+import {recordCancellation} from './backup-controls.mjs';
+import {publicBackupProgress} from '../shared/backup-progress.mjs';
 import {createRemovalService} from './removal.mjs';
+import {createSelectionSnapshots} from './selection-snapshots.mjs';
+import {createWorkspaceWatch} from './workspace-watch.mjs';
 import {needsDownloadStatusScan} from '../shared/download-status-query.mjs';
 import {useCompletionCache, warmCompletionCache} from './download-resources.mjs';
 import {createMaintenance} from './maintenance.mjs';
-import {prepareTextSearch,useSearchCache,libraryOverview,visibleRecord,catalogueRevision,listWorks,catalogueChoices,cataloguePosition,catalogueDetail,currentSelectionMembers,confirmedSelection,confirmedPage} from './catalogue.mjs';
+import {createCurrentReader} from './maintenance-reader.mjs';
+import {textSource} from './catalogue-revisions.mjs';
+import {prepareTextSearch,preparedLookup,useSearchCache,librarySummary,updateSummaryMedia,catalogueRevision,listWorks,catalogueChoices,interactiveChoices,cataloguePosition,interactivePosition,catalogueDetail,currentSelectionMembers,confirmedSelection,confirmedPage} from './catalogue.mjs';
 import {AdmissionRefresh,admissionThreshold,controlBatches} from './download-batches.mjs';
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { contentHash } from '../shared/backup-protocol.mjs';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { addAbortListener } from 'node:events';
+import { contentHash, sha256 as hash } from '../shared/content-hash.mjs';
 import { nasVersion } from './build-info.mjs';
 import { serverIdentity } from '../shared/server-identity.mjs';
-import { createReadJobs, readState } from './read-jobs.mjs';
+import { createReadJobs, interactiveRead, readState } from './read-jobs.mjs';
 import { historyRuns, historyItems, jobSummary } from './read-history.mjs';
 import { archiveAuthor, boundIdentity, connectedIdentity, createSourceOperations } from './read-sources.mjs';
 import { createReadStore } from './read-store.mjs';
 import { failure } from './service-error.mjs';
 import { isUuid } from './library.mjs';
 
+// Per grant. Only saved ranges already waiting for their first verified
+// bytes can postpone a lookup. A slow reader cannot extend this deadline.
+export function firstBlocks(lease) {
+  const pending = new Set();
+  function begin(signal) {
+    if (signal.aborted) return;
+    const listeners = new Set();
+    pending.add(listeners);
+    const cancel = addAbortListener(signal, done);
+    function done() {
+      if (!pending.delete(listeners)) return;
+      cancel[Symbol.dispose]();
+      for (const notify of listeners) notify();
+      listeners.clear();
+    }
+    return done;
+  }
+  function wait(signal) {
+    if (!pending.size || lease.aborted || signal?.aborted) return;
+    const current = [...pending];
+    return new Promise(resolve => {
+      let left = current.length;
+      const notify = () => { if (!--left) finish(); };
+      const timer = setTimeout(finish, 24);
+      const cancel = addAbortListener(signal ? AbortSignal.any([lease, signal]) : lease, finish);
+      for (const listeners of current) listeners.add(notify);
+      function finish() {
+        clearTimeout(timer);
+        cancel[Symbol.dispose]();
+        for (const listeners of current) listeners.delete(notify);
+        resolve();
+      }
+    });
+  }
+  return { begin, wait };
+}
+
 export const ttlMs = 20_000;
-const hash = (value) => createHash('sha256').update(value).digest('hex');
 const stale = () => failure(403, 'SESSION_LOST', '使用权已失效，请重新连接。');
 export { failure } from './service-error.mjs';
 const invalid = () => failure(400, 'INVALID_REQUEST', '请求参数无效。');
 const conflict = () => failure(409, 'OPERATION_CONFLICT', '操作标识已用于不同的请求。');
+function commandDigest(command){
+  const { operationId, kind, payload, entityVersion } = command;
+  if (
+    !isUuid(operationId) ||
+    typeof kind !== 'string' ||
+    !payload ||
+    Array.isArray(payload) ||
+    typeof payload !== 'object' ||
+    !Number.isSafeInteger(entityVersion) ||
+    entityVersion < 0
+  )
+    throw invalid();
+  return contentHash({ kind: 'command', action: kind, payload, entityVersion });
+}
 function receiptRow(db, accountId, operationId, digest) {
   if (!isUuid(operationId)) throw invalid();
   const row = db.prepare('SELECT * FROM command_receipts WHERE operation_id=?').get(operationId);
@@ -61,15 +123,14 @@ function setTags(db, { payload, entityVersion }) {
   db.prepare('INSERT OR REPLACE INTO entity_versions VALUES (?,?)').run(entity, version + 1);
   return { id, entityVersion: version + 1 };
 }
-function initialState(db, overview) {
-  const count = db.prepare(`SELECT count(*) AS n FROM source_members m JOIN works w ON w.id=m.work_id WHERE source_id='total' AND ${visibleRecord}`).get().n;
+function initialState(revision, overview, count) {
   return {
     version: serverIdentity.version, // Used as the desktop label by protocol-1 clients.
     nasVersion,
     works: [],
-    libraryRevision: catalogueRevision(db),
-    contentRevision: catalogueRevision(db),
-    libraryOverview: overview,
+    libraryRevision: revision,
+    contentRevision: revision,
+    libraryOverview: {...overview,counts:{...overview.counts}},
     mediaCount:overview.mediaCount,
     collections: [{ id: '__all__', name: '总收藏', added: true, count }],
     members: { __all__: [] },
@@ -85,18 +146,77 @@ export function createSessionService({
   now = () => performance.now(),
   source,
   readDelay,
+  ownsInteractiveRead=interactiveRead,
+  onReadEvidence,
+  backupProgress,
+  onBackupControl,
+  backupWallTime,
   downloads,
   removalFiles,
   commands = {},
+  catalogueIndex,
   catalogueActions = {},
   queries = {}
 }) {
+  // A projection is local to the service's open library, never a query option.
+  if (catalogueIndex && (catalogueIndex.library !== library || typeof catalogueIndex.current !== 'function'))
+    throw Error('Catalogue index must belong to this library.');
   const bootId = randomUUID(),
     libraryId = library.libraryId;
+  const settings=typeof onBackupControl==='function' && createBackupSettings({library,source,now,wallTime:backupWallTime});
   const removal=createRemovalService({library,files:removalFiles??(downloads?.store&&downloads)});
   const maintenance=createMaintenance({library,downloads});
+  const currentReader=createCurrentReader(library,maintenance.finishCurrent);
   const discovery = createSourceOperations();
-  const jobs = createReadJobs({ source, readDelay, archive: downloads?.archive });
+  // Derive ownership only after validating the lease. Neither command payloads
+  // nor extra grant fields choose the execution role or shape its lifetime.
+  const readOwner = grant => ({ bootId, generation: grant.generation });
+  const jobs = createReadJobs({
+    source, readDelay, archive: downloads?.archive, ownsBatch: ownsInteractiveRead,
+    onReadStart:onReadEvidence?undefined:beginManualEvidence, onReadEvidence:onReadEvidence??recordManualEvidence
+  });
+  const selections=createSelectionSnapshots(library);
+  // Optional in-memory snapshot, scoped to this library and authenticated
+  // account. No provider means no capability, listener or status work.
+  const progressFor=typeof backupProgress==='function' && backupProgress.constructor?.name!=='AsyncFunction' ? who=>{
+    try{
+      const state=backupProgress({libraryId,accountId:who.accountId});
+      if(typeof state?.then==='function'){
+        Promise.resolve(state).catch(()=>{});
+        return null;
+      }
+      return publicBackupProgress(state);
+    }catch{return null;}
+  } : null;
+  const workspaceWatch=createWorkspaceWatch({downloads,source,progressFor});
+  // Pair at most one live total search and one author scan. Both must
+  // finish a private, grant-checked transaction first. The symbol selects
+  // an idle handle only. Neither a transaction nor its answers are shared.
+  let readerPair;
+  async function catalogueReads(who,grant,run,kind) {
+    let owner=library.releaseReader?Symbol():undefined;
+    try {
+      return await run(fn=>{
+        const observe=catalogueIndex?.onCatalogueRead;
+        const start=observe&&performance.now();
+        const value=service.read(who,grant,fn,owner);
+        if(observe)observe(performance.now()-start);
+        if(kind&&owner&&localGrant){
+          if(!readerPair)readerPair={kind,owner};
+          else if(!readerPair.taken&&readerPair.kind!==kind){
+            library.releaseReader(owner);
+            readerPair.taken=true;
+            owner=readerPair.owner;
+          }
+          kind=undefined;
+        }
+        return value;
+      });
+    } finally {
+      if(readerPair?.owner===owner)readerPair=undefined;
+      library.releaseReader?.(owner);
+    }
+  }
   const previews=new Map(),previewTtl=120000;
   const stalePreview=()=>failure(409,'STALE_SELECTION','预览已失效，请重新选择并预览。');
   function discardPreview(id){
@@ -163,7 +283,7 @@ export function createSessionService({
     let resolveMembers;
     if(!direct&&revision!==entry.revision){
       resolveMembers=(ids,versions)=>{
-        const epoch=library.searchRevision(revision);
+        const epoch=library.selectionRevision(revision);
         const saved=prepared?.membership;
         const reuse=saved && saved.epoch===epoch;
         const dirty=reuse?ids.filter(id=>!saved.versions.has(id)||saved.versions.get(id)!==versions.get(id)):ids;
@@ -186,7 +306,9 @@ export function createSessionService({
   }
   const exportsByGrant = new Map();
   const completionCache = new Map();
-  const textSearches = new Map();
+  const completedSteps = new Map();
+  const textSearches = { matches: new Map(), projection: null, catalogueIndex, mayHint: library.mayHintText };
+  const textScans = new Map();
   const statusScans = new Map();
   function sourceAccount(db) {
     const identity = connectedIdentity(db, source);
@@ -205,16 +327,19 @@ export function createSessionService({
     exportsByGrant.set(token,{generation:grant.generation,query});
     return {token,count:query.count,revision:query.revision};
   }
-  let overviewCache;
+  let overviewCache, overviewTimer;
   const authorChoices = {};
+  let interactiveChoiceCache={};
   const customActions=catalogueActions;
   const batchScopes=new Map([['download','unsaved'],['download-missing','missing'],['repair','repair'],['repair-cover','repair-cover'],['audio','audio']]);
   if(downloads) catalogueActions={download:(db,ids)=>downloads.enqueue(db,ids,'unsaved'),
     'flat-download':confirmExport, 'download-missing':(db,ids)=>downloads.enqueue(db,ids,'missing'),repair:(db,ids)=>downloads.enqueue(db,ids,'repair'),'repair-cover':(db,ids)=>downloads.enqueue(db,ids,'repair-cover'),audio:(db,ids)=>downloads.enqueue(db,ids,'audio'),...catalogueActions};
   const mutations = new Map(
     Object.entries({
-      'start-read': jobs.start,
-      'control-read': jobs.control,
+      ...(settings&&{'save-backup-plan':settings.save}),
+      'control-backup': (db,{payload}) => controlBackup(db,libraryId,payload),
+      'start-read': (db,cmd,{grant}) => jobs.start(db,cmd,readOwner(grant)),
+      'control-read': (db,cmd,{grant}) => jobs.control(db,cmd,readOwner(grant)),
       'clear-read-history': (db) => {
         db.exec(
           "UPDATE read_batches SET hidden=1 WHERE status IN ('complete','stopped','continued'); DELETE FROM read_legacy_runs"
@@ -234,6 +359,7 @@ export function createSessionService({
           )
             throw invalid();
         }
+        if(settings)includeAddedFolders(db,uid);
         return { added: true };
       },
       ...(downloads&&{
@@ -252,7 +378,10 @@ export function createSessionService({
           const result=downloads.control(db,{action,ids});
           return {...result,cancelled:result.cancelled+stopped};
         },
-        'control-download':(db,{payload})=>downloads.control(db,payload)
+        'control-download':(db,{payload,operationId})=>{
+          const apply=()=>downloads.control(db,payload);
+          return payload.action==='cancel'?recordCancellation(db,operationId,apply).result:apply();
+        }
       }),
       'set-tags': setTags,
       'archive-author':archiveAuthor,
@@ -279,6 +408,19 @@ export function createSessionService({
   );
   const reads = new Map(
     Object.entries({
+      ...(settings&&{
+        'backup-plan':(db,input,{who})=>{
+          const result=settings.query(db);
+          if(progressFor && input?.backupProgress===1)
+            result.backupProgress=result.bound && result.plan?.enabled ? progressFor(who) : null;
+          return result;
+        },
+        'preview-backup-plan':settings.preview,
+        'backup-runs':(db,payload)=>backupRuns(db,libraryId,payload),
+        'backup-run-sources':(db,payload)=>backupRunSources(db,libraryId,payload),
+        'backup-run-works':(db,payload)=>backupRunWorks(db,libraryId,payload),
+        'backup-removed':(db,payload)=>removedSightings(db,libraryId,payload)
+      }),
       ...(downloads&&{'download-selection':(db,input,owner)=>{
         return downloads.previewQuery(db,confirmedSelection(db,input,owner,{paged:true,preview:true}));
       },'download-page':downloads.page,'download-batch':downloads.batchPage,'preview-download':(db,{workIds})=>({...downloads.preview(db,workIds),revision:catalogueRevision(db)})}),
@@ -291,24 +433,38 @@ export function createSessionService({
         return page;
       },
       'work-detail': catalogueDetail,
+      ...selections.queries,
       'list-works': listWorks,
       'catalogue-position': cataloguePosition,
       'catalogue-choices': (db, input, owner) => catalogueChoices(db, input, owner, authorChoices),
       'resolve-selection': confirmedSelection,
       'read-job': (db, { jobId }) => {
-        const job = jobSummary(db, jobId);
-        return { ...job, organizing: job.status === 'finalizing' && jobs.working(jobId), libraryRevision: catalogueRevision(db), sourceAccount: sourceAccount(db) };
+        const job = jobSummary(db, jobId, { completed: completedSteps });
+        const organizing = job.status === 'finalizing' && jobs.working(jobId);
+        const progress = (job.running || organizing) && jobs.archiveProgress(jobId);
+        const batch = (job.running || organizing) && jobs.batchProgress(jobId);
+        return { ...job, organizing, ...(progress && { archiveProgress:progress }),
+          ...(batch && { batchArchiveProgress:batch }),
+          libraryRevision: catalogueRevision(db), sourceAccount: sourceAccount(db) };
       },
-      'history-runs': historyRuns,
+      'history-runs': (db, input) => historyRuns(db, input, completedSteps),
       'history-items': historyItems,
-      state: (db) => {
+      state: (db, input, {grant,queueStamp,who}) => {
         const revision = catalogueRevision(db);
-        if (overviewCache?.revision !== revision) overviewCache = {revision, value: libraryOverview(db)};
-        const state = initialState(db, overviewCache.value);
-        if(downloads){Object.assign(state, downloads.states(db));state.storage.sharedAudio=true;}
+        const key=library.summaryRevision(revision);
+        if (overviewCache?.key!==key || overviewCache.generation!==grant.generation) {
+          const prior=overviewCache?.generation===grant.generation ? overviewCache : null;
+          const changes=library.takeMediaChanges(prior?.key,revision);
+          const updated=updateSummaryMedia(db,prior,changes);
+          overviewCache=updated ? {...updated,key} : {key,generation:grant.generation,...librarySummary(db,revision)};
+        }
+        const state = initialState(revision,overviewCache.value,overviewCache.count);
+        if(downloads){Object.assign(state, downloads.states(db,queueStamp,grant.bootId+':'+grant.generation));state.storage.sharedAudio=true;}
         state.account = sourceAccount(db);
         state.collector.connected = !!state.account;
-        return readState(db, state);
+        if(progressFor && input?.backupProgress===1)state.backupProgress=progressFor(who);
+        if(input?.catalogueVersions===1)state.catalogueVersions=library.catalogueVersions(revision);
+        return readState(db, state, completedSteps, overviewCache.sources, ownsInteractiveRead);
       },
       ...removal.queries,
       ...maintenance.queries,
@@ -318,24 +474,25 @@ export function createSessionService({
   let localGrant,
     timer,
     closed = false;
-  library.write(db=>db.exec("UPDATE removal_batches SET state='paused' WHERE state='running'; UPDATE removal_batches SET state=json_extract(body,'$.manual.prior'),body=json_set(json_remove(body,'$.manual'),'$.reason','上次原位核对中断，请打开文件清单重新核对该项。') WHERE state='checking'"));
-  library.write((db) =>
-    db
-      .prepare(
-        `INSERT INTO interactive_lease VALUES(1,?,0,NULL)
-    ON CONFLICT(singleton) DO UPDATE SET boot_id=excluded.boot_id,holder=NULL`
-      )
-      .run(bootId)
-  );
+  // A failed boot must not change jobs while the prior lease is still valid.
+  library.write(db=>{
+    db.exec(`UPDATE removal_batches SET state='paused' WHERE state='running';
+      UPDATE removal_batches SET state=json_extract(body,'$.manual.prior'),
+        body=json_set(json_remove(body,'$.manual'),'$.reason','上次原位核对中断，请打开文件清单重新核对该项。')
+        WHERE state='checking'`);
+    db.prepare(`INSERT INTO interactive_lease VALUES(1,?,0,NULL)
+      ON CONFLICT(singleton) DO UPDATE SET boot_id=excluded.boot_id,holder=NULL`).run(bootId);
+  });
   function current(db) {
+    return leaseRow(db.prepare('SELECT * FROM interactive_lease WHERE singleton=1').get());
+  }
+  function leaseRow(row) {
     if (closed) throw stale();
-    const row = db.prepare('SELECT * FROM interactive_lease WHERE singleton=1').get();
     if (row.boot_id !== bootId) throw stale();
     const holder = JSON.parse(row.holder);
     return { generation: row.generation, holder: holder && now() < holder.until ? holder : null };
   }
-  function checked(db, who, grant) {
-    const { holder, generation } = current(db);
+  function verifyGrant({holder,generation}, who, grant) {
     if (
       !holder ||
       !grant ||
@@ -352,24 +509,111 @@ export function createSessionService({
       !timingSafeEqual(Buffer.from(holder.digest, 'hex'), Buffer.from(hash(grant.proof), 'hex'))
     )
       throw stale();
-    useSearchCache(db, textSearches, library.searchRevision);
+    return holder;
+  }
+  function checked(db, who, grant) {
+    const holder = verifyGrant(current(db), who, grant);
+    useSearchCache(db, textSearches, library.searchRevision,library.viewRevision);
     useCompletionCache(db, completionCache);
     return holder;
   }
+  // A reader key only selects an idle handle. It never authorizes a read.
+  // Both grant checks in service.read and the file checks still run each time.
+  let mediaBatch;
+  function clearMediaBatch(){
+    if(!mediaBatch)return;
+    const {owner,expiry}=mediaBatch;
+    mediaBatch=undefined;
+    clearTimeout(expiry);
+    library.releaseReader(owner);
+  }
+  function mediaOwner(who,grant,kind){
+    const lease=localGrant;
+    if(!library.mediaReader || !lease || lease.controller.signal.aborted || !grant ||
+       who.accountId!==lease.accountId || who.deviceId!==lease.deviceId ||
+       grant.accountId!==lease.accountId || grant.deviceId!==lease.deviceId ||
+       grant.instanceId!==lease.instanceId || grant.generation!==lease.generation ||
+       grant.bootId!==bootId || grant.libraryId!==libraryId ||
+       typeof grant.proof!=='string' || !/^[0-9a-f]{64}$/.test(grant.proof) ||
+       !timingSafeEqual(Buffer.from(grant.proof),Buffer.from(lease.proof)))return;
+    if(!mediaBatch || mediaBatch.kind!==kind || mediaBatch.uses>=6 || performance.now()>=mediaBatch.until){
+      clearMediaBatch();
+      const owner=library.mediaReader();
+      const expiry=setTimeout(()=>{if(mediaBatch?.owner===owner)clearMediaBatch();},16);
+      expiry.unref();
+      mediaBatch={owner,kind,expiry,until:performance.now()+16,uses:0};
+    }
+    mediaBatch.uses++;
+    return mediaBatch.owner;
+  }
   function forget() {
+    if(readerPair){
+      library.releaseReader(readerPair.owner);
+      readerPair=undefined;
+    }
+    clearMediaBatch();
     clearTimeout(timer);
+    selections.clear();
+    if(settings)settings.forget();
     for(const id of previews.keys())discardPreview(id);
     exportsByGrant.clear();
-    textSearches.clear();
+    completedSteps.clear();
+    authorChoices.key=undefined;
+    authorChoices.authors=undefined;
+    authorChoices.groups=undefined;
+    interactiveChoiceCache={};
+    textSearches.rangeStarts = undefined;
+    textSearches.matches.clear();
+    textSearches.counts?.clear();
+    textSearches.projection = null;
+    clearTimeout(textSearches.interrupted?.timer);
+    textSearches.interrupted = null;
+    clearTimeout(overviewTimer);
+    overviewTimer=undefined;
+    overviewCache=undefined;
+    textScans.clear();
     statusScans.clear();
     completionCache.clear();
     localGrant?.controller.abort();
+    workspaceWatch.clear();
+    library.clearCatalogueVersions?.();
     localGrant = null;
   }
-  function watch(grant, until) {
+  // Prepare only the aggregate already cached by state. A normal state
+  // request still checks its revision and reads live account and queue data.
+  function prepareWorkspaceOverview(lease) {
+    if (closed || localGrant !== lease || overviewCache) return;
+    try {
+      if (downloads?.hasActiveWork?.() || (catalogueIndex && !catalogueIndex.idleForOverview?.())) return;
+      const summary = service.read(lease, lease, db => {
+        if (db.prepare("SELECT 1 FROM read_batches WHERE status='running'").get() ||
+            !db.prepare('SELECT 1 FROM works LIMIT 1 OFFSET 8192').get()) return;
+        // A timer can start writing memberships before the window asks for state.
+        if (db.prepare("SELECT 1 FROM backup_runs WHERE state='claimed'").get() ||
+            db.prepare('SELECT 1 FROM backup_plans WHERE enabled=1 AND recovery_required=0 AND next_at<=? LIMIT 1')
+              .get((backupWallTime ?? Date.now)() + ttlMs)) return;
+        const revision = catalogueRevision(db);
+        return { key: library.summaryRevision(revision), generation: lease.generation, ...librarySummary(db, revision) };
+      });
+      if (summary && localGrant === lease && !overviewCache) overviewCache = summary;
+    } catch {
+      // Speculation cannot fail an acquisition. The real request retries
+      // through the normal checked read and reports any persistent failure.
+    }
+  }
+  function watch(grant, until, prepareOverview) {
     if (localGrant?.generation !== grant.generation) {
       forget();
       localGrant = { ...grant, controller: new AbortController() };
+      // Old streams may still be unwinding when a different lease starts.
+      catalogueIndex?.onLease?.(localGrant.controller.signal);
+      // Give ordinary launches and queued writes the first turn. Only
+      // overlap a slow window load. The state handler never awaits this.
+      if (prepareOverview === 1)
+        overviewTimer = setTimeout(prepareWorkspaceOverview, 400, localGrant).unref();
+      interactiveChoiceCache.catalogueIndex = catalogueIndex;
+      textSearches.rangeStarts = interactiveChoiceCache.rangeStarts = { active: 0 };
+      if (catalogueIndex) Object.assign(textSearches.rangeStarts, firstBlocks(localGrant.controller.signal));
     }
     clearTimeout(timer);
     // Also notice a competing service boot while a stream is already open.
@@ -390,10 +634,11 @@ export function createSessionService({
     status() {
       return {
         protocolVersion: serverIdentity.protocolVersion,
+        capabilities:{workspaceWatch:1,prepareOverview:1,catalogueVersions:1,...(settings&&{backupPlans:1,backupHistory:1}),...(progressFor && {backupProgress:1})},
         occupied: library.read((db) => !!current(db).holder)
       };
     },
-    acquire(who, { libraryId: expected, deviceId, instanceId, operationId }) {
+    acquire(who, { libraryId: expected, deviceId, instanceId, operationId, prepareOverview }) {
       if (expected != null && expected !== libraryId)
         throw failure(409, 'LIBRARY_CHANGED', 'NAS 资料库身份已更换，请核对连接设置。');
       if (deviceId !== who.deviceId || !isUuid(instanceId) || !isUuid(operationId)) throw invalid();
@@ -428,11 +673,14 @@ export function createSessionService({
         save(db, who.accountId, operationId, digest, { generation });
         return { grant: { ...who, libraryId, bootId, generation, instanceId, proof, ttlMs }, until };
       });
-      watch(result.grant, result.until);
+      watch(result.grant, result.until, prepareOverview);
       return result.grant;
     },
     renew(who, grant) {
-      const until = library.write((db) => {
+      const until = library.renewObservedLease?.(row => {
+        verifyGrant(leaseRow(row), who, grant);
+        return now() + ttlMs;
+      }, hasArchiveOwners(downloads?.store?.db) ? downloads.store : undefined) ?? library.write((db) => {
         const holder = checked(db, who, grant);
         holder.until = now() + ttlMs;
         db.prepare('UPDATE interactive_lease SET holder=? WHERE singleton=1').run(JSON.stringify(holder));
@@ -472,13 +720,13 @@ export function createSessionService({
       if (localGrant?.generation === grant.generation) forget();
       return result;
     },
-    read(who, grant, fn) {
+    read(who, grant, fn, owner) {
       return library.read((db) => {
         checked(db, who, grant);
         const value = fn(db);
         checked(db, who, grant);
         return value;
-      });
+      },owner);
     },
     readStore(who, grant) {
       return createReadStore({ session: service.sourceSession(who, grant), browser: source });
@@ -490,10 +738,11 @@ export function createSessionService({
         return response;
       });
     },
-    sourceSession(who, grant) {
-      const signal = service.signal(who, grant);
+    sourceSession(who, grant, media = false) {
+      const signal = service.signal(who, grant, media ? mediaOwner(who,grant,'grant') : undefined);
       return {
         signal,
+        rangeStarts: textSearches.rangeStarts,
         guard: (db) => checked(db, who, grant),
         read: (fn) => service.read(who, grant, fn),
         write: (fn) =>
@@ -505,20 +754,42 @@ export function createSessionService({
           })
       };
     },
-    signal(who, grant) {
-      service.read(who, grant, () => null);
+    // Admission hints never grant access or return cached results. Normal
+    // reads still verify the lease, filter and revision on the main library.
+    admission(who, grant, request, first, includeText=false) {
+      return service.read(who, grant, db => ({
+        lease: localGrant.controller.signal,
+        prepared: preparedLookup(db, {who,grant}, request, interactiveChoiceCache, first, includeText?textSearches.projection:undefined)
+      }));
+    },
+    signal(who, grant, owner) {
+      service.read(who, grant, () => null, owner);
       return localGrant.controller.signal;
     },
-    query(who, grant, { kind, payload }, expectedRevision) {
-      return service.read(who, grant, (db) => {
-        if (expectedRevision !== undefined && library.searchRevision(catalogueRevision(db)) !== expectedRevision)
+    query(who, grant, { kind, payload, gridCovers }, expectedRevision) {
+      const queueStamp=kind==='state' ? downloads?.queueReadStamp?.() : undefined;
+      const result = service.read(who, grant, (db) => {
+        if (expectedRevision !== undefined && library.searchRevision(catalogueRevision(db),textSource(payload.source)) !== expectedRevision)
           throw failure(409, 'CATALOGUE_CHANGED', '资料库已变化，请重新核对选择。');
         const run = reads.get(kind);
         if (!run) throw failure(404, 'UNKNOWN_QUERY', '服务不支持此查询。');
-        return run(db, payload, { who, grant });
-      });
+        return run(db, payload, { who, grant, queueStamp });
+      }, kind==='work-detail' && !Object.hasOwn(queries,kind) ? mediaOwner(who,grant,'detail') : undefined);
+      if (kind === 'list-works' && gridCovers === true && localGrant && downloads?.cardPreviews) {
+        // Let the HTTP response go first: starting a child process can itself
+        // take several milliseconds. Never borrow a later client's lease.
+        const signal = localGrant.controller.signal;
+        setImmediate(() => downloads.cardPreviews.warm(result.items, signal));
+      }
+      return result;
     },
     async interactiveQuery(who, grant, request, signal) {
+      if(request.kind==='watch-state')return workspaceWatch.watch(service,who,grant,request.payload,signal);
+      if(settings && library.observeReader && request.kind==='backup-removed' && !Object.hasOwn(queries,request.kind))
+        return currentReader.sightings(service,who,grant,request.payload,signal);
+      if(library.observeReader && !Object.hasOwn(queries,request.kind) &&
+         (request.kind==='check-current' || (request.kind==='validate-check-selection' && request.payload?.view==='current')))
+        return currentReader.run(service,who,grant,request,signal);
       const tokenPreview = downloads && request.payload?.admissionPreview === true &&
         ['download-selection','preview-download'].includes(request.kind);
       if (tokenPreview) {
@@ -528,7 +799,8 @@ export function createSessionService({
         signal?.throwIfAborted();
         return previewAdmission(who,grant,request.kind,request.payload,signal);
       }
-      if (downloads && needsDownloadStatusScan(request.kind, request.payload)) {
+      const snapshot=['freeze-selection','refresh-selection'].includes(request.kind);
+      if (downloads && needsDownloadStatusScan(snapshot?'resolve-selection':request.kind, request.payload)) {
         service.signal(who, grant);
         const source = request.payload?.source ?? 'total';
         let scan = statusScans.get(source);
@@ -547,27 +819,107 @@ export function createSessionService({
         await scan.promise;
       }
       signal?.throwIfAborted();
-      if (!['list-works','catalogue-choices','catalogue-position','resolve-selection','download-selection'].includes(request.kind) ||
+      if(request.kind==='catalogue-position' && reads.get(request.kind)===cataloguePosition &&
+          request.payload && request.payload.filter===undefined)
+        return catalogueReads(who,grant,read=>interactivePosition(read,request.payload,{who,grant},signal));
+      if(request.kind==='catalogue-choices' && !Object.hasOwn(queries,request.kind) &&
+          ['authors','tags','myTags'].includes(request.payload?.kind)){
+        const {kind,source,filter,revision}=request.payload;
+        const plain=kind==='authors'&&source==='total'&&filter===undefined&&revision==null;
+        return catalogueReads(who,grant,async read=>{
+          const input=request.payload.kind==='myTags'?{source:'library',...request.payload}:request.payload;
+          const revision=input.filter?.query ? await prepareTextSearch(read,input,textSearches,signal,library.searchRevision,textScans) : undefined;
+          return interactiveChoices(read,input,{who,grant},signal,interactiveChoiceCache,revision);
+        },plain&&'authors');
+      }
+      if ((!snapshot && !['list-works','catalogue-choices','catalogue-position','resolve-selection','download-selection'].includes(request.kind)) ||
           !request.payload?.filter?.query) return service.query(who, grant, request);
-      const input = request.kind === 'catalogue-choices' && request.payload.kind === 'myTags'
-        ? {source:'library', ...request.payload} : request.payload;
+      const input = request.payload;
       // Browse against the latest text after an edit. Selected scopes keep their
       // original revision. Each attempt yields before evaluating its first slice.
-      const maxAttempts = request.kind === 'list-works' && input.revision == null ? 3 : 1;
-      for (let attempt = 1; ; attempt++) {
+      let retries = request.kind === 'list-works' && input.revision == null ? 2 : 0;
+      let pageHint = retries && reads.get(request.kind) === listWorks ? {} : null;
+      const continueAfter=retries&&library.unchangedTextPrefix ? (before,after,cursor,member)=>{
+        if(!retries||!library.unchangedTextPrefix(before,after,cursor,member))return false;
+        retries--;
+        return true;
+      } : undefined;
+      for (;;) {
         try {
-          const expectedRevision = await prepareTextSearch(fn => service.read(who, grant, fn), input, textSearches, signal, library.searchRevision);
+          const prepare=read=>prepareTextSearch(read,input,textSearches,signal,library.searchRevision,
+            request.kind==='list-works'?textScans:undefined,continueAfter,library.observeMemberScan,pageHint);
+          const expectedRevision=request.kind==='list-works'
+            ? await catalogueReads(who,grant,prepare,pageHint&&input.source==='total'&&'search')
+            : await prepare(fn=>service.read(who,grant,fn));
           signal?.throwIfAborted();
+          if (pageHint?.retained && !pageHint.retained()) {
+            pageHint = null;
+            continue;
+          }
           return service.query(who, grant, request, expectedRevision);
         } catch (error) {
           signal?.throwIfAborted();
-          if (error.code !== 'CATALOGUE_CHANGED' || attempt >= maxAttempts) throw error;
+          if (error.code !== 'CATALOGUE_CHANGED' || !retries) throw error;
+          // A stale hint has not started a scan. Prepare normally once
+          // without reducing the existing retry budget for live edits.
+          if (pageHint?.retained) {
+            pageHint = null;
+            continue;
+          }
+          pageHint = null;
+          retries--;
         }
       }
     },
-    async interactiveCommand(who,grant,command){
+    async interactiveCommand(who,grant,command,signal){
+      if(settings && command.kind==='save-backup-plan'){
+        const intent=structuredClone(command),digest=commandDigest(intent);
+        const read=fn=>service.read(who,grant,fn);
+        const saved=read(db=>receiptRow(db,who.accountId,intent.operationId,digest));
+        if(saved)return saved;
+        const lease=service.signal(who,grant);
+        const lifetime=signal?AbortSignal.any([signal,lease]):lease;
+        const prepared=await settings.prepare(read,intent,grant,db=>checked(db,who,grant),lifetime);
+        lifetime.throwIfAborted();
+        return service.command(who,grant,intent,prepared);
+      }
+      if(['start-check','retry-repair'].includes(command.kind) && command.payload?.selection?.view==='current'){
+        const intent=structuredClone(command);
+        const digest=commandDigest(intent);
+        const saved=service.read(who,grant,db=>receiptRow(db,who.accountId,intent.operationId,digest));
+        if(saved)return saved;
+        if(intent.kind==='retry-repair'){
+          const report=service.read(who,grant,db=>maintenance.repairReport(db,intent.payload,{who,grant}));
+          if(!report.all && report.ids.length<=512)return service.command(who,grant,intent);
+          return currentReader.run(service,who,grant,{kind:'repair-targets',payload:report},
+            undefined,repairPlan=>service.command(who,grant,intent,{repairPlan}));
+        }
+        const {kind,selection}=intent.payload;
+        if(!downloads || !library.observeReader || !['files','source'].includes(kind) ||
+          Object.keys(intent.payload).some(key=>key!=='kind' && key!=='selection'))
+          throw failure(400,'INVALID_CHECK','检查范围或参数无效。');
+        return currentReader.run(service,who,grant,{kind:'validate-check-selection',payload:selection},
+          undefined,(currentTargets,commonVersions)=>service.command(who,grant,intent,{currentTargets,commonVersions}));
+      }
       const direct=command.kind==='enqueue-download';
       const previewId=direct?command.payload?.previewId:command.kind==='catalogue-action'&&command.payload?.selection?.previewId;
+      const selection=command.payload?.selection;
+      if(selection?.filter?.query && (
+        (command.kind==='catalogue-action'&&!Object.hasOwn(selection,'previewId')) ||
+        command.kind==='preview-removal' ||
+        (command.kind==='start-check'&&!selection.id&&!selection.view)
+      )){
+        const intent=structuredClone(command),input=intent.payload.selection;
+        const cold=service.read(who,grant,db=>
+          !receiptRow(db,who.accountId,intent.operationId,commandDigest(intent)) &&
+          confirmedSelection(db,input,{who,grant},{checkSearch:true}).needsSearch);
+        if(cold){
+          await catalogueReads(who,grant,read=>prepareTextSearch(read,input,textSearches,signal,library.searchRevision));
+          signal?.throwIfAborted();
+        }
+        // Recheck the receipt, lease, selection and count inside the writer.
+        return service.command(who,grant,intent,{requireSearch:true});
+      }
       if(!previewId)return service.command(who,grant,command);
       const prepared={changes:new Map()};
       for(let attempt=1;;attempt++){
@@ -596,22 +948,16 @@ export function createSessionService({
       }
     },
     command(who, grant, command, prepared) {
+      let replay = false;
       const receipt = library.write((db) => {
         checked(db, who, grant);
-        const { operationId, kind, payload, entityVersion } = command;
-        if (
-          !isUuid(operationId) ||
-          typeof kind !== 'string' ||
-          !payload ||
-          Array.isArray(payload) ||
-          typeof payload !== 'object' ||
-          !Number.isSafeInteger(entityVersion) ||
-          entityVersion < 0
-        )
-          throw invalid();
-        const digest = contentHash({ kind: 'command', action: kind, payload, entityVersion });
+        const {operationId,kind,payload}=command;
+        const digest=commandDigest(command);
         const saved = receiptRow(db, who.accountId, operationId, digest);
-        if (saved) return saved;
+        if (saved) {
+          replay = true;
+          return saved;
+        }
         const run = mutations.get(kind);
         if (!run) throw failure(404, 'UNKNOWN_COMMAND', '服务不支持此操作。');
         if (
@@ -626,11 +972,13 @@ export function createSessionService({
       });
       const previewId=command.kind==='catalogue-action'?command.payload.selection?.previewId:command.kind==='enqueue-download'?command.payload.previewId:null;
       if(previewId)discardPreview(previewId);
+      if(settings && command.kind==='save-backup-plan')settings.consume(command.payload.previewId);
+      if(!replay && ['control-backup','save-backup-plan'].includes(command.kind))onBackupControl?.(receipt);
       removal.wake(receipt);
       if(command.kind==='mark-source-unavailable')downloads?.stopUnavailable(receipt.workId);
       if(['start-check','retry-repair','control-check'].includes(command.kind))maintenance.wake(receipt,service.sourceSession(who,grant));
       if (['start-read', 'control-read'].includes(command.kind))
-        jobs.wake(service.sourceSession(who, grant), grant, receipt.jobId);
+        jobs.wake(service.sourceSession(who, grant), readOwner(grant), receipt.jobId, replay);
       if(downloads && !(command.kind==='catalogue-action' && command.payload.action==='flat-download') && ['authorize-download-batch','enqueue-download','control-audio','control-download','catalogue-action','set-tags','archive-author','add-folders'].includes(command.kind))void downloads.run().catch(()=>{});
       return receipt;
     },
@@ -640,7 +988,7 @@ export function createSessionService({
     close() {
       closed = true;
       forget();
-      return Promise.all([removal.close(),maintenance.close()]);
+      return Promise.all([removal.close(),maintenance.close(),currentReader.close()]);
     }
   };
   return service;

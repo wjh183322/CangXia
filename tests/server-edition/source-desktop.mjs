@@ -1,5 +1,6 @@
 import { app, BrowserWindow, powerMonitor, shell } from 'electron';
 import assert from 'node:assert/strict';
+import { requestedVisible } from './hidden-desktop.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -94,7 +95,7 @@ app.whenReady().then(async () => {
     const config = JSON.parse(fs.readFileSync(path.join(root, 'connection.json'), 'utf8'));
     const epoch = await js(gate, 'window.cangxia.serverSession().then(s=>s.epoch)');
     await js(gate, `window.cangxia.serverConnect(${JSON.stringify(config)},${epoch})`);
-    let win = await waitFor(() => BrowserWindow.getAllWindows().find((w) => w !== gate && w.isVisible()));
+    let win = await waitFor(() => BrowserWindow.getAllWindows().find((w) => w !== gate && requestedVisible(w)));
     await waitFor(() => js(win, '!!document.querySelector(".account-button:not(:disabled)")'));
     await js(win, 'document.querySelector(".account-button").click()');
     const scenario = (name) => fs.writeFileSync(path.join(root, 'scenario'), name);
@@ -124,7 +125,7 @@ app.whenReady().then(async () => {
     await waitFor(() => js(win, '!!document.querySelector(\'img[alt="抖音官方登录二维码"]\')'));
     assert.ok(await js(win,"[...document.querySelectorAll('button')].some(b=>b.textContent==='在独立窗口查看验证')"));
     await js(win,"[...document.querySelectorAll('button')].find(b=>b.textContent==='在独立窗口查看验证').click()");
-    const detached=await waitFor(()=>BrowserWindow.getAllWindows().find(w=>w!==win&&w!==gate&&w.isVisible()));
+    const detached=await waitFor(()=>BrowserWindow.getAllWindows().find(w=>w!==win&&w!==gate&&requestedVisible(w)));
     await waitFor(()=>js(detached,"!!document.querySelector('img[alt=抖音官方登录二维码]')"));
     await assert.rejects(js(detached,'window.cangxia.state()'),/无使用权/);
     scenario('confirm');
@@ -155,10 +156,10 @@ app.whenReady().then(async () => {
     async function reconnect(phase) {
       scenario(phase);
       void js(win, 'window.cangxia.serverRelease()').catch(() => {});
-      await waitFor(() => win.isDestroyed() && gate.isVisible());
+      await waitFor(() => win.isDestroyed() && requestedVisible(gate));
       const nextEpoch = await js(gate, 'window.cangxia.serverSession().then(s=>s.epoch)');
       await js(gate, `window.cangxia.serverConnect(${JSON.stringify(config)},${nextEpoch})`);
-      win = await waitFor(() => BrowserWindow.getAllWindows().find(w => w !== gate && w.isVisible()));
+      win = await waitFor(() => BrowserWindow.getAllWindows().find(w => w !== gate && requestedVisible(w)));
     }
     const recoveries = phase => fs.readFileSync(path.join(root,'recoveries'),'utf8').split('\n').filter(row => row === phase).length;
     await reconnect('hold-recovery');
@@ -411,7 +412,7 @@ app.whenReady().then(async () => {
     await js(win,`(()=>{const el=document.querySelector('[aria-label="同时下载作品数"]');el.value='2';el.dispatchEvent(new Event('change',{bubbles:true}));})()`);
     await waitFor(()=>js(win,"window.cangxia.state().then(s=>s.queue.concurrency===2)"));
     powerMonitor.emit('resume');
-    await waitFor(() => win.isDestroyed() && gate.isVisible());
+    await waitFor(() => win.isDestroyed() && requestedVisible(gate));
     assert.equal(await js(gate, '!!document.querySelector(".qr-image-box img")'), false);
     assert.equal(fs.readFileSync(path.join(root, 'recoveries'), 'utf8'), callsAfterLogout);
     console.log('SOURCE_DESKTOP_VERIFIED');

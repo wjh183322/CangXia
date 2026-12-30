@@ -1,10 +1,11 @@
+import {createBackupService} from './backup-service.mjs';
 import { pathToFileURL } from 'node:url';
 import fs from 'node:fs';
 import {createDownloads} from './downloads.mjs';
 import {createRehearsals} from './rehearsal-service.mjs';
 import { createHttpsService } from './http.mjs';
 import { createSourceBrowser } from './source-browser.mjs';
-import { createSessionService } from './session.mjs';
+import {catalogueService} from './catalogue-service.mjs';
 import { parseArgs } from 'node:util';
 import { openLibrary } from './library.mjs';
 import { applyUpgrade, inspectUpgrade } from './upgrade.mjs';
@@ -13,7 +14,7 @@ export function startServer({ root, expectedId }) {
   return openLibrary({ root, expectedId, mode: 'open' });
 }
 
-export async function runService([action = 'start', ...args], rehearsalOptions={}) {
+export async function runService([action = 'start', ...args], rehearsalOptions={}, volumes) {
   const options = { root: { type: 'string' }, 'library-id': { type: 'string' } };
   if (action === 'upgrade') {
     for (const key of ['from', 'to', 'image-digest', 'approval']) options[key] = { type: 'string' };
@@ -57,10 +58,15 @@ export async function runService([action = 'start', ...args], rehearsalOptions={
         server.listen(port, process.env.CANGXIA_HOST ?? '0.0.0.0', () => {
           try {
             config.rehearsals=createRehearsals({root:process.env.CANGXIA_REHEARSAL_ROOT,liveRoot:root,...rehearsalOptions});
-            config.source = createSourceBrowser({ library, root });
+            config.source = createSourceBrowser({library,root,
+              onIdentityChange:()=>config.backups?.wake({action:'identity'})});
             config.downloads = createDownloads({library,root,source:config.source});
-            config.sessions = createSessionService({ library, source: config.source,downloads:config.downloads });
+            config.backups=createBackupService({library,source:config.source,downloads:config.downloads,
+              ownsWorker:()=>config.downloads.store.ownsWorker()});
+            config.sessions=catalogueService({library,source:config.source,downloads:config.downloads,
+              backupProgress:config.backups.progress,onBackupControl:change=>config.backups.wake(change)},{root,volumes}).service;
             void config.downloads.run().catch(e=>console.error('NAS 下载队列停止',e.code||'STORAGE_ERROR'));
+            void config.backups.start();
             resolve();
           } catch (error) {
             server.close();
@@ -71,6 +77,7 @@ export async function runService([action = 'start', ...args], rehearsalOptions={
       const stop = async () => {
         config.rehearsals.close();
         server.closeAllConnections();
+        await config.backups.close();
         await config.sessions.close();
         await config.downloads.close();
         await config.source.close();

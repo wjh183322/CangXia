@@ -1,4 +1,4 @@
-import { contentHash } from '../shared/backup-protocol.mjs';
+import { contentHash } from '../shared/content-hash.mjs';
 import { validateScopeCommand } from '../shared/backup-scopes.mjs';
 import { decodeReceipt, hydrateScopeReceipt } from '../shared/scope-receipt.mjs';
 import { readCopy } from './rehearsal-files.mjs';

@@ -59,7 +59,7 @@ export function createHttpsService(options) {
           const params=new URL(req.url,'https://localhost').searchParams;
           let grant;
           try{grant=JSON.parse(Buffer.from(req.headers['x-cangxia-grant'],'base64url').toString('utf8'));}catch{}
-          const session=sessions.sourceSession(who,grant);
+          const session=sessions.sourceSession(who,grant,true);
           if(!options.downloads)throw failure(404,'MEDIA_UNAVAILABLE','此媒体暂不可读取。');
           await serveMedia(req,res,{downloads:options.downloads,session,body:{
             resourceId:params.get('id'),version:params.get('version'),head:req.method==='HEAD'
@@ -108,12 +108,24 @@ export function createHttpsService(options) {
           case '/v1/query': {
             const cancelled = new AbortController();
             res.once('close', () => cancelled.abort());
-            result = await sessions.interactiveQuery(who, body.grant, body, cancelled.signal);
+            try {
+              result = await sessions.interactiveQuery(who, body.grant, body, cancelled.signal);
+            } catch(error) {
+              // Only transient SQLITE_BUSY and SQLITE_BUSY_RECOVERY for these
+              // read-only operations are candidates for a verified retry.
+              if (!error.status && ['list-works','catalogue-choices','catalogue-position'].includes(body.kind) &&
+                  error.code==='ERR_SQLITE_ERROR' && [5,261].includes(error.errcode))
+                throw failure(409,'CATALOGUE_BUSY','NAS 资料库繁忙，请稍后重试。');
+              throw error;
+            }
             break;
           }
-          case '/v1/command':
-            result = await sessions.interactiveCommand(who, body.grant, body);
+          case '/v1/command': {
+            const pending=body.kind==='save-backup-plan'?new AbortController():null;
+            if(pending)res.once('close',()=>pending.abort());
+            result = await sessions.interactiveCommand(who, body.grant, body, pending?.signal);
             break;
+          }
           case '/v1/receipt':
             result = sessions.receipt(who, body.grant, body.operationId);
             break;

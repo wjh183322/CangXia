@@ -165,6 +165,8 @@ export function mergeObservedWork(previous, observed) {
 
   mergeMedia(merged, previous, observed, fields);
   if (fields.has('music')) merged.music = mergeMusic(previous.music, observed.music, fields);
+  if (observed.remoteState === 'available' && !previous.remoteState && !previous.sourceStatus?.state)
+    merged.remoteState = observed.remoteState;
   if (observed.remoteState === 'unavailable') {
     merged.remoteState = observed.remoteState;
     merged.sourceStatus = observed.sourceStatus;

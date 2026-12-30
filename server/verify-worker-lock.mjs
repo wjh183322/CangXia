@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { pathToFileURL } from 'node:url';
+import { sqlitePath } from './sqlite-path.mjs';
 
 // Inspect only the known application's lock DB. Other staging files are recovery evidence.
 function ownWorkerFile(file, libraryId) {
@@ -8,7 +8,7 @@ function ownWorkerFile(file, libraryId) {
   if (!stat.isFile() || stat.nlink !== 1) return false;
   let db;
   try {
-    db = new DatabaseSync(pathToFileURL(file).href + '?mode=ro&immutable=1', { readOnly: true });
+    db = new DatabaseSync(sqlitePath(file, 'ro&immutable=1'), { readOnly: true });
     db.exec('PRAGMA trusted_schema=OFF');
     const schema = db.prepare('SELECT type,name,sql FROM sqlite_schema ORDER BY type').all();
     if (

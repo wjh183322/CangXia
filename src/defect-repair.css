@@ -3,3 +3,45 @@
 .defect-dialog .defect-list{flex-shrink:0;min-height:150px}.defect-dialog .defect-content{gap:12px}@media(max-height:760px){.defect-dialog .modal-head{padding:16px 24px 13px}.defect-dialog .modal-content{padding:14px 24px;gap:8px}.defect-dialog .modal-footer{padding:12px 24px}.defect-dialog .info-box{padding:8px}.defect-dialog .defect-tabs{padding-bottom:6px}.defect-dialog .defect-tabs button{padding:6px 12px}.defect-dialog .defect-filters select{padding:6px}.defect-dialog .defect-list{max-height:240px}}
 .defect-controls{flex-wrap:wrap}.defect-count-note{font-size:11px;color:#8190a7;line-height:1.6}
 .defect-work-title{display:block;width:100%;padding:0;text-align:left}.defect-work-title:hover strong{color:var(--accent)}
+
+.defect-dialog .maintenance-views {
+  height: clamp(270px, calc(100vh - 242px), 636px);
+}
+.maintenance-views .defect-tabs {
+  align-items: center;
+  flex-wrap: wrap;
+}
+.maintenance-views .defect-tabs .maintenance-refresh {
+  margin-left: auto;
+  background: transparent;
+  color: var(--accent);
+}
+.maintenance-views .defect-list {
+  flex: 1 0 160px;
+  max-height: none;
+}
+.maintenance-views .defect-list article > div > .text-button + .text-button {
+  margin-left: 16px;
+}
+.maintenance-views .defect-list article > div > .text-button:not(:first-child) {
+  color: var(--accent);
+}
+.maintenance-views .defect-list .text-button:disabled {
+  opacity: 0.55;
+}
+.maintenance-wait {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  min-height: 150px;
+  gap: 8px;
+  font-size: 13px;
+  color: #677a94;
+  text-align: center;
+}
+.maintenance-wait strong {
+  font-size: 16px;
+  color: #334155;
+}

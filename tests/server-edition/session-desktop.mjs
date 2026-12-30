@@ -2,6 +2,7 @@
 import {auditEntrypoints} from './compatibility-audit.mjs';
 import { app, BrowserWindow, powerMonitor, shell, ipcMain, dialog } from 'electron';
 import assert from 'node:assert/strict';
+import { requestedVisible } from './hidden-desktop.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -13,10 +14,12 @@ app.commandLine.appendSwitch('disable-gpu');
 // Hold only the specified fixture request after the normal HTTPS operation has completed.
 const handle=ipcMain.handle.bind(ipcMain);
 const channels=new Set();
-let hold, authorSearch;
+let hold, authorSearch, selectionCheck;
 ipcMain.handle=(name,fn)=>{channels.add(name.slice('cangxia:'.length));return handle(name,async(event,...args)=>{
   if (name === 'cangxia:catalogueChoices' && authorSearch) authorSearch.queries.push(args[0].query);
   const result=await fn(event,...args);
+  if(name==='cangxia:refreshSelection' && selectionCheck && !selectionCheck.release)
+    await new Promise(resolve=>{selectionCheck.release=resolve;});
   if (name === 'cangxia:catalogueChoices' && authorSearch && args[0].query === '') {
     await new Promise(resolve => { authorSearch.release = resolve; });
   }
@@ -53,6 +56,10 @@ app.whenReady().then(async () => {
         (win) => !win.webContents.isLoading() && win.webContents.getURL().endsWith('/index.html')
       )
     );
+    const profile=path.join(root,'藏匣服务版');
+    assert.equal(app.getPath('userData'),profile);
+    assert.equal(app.getPath('sessionData'),profile);
+    assert.equal(gate.webContents.session.isPersistent(),false);
     const js = async (win, script) => {
       try {
         return await win.webContents.executeJavaScript(script);
@@ -103,9 +110,20 @@ assert.ok(await js(gate, 'document.body.innerText.includes("连接 NAS 资料库
     assert.equal((await js(gate, 'window.cangxia.serverSession()')).owned, false);
     gate.webContents.send = send;
     await js(gate, "document.querySelector('form button').click()");
-    const win = await waitFor(() => BrowserWindow.getAllWindows().find((w) => w !== gate && w.isVisible()));
+    const win = await waitFor(() => BrowserWindow.getAllWindows().find((w) => w !== gate && requestedVisible(w)));
+    assert.equal(win.webContents.session.isPersistent(),false);
+    assert.notEqual(win.webContents.session,gate.webContents.session);
     await waitFor(() => js(win, 'document.body.innerText.includes("释放使用权")'));
     assert.equal((await js(win, 'window.cangxia.state()')).storage.mode, 'server');
+    const plainState=await js(win,`window.cangxia.state().then(state=>{
+      function plain(value){
+        if(value===null || typeof value!=='object')return true;
+        if(!Array.isArray(value) && Object.getPrototypeOf(value)!==Object.prototype)return false;
+        return Object.values(value).every(plain);
+      }
+      return plain(state);
+    })`);
+    assert.ok(plainState,'workspace IPC should deliver plain snapshot data');
     assert.equal(await js(win, 'window.cangxia.windowRole'), 'library');
     ipcMain.handle=handle;
     const exposed=await js(win,"Object.keys(window.cangxia).filter(k=>typeof window.cangxia[k]==='function')");
@@ -148,14 +166,39 @@ assert.ok(await js(gate, 'document.body.innerText.includes("连接 NAS 资料库
     await js(win,"document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))");
     await waitFor(()=>js(win,"!document.querySelector('[role=dialog]')"));
     await waitFor(()=>js(win,"document.querySelectorAll('[data-work-id]').length===20"));
-    const clickText=label=>js(win,`[...document.querySelectorAll('button')].find(b=>b.textContent.includes(${JSON.stringify(label)})).click()`);
+    // Visible cards may still belong to the previous page while the
+    // catalogue is pending. A disabled button discards .click() silently.
+    // Wait for readiness and issue a single click in the same renderer turn.
+    const clickText=label=>waitFor(()=>js(win,`(()=>{
+      const button=[...document.querySelectorAll('button')].find(b=>b.textContent.includes(${JSON.stringify(label)}));
+      if(!button||button.matches(':disabled'))return false;
+      button.click();
+      return true;
+    })()`));
     await clickText('全部结果全选');
     await waitFor(()=>js(win,"document.querySelector('.selection-dock')?.textContent.includes('42')"));
     await capture(win,'selection');
     await js(win,"document.querySelector('[aria-label=顶部下一页]').click()");
     await waitFor(()=>js(win,"!!document.querySelector('[data-work-id=\"9007199254740993143\"]')"));
     await js(win,"document.querySelector('[data-work-id=\"9007199254740993143\"] .card-checkbox').click()");
-    await waitFor(()=>js(win,"document.querySelector('.selection-dock')?.textContent.includes('41')"));
+    await waitFor(()=>js(win,"document.querySelector('.selection-dock')?.textContent.includes('41') && !!document.querySelector('.selection-dock .button:not(:disabled)')"));
+    const scroll=await js(win,`(()=>{const grid=document.querySelector('.work-scroll');
+      grid.scrollTop=160;return grid.scrollTop;})()`);
+    assert.ok(scroll>0);
+    selectionCheck={};
+    await js(win,"window.cangxia.setTags('9007199254740993123',['selection-fixture'],0)");
+    win.webContents.send('cangxia:change',await js(win,'window.cangxia.state()'));
+    await waitFor(()=>selectionCheck.release);
+    try {
+      assert.equal(await js(win,"document.querySelectorAll('[data-work-id]').length"),20);
+      assert.equal(await js(win,"document.querySelector('.work-scroll').scrollTop"),scroll);
+      assert.equal(await js(win,"document.querySelectorAll('.selection-dock .button:not(:disabled)').length"),0);
+    } finally {selectionCheck.release();selectionCheck=null;}
+    await waitFor(()=>js(win,"!!document.querySelector('.selection-dock .button:not(:disabled)')"));
+    assert.equal(await js(win,"document.querySelector('.work-scroll').scrollTop"),scroll);
+    assert.ok(await js(win,"document.querySelector('.selection-dock').textContent.includes('41')"));
+    assert.equal(await js(win,`document.querySelector('[data-work-id="9007199254740993143"] .card-checkbox').classList.contains('checked')`),false);
+    await js(win,"document.querySelector('.work-scroll').scrollTop=0");
     await js(win,`document.querySelector('[data-work-id="9007199254740993143"] .cover-button').click()`);
     await waitFor(()=>js(win,"document.querySelector('.detail-type')?.textContent.includes('9007199254740993143')"));
     let original;
@@ -268,15 +311,25 @@ assert.ok(await js(gate, 'document.body.innerText.includes("连接 NAS 资料库
     await clickText('刷新资料库');
     await waitFor(()=>js(win,"document.querySelector('.list-footer')?.textContent.includes('45')"));
     await js(win,"document.querySelector('[data-work-id] .card-checkbox').click()");
-    await clickText('移除作品记录');
+    // A newly checked item cannot be submitted until its NAS snapshot is ready.
+    const receipts=()=>js(win,"window.cangxia.removalHistory({offset:0}).then(rows=>rows.map(row=>row.token))");
+    const beforeRemoval=await receipts();
+    await buttonText('移除作品记录');
     await waitFor(()=>js(win,"document.body.innerText.includes('回执保存作品')"));
-    await clickText('确认移除作品记录');
+    await js(win,"document.querySelector('[role=dialog] .modal-footer .secondary').click()");
+    await waitFor(()=>js(win,"!document.querySelector('[role=dialog]')"));
+    assert.deepEqual(await receipts(),beforeRemoval);
+    await buttonText('移除作品记录');
+    await waitFor(()=>js(win,"document.body.innerText.includes('回执保存作品')"));
+    await js(win,"(()=>{const confirm=document.querySelector('[role=dialog] .modal-footer .danger');confirm.click();confirm.click();})()");
     await waitFor(()=>js(win,"document.body.innerText.includes('删除与恢复记录') && document.body.innerText.includes('预览恢复')"));
+    assert.equal((await receipts()).length,beforeRemoval.length+1);
     await capture(win,'removal');
     await clickText('预览恢复');
     await waitFor(()=>js(win,"document.body.innerText.includes('确认恢复作品记录')"));
     await clickText('确认恢复作品记录');
     await waitFor(()=>js(win,"document.body.innerText.includes('已还原')"));
+    assert.equal((await receipts()).length,beforeRemoval.length+2);
     await js(win,"document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))");
     await waitFor(()=>js(win,"!document.querySelector('[role=dialog]')"));
     const receipt = await js(win, "window.cangxia.setTags('99',['fixture-tag'],0)");
@@ -303,10 +356,9 @@ assert.ok(await js(gate, 'document.body.innerText.includes("连接 NAS 资料库
     powerMonitor.emit('resume');
     assert.equal(win.isDestroyed(), true);
     await waitFor(() => protectedContents.isDestroyed());
-    await waitFor(() => gate.isVisible());
+    await waitFor(() => requestedVisible(gate));
     await assert.rejects(js(gate, 'window.cangxia.state()'), /无使用权/);
     assert.equal(await js(gate, '!!document.querySelector("video")'), false);
-    const profile = app.getPath('userData');
     const sealed = fs.readFileSync(path.join(profile, 'nas-connection.dpapi'));
     assert.equal(sealed.includes(config.token), false);
     assert.equal(fs.existsSync(path.join(profile, 'library.sqlite')), false);

@@ -15,7 +15,7 @@ import { createHttpsService } from '../../server/http.mjs';
 import { createRehearsals } from '../../server/rehearsal-service.mjs';
 import { ServerClient, pinnedRequest } from '../../electron/server-client.mjs';
 import { registerCatalogueHandlers } from '../../electron/server-ipc.mjs';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { gzipSync } from 'node:zlib';
 import { Store } from '../../electron/store.mjs';
 import { DownloadQueue } from '../../electron/downloads.mjs';
@@ -490,6 +490,60 @@ test('native Windows WAL, NAS objects, recovery-only records and device deletion
   }
 });
 
+test('handoff tolerates a transient WAL opening conflict but never repeats the snapshot or waits indefinitely', async t=>{
+  const temp=fs.mkdtempDisposableSync(path.join(os.tmpdir(),'cx-handoff-busy-'));
+  const root=path.join(temp.path,'source'),destination=path.join(temp.path,'copy');
+  fs.mkdirSync(root);
+  fs.mkdirSync(destination);
+  const library=openLibrary({root,mode:'init'});
+  const file=path.join(root,'cangxia-server','library.sqlite');
+  let peer;
+  const unlock=()=>{peer?.close();peer=null;};
+  t.after(()=>{unlock();library.close();temp.remove();});
+  library.write(db=>db.exec("INSERT INTO source_account VALUES(1,'42','fixture',NULL)"));
+  const lock=()=>{
+    // Finish any read-only opener's WAL cycle with a normal writer before
+    // putting the separate connection into exclusive (no shared memory) mode.
+    library.write(db=>assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode,'wal'));
+    peer=new DatabaseSync(file);
+    peer.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE');
+  };
+  const save=()=>preserveBeforeRollback({root,destination,uid:'42',libraryId:library.libraryId,imageDigest,confirmed:true});
+  // Release a real SQLite reservation at the first observed conflict.
+  // Do not simulate a success or repeat any statement in the test.
+  let transient=true;
+  const evidence=[];
+  for(const [proto,method] of [[DatabaseSync.prototype,'prepare'],[StatementSync.prototype,'get']]){
+    const original=proto[method];
+    t.mock.method(proto,method,function(...args){
+      try{return original.apply(this,args);}
+      catch(error){
+        if(peer&&error.code==='ERR_SQLITE_ERROR'&&[5,261].includes(error.errcode)){
+          evidence.push({method,errcode:error.errcode});
+          if(transient)unlock();
+        }
+        throw error;
+      }
+    });
+  }
+  lock();
+  const result=await save();
+  assert.equal(result.verified,true);
+  assert.equal(evidence.length,1);
+  const original=fs.readdirSync(destination);
+  assert.deepEqual(original,[path.basename(result.snapshot)]);
+  transient=false;
+  lock();
+  await assert.rejects(save(),error=>error.code==='ERR_SQLITE_ERROR'&&[5,261].includes(error.errcode)&&
+    error.message==='封存时资料库繁忙（读取账号，SQLite '+error.errcode+'）。');
+  unlock();
+  // The existing openingRead budget has four short waits and five attempts.
+  assert.equal(evidence.length,6);
+  assert.deepEqual(fs.readdirSync(destination),original);
+  assert.equal(library.read(db=>db.prepare('PRAGMA integrity_check').get().integrity_check),'ok');
+  t.diagnostic('WAL opening conflicts '+JSON.stringify(evidence));
+});
+
 test('desktop IPC uses the authenticated owner and worker to approve a named offline volume', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-rehearsal-http-'));
   const root = path.join(tmp, 'outputs'), inputsRoot=path.join(tmp,'admin-approved'),
@@ -561,9 +615,23 @@ test('desktop IPC uses the authenticated owner and worker to approve a named off
   });
   const op = async (input) => {
     const job = await ipc(input);
+    let polls=0;
     for (let n = 0; n < 300; n++) {
-      const r = await ipc({ action: 'status', id: job.id });
-      if (r.state !== 'running') return r;
+      const status=ipc({ action: 'status', id: job.id });
+      if(input.action==='handoff'){
+        const [r,state]=await Promise.all([status,client.query('state',{}),client.renew()]);
+        assert.equal(client.state().owned,true);
+        assert.equal(state.collector.connected,false);
+        if(r.state!=='running'){
+          assert.ok(polls>0);
+          t.diagnostic('Concurrent handoff status and renewals '+polls);
+          return r;
+        }
+        polls++;
+      }else{
+        const r=await status;
+        if (r.state !== 'running') return r;
+      }
       await wait(20);
     }
     throw Error('worker did not complete');

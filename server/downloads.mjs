@@ -1,8 +1,13 @@
+import {freezeBackupBlock,previewBackup as previewBackupBlock,inspectBackup,stageBackup,reconcileBackup,recordFirstBackupArchive} from './backup-admission.mjs';
 import { createDownloadScheduler } from './download-scheduling.mjs';
-import {getJob,putJob as put,fenceUnavailable} from './download-records.mjs';
+import { observeQueueCounts, queueCounts } from './queue-counts.mjs';
+import { abortable } from '../electron/browser-api.mjs';
+import { createMediaGate, mediaLimit, mediaLimitMessage, releaseManualLimit } from './media-limit.mjs';
+import {decodeJob,getJob,priorJob,putJob as put,fenceUnavailable} from './download-records.mjs';
 import {legacyCleanupProof,legacyCleanupKey,admitPreviewBatch,admitBatch,admissionThreshold,batchList,batchPage,controlBatches,dispatchBatches} from './download-batches.mjs';
 import {inspectInventory} from './maintenance-inventory.mjs';
-import {sharedRepairPeers,needsResourceWork} from './maintenance-queue.mjs';
+import {downloadScope,sharedRepairPeers,needsResourceWork} from './maintenance-queue.mjs';
+import {isUuid} from './library.mjs';
 import {removalOwnsFiles} from './removal.mjs';
 import { createArchive } from './archive.mjs';
 import { assessCover } from './covers.mjs';
@@ -12,16 +17,18 @@ import { lstatSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import path from 'node:path';
 import { crc32 } from 'node:zlib';
-import { contentHash } from '../shared/backup-protocol.mjs';
-import {validMediaTarget, candidateDigest, coverObject, freeze, wantedResources, matchesSavedTarget, downloadStatus, installDownloadStatus} from './download-resources.mjs';
+import { contentHash } from '../shared/content-hash.mjs';
+import {sourceStateSql, validMediaTarget, candidateDigest, coverObject, freeze, wantedResources, matchesSavedTarget, downloadStatus, installDownloadStatus} from './download-resources.mjs';
 export {candidateDigest,wantedResources} from './download-resources.mjs';
 import { imageDimensions } from '../electron/media-info.mjs';
+import { createCardPreviews } from './card-previews.mjs';
 import { transferAsset } from '../electron/resumable-transfer.mjs';
 import { SourceError } from './source-error.mjs';
 import { openDownloadStore, recordedWork } from './download-store.mjs';
 import { avifDimensions } from './avif-dimensions.mjs';
 import { audioInfo } from '../electron/audio-info.mjs';
 import {
+  archiveRevision,
   assertFileStage,
   assertResourceCurrent,
   currentHDCover,
@@ -41,6 +48,7 @@ import {
   discardInvalidTransfer,
   trackStagedFile,
   verifyAndPlace,
+  workFileBarrier,
   withWorkFiles
 } from './files.mjs';
 
@@ -103,6 +111,17 @@ function assertHDSources(frozen, sources) {
       continue;
     throw needsReview();
   }
+}
+
+export function verifyHDRegistration(db, workId, expected) {
+  const current = hdSourceProof(db, workId);
+  if (
+    contentHash(current.hdInputs) !== contentHash(expected.hdInputs) ||
+    (expected.hdSources && contentHash(current.hdSources) !== contentHash(expected.hdSources))
+  )
+    throw needsReview();
+  assertHDSources(freeze(recordedWork(db,workId), false), current.hdSources);
+  return current.hdSources;
 }
 
 function refreshCandidates(job, work) {
@@ -333,11 +352,34 @@ const authErrors = new Set([
 const retryStates = new Set(['failed', 'waiting-auth', 'waiting-rate', 'finalization-pending', 'review']);
 const stopping = new Set(['pausing', 'cancelling']);
 const bindingSql = 'SELECT uid,profile_id,session_key,auth_epoch FROM source_account,download_auth,download_options';
-function binding(db, statement = db.prepare(bindingSql)) {
+function binding(db, statement = db.prepare(bindingSql), includeProfile = false) {
   const value = statement.get();
   if (!value?.profile_id) throw authRequired();
-  return { uid: value.uid, sessionKey: value.session_key, authEpoch: value.auth_epoch };
+  const auth = { uid: value.uid, sessionKey: value.session_key, authEpoch: value.auth_epoch };
+  // Bind in-flight reads only. Durable queue manifests survive a same-session login.
+  if (includeProfile) auth.profileId = value.profile_id;
+  return auth;
 }
+// A broken pending plan cannot authorize any network or file work. Recheck
+// under the writer lock so that a replacement job is never quarantined.
+function rejectPendingPlan(db,id,state,filter){
+  const row=db.prepare(`SELECT m.body,j.state FROM download_manifests m JOIN download_jobs j ON j.id=m.id
+    WHERE j.id=? AND m.work_id=j.id AND j.work_id=j.id AND j.state IN ('queued','review','paused')`).get(id);
+  if(!row || (state==='review' && row.state!=='queued'))return null;
+  try{decodeJob(db,id,row.body);return null;}
+  catch(error){
+    if(error.code!=='NAS_QUEUE_PLAN_INVALID')throw error;
+    const job=JSON.parse(row.body);
+    if(filter && publicJob(job).state!==filter)return false;
+    job.state=state;
+    job.reason={code:error.code,message:error.message};
+    db.prepare('UPDATE download_manifests SET body=? WHERE id=?').run(JSON.stringify(job),id);
+    db.prepare('UPDATE download_jobs SET state=? WHERE id=?').run(state,id);
+    db.exec('UPDATE download_options SET revision=revision+1');
+    return true;
+  }
+}
+
 function publicJob(job) {
   const state = ['queued', 'paused', 'pausing','awaiting-registration'].includes(job.state)
     ? 'waiting'
@@ -345,7 +387,7 @@ function publicJob(job) {
       ? 'failed'
       : job.state;
   const n = job.completedKeys.length,
-    total = job.expected.length;
+    total = job.queuedPlan?.count ?? job.expected?.length ?? 0;
   const partial =
     job.phase === 'transferring' && job.byteTotal ? Math.min(1, (job.bytes || 0) / job.byteTotal) : 0;
   const detail =
@@ -380,46 +422,80 @@ const tabs = {
 function filterSql(tab) {
   if (tab === 'all') return '1';
   if (!Object.hasOwn(tabs, tab)) throw invalid();
-  const match = 'j.state IN (' + tabs[tab].map((s) => "'" + s + "'").join(',') + ')';
-  return tab === 'failed'
-    ? '(' + match + " OR (j.state='cancelled' AND json_extract(m.body,'$.cleanupPending')=1))"
-    : match;
+  const states=tab==='failed'?[...tabs.failed,'cancelled']:tabs[tab];
+  const match = 'j.state IN (' + states.map((s) => "'" + s + "'").join(',') + ')';
+  return tab==='failed' ? match+" AND (j.state<>'cancelled' OR json_extract(m.body,'$.cleanupPending')=1)" : match;
 }
 const join = ' FROM download_manifests m JOIN download_jobs j ON m.id=j.id WHERE m.hidden=0 AND ';
+// Bind a restored-source retry to the visible job instance and work revision.
+// A page read never changes a queue state or reauthorizes any download.
+const retryViewSql = `SELECT v.revision,m.body FROM download_jobs j
+  JOIN download_manifests m ON m.id=j.id AND m.work_id=j.work_id
+  JOIN works w ON w.id=j.work_id JOIN download_work_versions v ON v.work_id=w.id
+  WHERE j.id=? AND j.work_id=? AND j.state='unavailable' AND m.hidden=0
+    AND (${sourceStateSql})='available'`;
+function recoveredRetry(row, job) {
+  if (!row || job.state !== 'unavailable') return;
+  const scope = downloadScope(job.id,job.workId);
+  if (!scope || !isUuid(job.instanceId) || !job.auth?.uid || job.cleanupPending ||
+      job.finalizationPending || job.manualHold || job.legacyTask || !Array.isArray(job.completedKeys) ||
+      !(job.expected?.length || job.queuedPlan?.count) ||
+      !!job.audioOnly !== (scope === 'audio') || !!job.hdInputs !== (scope === 'cover-hd')) return;
+  return contentHash([job.id,job.workId,row.revision,row.body]);
+}
+
 function downloadPage(db, { tab = 'active', page = 1 } = {}, audioOnly=false) {
   if (!Number.isSafeInteger(page) || page < 1) throw invalid();
   const audioFilter=audioOnly && ['waiting','running'].includes(tab);
   const condition=audioFilter ? (tab==='running'?"j.state='running'":"j.state IN ('queued','paused','pausing','awaiting-registration')") : filterSql(tab);
-  const query = join + (audioOnly?"j.id LIKE 'audio:%' AND ":"") + condition;
-  const total = db.prepare('SELECT COUNT(*) AS n' + query).get().n,
-    pages = Math.max(1, Math.ceil(total / 50));
-  page = Math.min(page, pages);
-  // Page lightweight queue positions first. Large stored manifests are only needed for the visible rows.
-  const pageSql = tab === 'active' ? `
-    WITH positions AS MATERIALIZED (
-      SELECT m.rowid AS position,
-        CASE j.state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END AS priority
-      ${query}
-      ORDER BY priority, position LIMIT 50 OFFSET ?
+  let rows,total;
+  if(!audioOnly && (tab==='complete'||tab==='all')){
+    // A dense history can walk the manifest order directly without a sort.
+    const query=join+condition;
+    total=db.prepare('SELECT COUNT(*) AS n'+query).get().n;
+    const offset=Math.min(page-1,Math.max(0,Math.ceil(total/50)-1))*50;
+    rows=db.prepare('SELECT m.id,m.work_id,m.body'+query+' ORDER BY m.rowid DESC LIMIT 50 OFFSET ?').all(offset);
+  }else{
+    const family = audioOnly ? "j.id LIKE 'audio:%' AND " : "";
+    const active = tab === 'active';
+    // Filter on the compact job rows before opening any matching manifest.
+    // Materialize only positions and priority. Count, clamp and read in one snapshot.
+    const priority = active ? "CASE j.state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END" : "0";
+    const order = active ? 'priority, position' : 'position DESC';
+    rows=db.prepare(`WITH eligible AS MATERIALIZED (
+      SELECT m.rowid AS position,${priority} AS priority
+      FROM download_jobs j CROSS JOIN download_manifests m ON m.id=j.id
+      WHERE ${family}${condition} AND m.hidden=0
+    ), summary AS (SELECT count(*) n FROM eligible),
+    visible AS MATERIALIZED (
+      SELECT position,priority FROM eligible ORDER BY ${order}
+      LIMIT 50 OFFSET (SELECT min(?,max(0,(n-1)/50))*50 FROM summary)
     )
-    SELECT m.body FROM positions p JOIN download_manifests m ON m.rowid=p.position
-    ORDER BY p.priority, p.position` : 'SELECT m.body' + query + ' ORDER BY m.rowid DESC LIMIT 50 OFFSET ?';
-  return {
-    total,
-    page,
-    pages,
-    jobs: db
-      .prepare(pageSql)
-      .all((page - 1) * 50)
-      .map((r) => publicJob(JSON.parse(r.body)))
-  };
-}
-function queueCounts(db) {
-  return db.prepare("SELECT j.state,count(*) n,count(*) FILTER(WHERE j.id LIKE 'audio:%') audio" +
-    join + "(j.state<>'cancelled' OR json_extract(m.body,'$.cleanupPending')=1) GROUP BY j.state").all();
+    SELECT summary.n,m.id,m.work_id,m.body FROM summary LEFT JOIN visible ON 1
+      LEFT JOIN download_manifests m ON m.rowid=visible.position ORDER BY ${order}`).all(page-1);
+    total=rows[0].n;
+    if(!total)rows=[];
+  }
+  const pages=Math.max(1,Math.ceil(total/50));
+  page=Math.min(page,pages);
+  const retryView = tab === 'unavailable' ? db.prepare(retryViewSql) : null;
+  const jobs = rows.map(r => {
+    const job = JSON.parse(r.body);
+    const row = publicJob(job);
+    const recovered = retryView && r.id===job.id && r.work_id===job.workId && retryView.get(r.id,r.work_id);
+    if (recovered) {
+      row.sourceRecovered = true;
+      row.retryVersion = recoveredRetry(recovered,job);
+      row.message = row.retryVersion ? '来源已恢复正常，等待单独重试。' :
+        job.finalizationPending ? '来源正常，请复查归档登记。' : '来源正常，请核对原任务和文件。';
+    }
+    return row;
+  });
+  return {total, page, pages, jobs};
 }
 function queueState(db, audioOnly=false, rows=queueCounts(db)) {
   const opts = db.prepare('SELECT * FROM download_options').get();
+  const limit=mediaLimit(db);
   const batches=batchList(db,audioOnly);
   const family = audioOnly?"j.id LIKE 'audio:%' AND ":"";
   const counts = { waiting: 0, running: 0, complete: 0, failed: 0, unavailable: 0 };
@@ -439,7 +515,8 @@ function queueState(db, audioOnly=false, rows=queueCounts(db)) {
     summary: true,
     ...(!audioOnly && { supportsJobHold: true }),
     batches,
-    paused: audioOnly?(batches.some(b=>b.state==='paused')||rows.some(r=>r.audio && ['paused','pausing'].includes(r.state))):!!opts.paused,
+    ...(limit && {pauseReason:mediaLimitMessage(limit)}),
+    paused: audioOnly?(batches.some(b=>b.state==='paused')||rows.some(r=>r.audio && ['paused','pausing'].includes(r.state))):!!(opts.paused||limit?.manual),
     revision: opts.revision,
     concurrency: opts.concurrency,
     counts,
@@ -558,14 +635,27 @@ export function createDownloads({
 }) {
   const store = openDownloadStore({ library, root, fileHook }),
     { db, layout } = store;
-  const archive = createArchive(store);
+  const archive = createArchive(store, (workId,uid) => {
+    // A stored "running" flag cannot identify a live transfer after a restart.
+    for (const [id,slot] of active) {
+      if (slot.workId !== workId || !slot.inTransfer || slot.controller.signal.aborted) continue;
+      const job=getJob(db,id);
+      if (job?.state === 'running' && job.auth?.uid === uid && store.canPublishDownload(id))
+        return { id, slot };
+    }
+  });
+  const gate=createMediaGate(store,()=>void Promise.resolve().then(()=>{
+    if (!closing && !gate.held() && db.prepare("SELECT 1 FROM download_jobs WHERE state IN ('queued','running') LIMIT 1").get())
+      return runJobs();
+  }).catch(()=>{}));
+  const cardPreviews = createCardPreviews(coverPython);
   const unavailable = () =>
     failure('NAS_SOURCE_UNAVAILABLE', '原作品已失效，已保留现有文件。核验来源可访问后可手动重试。');
   const sourceState = (conn, id) =>
-    conn.prepare("SELECT json_extract(body,'$.remoteState') AS state FROM works WHERE id=?").get(id)?.state;
+    conn.prepare(`SELECT ${sourceStateSql} AS state FROM works w WHERE w.id=?`).get(id)?.state;
   // These checks run for every streamed chunk. Reuse the statements, and read live values on every call.
   const sourceCheckSql = `SELECT coalesce(json_extract(m.body,'$.sourceFence'),0) AS fence,
-    json_extract(w.body,'$.remoteState') AS remoteState FROM download_manifests m
+    json_extract(m.body,'$.instanceId') AS instance, ${sourceStateSql} AS remoteState FROM download_manifests m
     JOIN works w ON w.id=m.work_id WHERE m.id=? AND m.work_id=?`;
   const sourceCheck = db.prepare(sourceCheckSql);
   const writerState = db.prepare('SELECT state FROM download_jobs WHERE id=?');
@@ -573,8 +663,9 @@ export function createDownloads({
   store.assertDownloadSource = (conn, workId, jobId) => {
     if (!jobId) return;
     const row = (conn === db ? sourceCheck : conn.prepare(sourceCheckSql)).get(jobId, workId);
-    if (!row) return;
     const slot = active.get(jobId);
+    if (slot && (!row || slot.instance!==row.instance)) throw needsReview();
+    if (!row) return;
     if (row.remoteState === 'unavailable' || (slot && slot.fence !== row.fence)) throw unavailable();
   };
   function stopUnavailable(workId) {
@@ -582,16 +673,7 @@ export function createDownloads({
       if (slot.workId === workId && sourceState(db, workId) === 'unavailable')
         slot.controller.abort(unavailable());
   }
-  function validateHDSource(workId, expected) {
-    const current = hdSourceProof(db, workId);
-    if (
-      contentHash(current.hdInputs) !== contentHash(expected.hdInputs) ||
-      (expected.hdSources && contentHash(current.hdSources) !== contentHash(expected.hdSources))
-    )
-      throw needsReview();
-    assertHDSources(freeze(store.work(workId), false), current.hdSources);
-    return current.hdSources;
-  }
+  const validateHDSource=(workId,expected)=>verifyHDRegistration(db,workId,expected);
   store.hdCommitCurrent = (commit) => {
     try {
       validateHDSource(commit.workId, commit.body);
@@ -601,13 +683,19 @@ export function createDownloads({
       throw error;
     }
   };
-  store.canPublishDownload = (id) => {
+  store.canPublishDownload = (id, pending) => {
     const job = getJob(db, id);
     if (!job) return false;
     let current;
     try {
       current = binding(db);
       store.assertDownloadSource(db,job.workId,id);
+      // A retry may now target another image. Do not link a verified
+      // staging file for the old plan. Already placed bytes still recover.
+      if (job.instanceId && pending?.key?.startsWith('image-')) {
+        const target = job.expected.find(item => item.key === pending.key);
+        if (!target || !matchesSavedTarget(pending, target, job.candidates[target.key])) return false;
+      }
     } catch {
       return false;
     }
@@ -624,6 +712,9 @@ export function createDownloads({
   const change = (id, fn) =>
     store.withWrite((conn) => {
       const job = getJob(conn, id);
+      const slot = active.get(id);
+      if (slot && (job?.workId !== slot.workId || (job.instanceId ?? null) !== slot.instance))
+        throw needsReview();
       fn(job);
       put(conn, job);
       return job;
@@ -642,17 +733,17 @@ export function createDownloads({
       return present?current:null;
     }catch{return null;}
   }
-  function enqueue(conn,ids,scope='unsaved'){
-    return enqueueAuthorized(conn,ids,scope,interactiveAuth(conn));
+  function enqueue(conn,ids,scope='unsaved',missingKeys){
+    return enqueueAuthorized(conn,ids,scope,interactiveAuth(conn),missingKeys);
   }
-  function enqueueAuthorized(conn, ids, scope, auth) {
+  function enqueueAuthorized(conn, ids, scope, auth, missingKeys, batch) {
     if (
       !Array.isArray(ids) ||
       !ids.length ||
       !['unsaved', 'missing', 'repair', 'audio', 'repair-cover'].includes(scope)
     )
       throw invalid();
-    if(ids.some(id=>removalOwnsFiles(conn,id)))throw failure('NAS_REMOVAL_BUSY','作品正在处理删除或恢复，请先核对回执。');
+    if(ids.some(id=>removalOwnsFiles(conn,id,batch)))throw failure('NAS_REMOVAL_BUSY','作品正在处理删除或恢复，请先核对回执。');
     const groups = groupsFor(conn, ids);
     const eligible =
       scope === 'unsaved'
@@ -675,20 +766,20 @@ export function createDownloads({
       queued = 0,
       first,
       removed = 0;
+    const checks=batch??{};
     for (const workId of eligible) {
       const jobId =
         scope === 'audio' ? 'audio:' + workId : scope === 'repair-cover' ? 'hd:' + workId : workId;
-      const old = getJob(conn, jobId);
+      const old = priorJob(conn, jobId);
       first ??= jobId;
-      if (!old && conn.prepare('SELECT 1 FROM download_jobs WHERE id=?').get(jobId)) throw needsReview();
-      if (
-        conn
-          .prepare(
-            'SELECT 1 FROM media_files m LEFT JOIN archive_assets a ON m.id=a.id WHERE m.work_id=? AND a.id IS NULL LIMIT 1'
-          )
-          .get(workId)
-      )
-        throw needsReview();
+      if (!old) {
+        checks.hasJob??=conn.prepare('SELECT 1 FROM download_jobs WHERE id=?');
+        if (checks.hasJob.get(jobId)) throw needsReview();
+      }
+      checks.unregistered??=conn.prepare(
+        'SELECT 1 FROM media_files m LEFT JOIN archive_assets a ON m.id=a.id WHERE m.work_id=? AND a.id IS NULL LIMIT 1'
+      );
+      if (checks.unregistered.get(workId)) throw needsReview();
       if (old && !old.legacyTask && (tabs.active.includes(old.state) || old.cleanupPending)) {
         existing++;
         continue;
@@ -696,6 +787,17 @@ export function createDownloads({
       if (old?.state === 'waiting-auth' && old.auth.uid !== auth.uid) throw authRequired();
       const work = recordedWork(conn, workId);
       const frozen = freeze(work, scope === 'audio');
+      if (missingKeys) {
+        // Preserve the full manifest for identity checks and finalization.
+        // A later gap must not turn a healthy sibling into a transfer.
+        if (scope !== 'repair' || ids.length !== 1 || !missingKeys.size) throw needsReview();
+        let matched = 0;
+        for (const target of frozen.expected) {
+          if (missingKeys.has(target.key)) matched++;
+          else target.verifyOnly = true;
+        }
+        if (matched !== missingKeys.size) throw needsReview();
+      }
       for (const candidates of Object.values(frozen.candidates))
         for (const url of candidates) validMediaTarget(url);
       let hd;
@@ -719,7 +821,7 @@ export function createDownloads({
         cleanupPending: false,
         finalizationPending: false,
         reason: null
-      });
+      },undefined,!old && (scope==='missing'||scope==='unsaved') ? batch : undefined);
       queued++;
     }
     if (scope === 'unsaved') {
@@ -777,7 +879,7 @@ export function createDownloads({
       AND j.id NOT IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM maintenance_queue_links l WHERE l.job=j.id)
       ${action==='pause'?'':"AND NOT EXISTS (SELECT 1 FROM removal_items i JOIN removal_batches b ON b.token=i.token WHERE i.work_id=j.work_id AND b.scope IN ('files','restore-files') AND b.state IN ('running','paused','restoring','checking'))"}
       ${action==='cancel'?"AND NOT EXISTS (SELECT 1 FROM file_commits f WHERE f.work_id=j.work_id AND json_extract(f.body,'$.jobId')=j.id)":''}
-      ${resuming?"AND json_extract(m.body,'$.auth.uid')=? AND coalesce(json_extract(w.body,'$.remoteState'),'')<>'unavailable'":''}`)
+      ${resuming?`AND json_extract(m.body,'$.auth.uid')=? AND (${sourceStateSql})<>'unavailable'`:''}`)
       .run(JSON.stringify([...active.keys()]),...(resuming?[auth.uid]:[])).changes;
     if(!selected)return 0;
     const to={pause:'paused',resume:'queued',retry:'queued',cancel:'cancelled'}[action];
@@ -838,7 +940,14 @@ export function createDownloads({
     }
     return { changed };
   }
-  function control(conn, { action, jobId, ids, value, state }) {
+  function control(conn, { action, jobId, ids, value, state, retryVersion }) {
+    if (retryVersion !== undefined || (action==='retry' && state==='unavailable')) {
+      if (action !== 'retry' || state !== 'unavailable' || jobId !== undefined || !Array.isArray(ids) ||
+          ids.length !== 1 || typeof ids[0] !== 'string' || typeof retryVersion !== 'string') throw invalid();
+      const job = getJob(conn, ids[0]);
+      if (job?.id !== ids[0] || recoveredRetry(conn.prepare(retryViewSql).get(job.id,job.workId),job) !== retryVersion)
+        throw failure('NAS_DOWNLOAD_CHANGED','原任务或来源已变化，请刷新下载列表后重试。');
+    }
     if (action === 'hold' || action === 'release-hold') return setJobHold(conn, ids, action === 'hold');
     if (action === 'concurrency') {
       if (!Number.isInteger(value) || value < 1 || value > 6) throw invalid();
@@ -848,6 +957,16 @@ export function createDownloads({
     if (!['pause', 'resume', 'retry', 'cancel', 'clear'].includes(action)) throw invalid();
     const all = ids === null && !jobId;
     if (!all && !jobId && !Array.isArray(ids)) throw invalid();
+    if (action==='retry' || (action==='resume' && all)) {
+      const limit=mediaLimit(conn);
+      if(limit?.manual) {
+        const retrying=action==='retry' && conn.prepare(`SELECT 1 FROM download_jobs j
+          JOIN download_manifests m ON m.id=j.id WHERE j.state='waiting-rate'
+          AND json_extract(m.body,'$.auth.uid')=? AND (? OR j.id IN (SELECT value FROM json_each(?))) LIMIT 1`)
+          .get(limit.uid,Number(all),JSON.stringify(jobId?[jobId]:ids));
+        if(action==='resume'||retrying)releaseManualLimit(conn,interactiveAuth(conn).uid);
+      }
+    }
     if (all && ['pause', 'resume'].includes(action))
       conn
         .prepare('UPDATE download_options SET paused=?,revision=revision+1')
@@ -867,7 +986,15 @@ export function createDownloads({
         : [...new Set(ids)];
     let changed = batchChanges+fast;
     for (const id of keys) {
-      const job = getJob(conn, id);
+      let job;
+      try{job=getJob(conn,id);}
+      catch(error){
+        if(error.code!=='NAS_QUEUE_PLAN_INVALID'||action!=='cancel'||active.has(id))throw error;
+        const cancelled=rejectPendingPlan(conn,id,'cancelled',state);
+        if(cancelled===null)throw error;
+        if(cancelled)changed++;
+        continue;
+      }
       if (!job) {
         if (jobId) throw invalid();
         continue;
@@ -936,13 +1063,15 @@ export function createDownloads({
     )
       throw authRequired();
   }
-  async function fetchSourceMedia(url, options, guard) {
+  async function fetchSourceMedia(url, options, guard, queueUid) {
     let target = validMediaTarget(url);
     const headers = new Headers(options.headers);
     headers.set('Referer', 'https://www.douyin.com/');
     headers.set('Accept-Encoding','identity');
     for (let hops = 0; hops < 6; hops++) {
       guard();
+      const probe=gate.check();
+      const uid=queueUid ?? binding(db,writerBinding).uid;
       const response = await fetchAsset(target, {
         method: options.method==='HEAD'?'HEAD':'GET',
         headers,
@@ -951,15 +1080,22 @@ export function createDownloads({
         signal: options.signal
       });
       try {
-        guard();
         if (response.url && validMediaTarget(response.url) !== target)
           throw failure('NAS_MEDIA_TARGET', '来源返回了未核对的资源地址。');
+        if (response.status === 429) {
+          // The origin has already refused this account's request. A late
+          // pause or revoked preview still wins for the caller, never for
+          // shortening the account's deadline.
+          try { gate.refused(uid,response.headers?.get?.('retry-after')); }
+          finally { guard(response.status); }
+        }
+        guard(response.status);
         if (redirectCodes.includes(response.status)) {
           target = validMediaTarget(response.headers.get('location'), target);
           await response.body?.cancel();
           continue;
         }
-        if (response.status === 429) throw failure('SOURCE_RATE_LIMITED', '来源要求稍后重试。');
+        if (response.ok && queueUid && gate.accepted(probe,uid)) wake?.();
         return {
           url: target,
           status: response.status,
@@ -975,14 +1111,16 @@ export function createDownloads({
     throw failure('NAS_MEDIA_REDIRECTS', '资源重定向次数过多。');
   }
   const fetchMedia = (url, options, job) =>
-    fetchSourceMedia(url, options, () => requireWriter(job, options.signal));
-  async function refresh(job, signal) {
+    fetchSourceMedia(url, options, () => requireWriter(job, options.signal),job.auth.uid);
+  function requestDetail(job, signal, profileId) {
     requireWriter(job, signal);
     const work = store.work(job.workId);
     if (!work) throw needsReview();
-    const observed = await source.readDownloadDetail({
-      workId: job.workId, ...job.auth, signal, verifyPage: work.type === 'images' ? 'note' : 'video'
+    return source.readDownloadDetail({
+      workId: job.workId, ...job.auth, profileId, signal, queueRefresh:true, verifyPage: work.type === 'images' ? 'note' : 'video'
     });
+  }
+  function applyDetail(job, signal, observed) {
     requireWriter(job, signal);
     if (observed?.id !== job.workId) throw needsReview();
     if (observed.remoteState === 'unavailable') {
@@ -990,7 +1128,7 @@ export function createDownloads({
         requireWriter(job, signal);
         conn
           .prepare(
-            "UPDATE works SET body=json_set(body,'$.remoteState','unavailable','$.sourceStatus',json(?)) WHERE id=?"
+            "UPDATE works SET body=json_set(json_remove(body,'$.sourceAttempt'),'$.remoteState','unavailable','$.sourceStatus',json(?)) WHERE id=?"
           )
           .run(
             JSON.stringify(observed.sourceStatus ?? { state: 'unavailable', method: 'platform' }),
@@ -1009,7 +1147,161 @@ export function createDownloads({
     });
   }
 
-  async function downloadOne(job, target, home, signal, candidateOnly = false) {
+  // HD repairs and legacy manifests keep their file lock during lookup,
+  // but must discard stale results just like unlocked ordinary downloads.
+  async function refresh(job, signal) {
+    gate.check();
+    const prepared=prepareRefresh(job,undefined,signal);
+    let observed;
+    try {
+      try {
+        observed=await abortable(requestDetail(job,signal,prepared.profile),signal);
+      } finally {
+        // A failed lookup may still fall back to a stored cover candidate.
+        validateRefresh(prepared,signal);
+      }
+    } finally {
+      prepared.identity.release();
+    }
+    return applyDetail(job,signal,observed);
+  }
+
+  const catalogue = db.prepare('SELECT revision FROM catalogue_version WHERE id=1');
+  function resourcePlan(job) {
+    const work=assertWorkFiles(store,job.workId);
+    return contentHash([work.type,wantedResources(work,job.audioOnly).map(item=>[
+      item.key,item.kind,item.sourceIdentity,candidateDigest(item.candidates)
+    ])]);
+  }
+  function prepareRefresh(job,index,signal) {
+    requireWriter(job,signal);
+    refreshCandidates(job,assertWorkFiles(store,job.workId));
+    const plan=resourcePlan(job);
+    const current=index===undefined ? getJob(db,job.id) : change(job.id,item=>{
+      if (item.instanceId!==job.instanceId) throw needsReview();
+      item.phase='preparing';
+    });
+    if (current?.workId!==job.workId || current.instanceId!==job.instanceId) throw needsReview();
+    return {
+      job:current, index, plan, manifest:contentHash(current),
+      profile:writerBinding.get().profile_id, limitEpoch:gate.epoch(),
+      identity:library.observeWorkIdentities(catalogue.get().revision)
+    };
+  }
+
+  function validateRefresh(prepared,signal) {
+    const {job,identity}=prepared;
+    requireWriter(job,signal);
+    const current=getJob(db,job.id);
+    if (!current || current.instanceId!==job.instanceId || current.workId!==job.workId ||
+        current.manualHold || contentHash(current)!==prepared.manifest) throw needsReview();
+    if (writerBinding.get().profile_id!==prepared.profile) throw authRequired();
+    gate.check();
+    if (prepared.limitEpoch!==gate.epoch()) throw failure('SOURCE_RATE_LIMITED','媒体来源的等待条件已变化，请稍后重试。');
+    identity.checkRevision(catalogue.get().revision);
+    if (!identity.same(job.workId) || resourcePlan(job)!==prepared.plan) throw needsReview();
+    if (removalOwnsFiles(db,job.workId)) throw failure('NAS_REMOVAL_BUSY','请先处理此作品的删除或恢复回执。');
+  }
+
+  // Only the provider read leaves the per-work critical section. Keep the
+  // admitted queue slot until the same operation has settled or been stopped.
+  async function resumeRefresh(prepared,signal) {
+    const { job,index,identity }=prepared;
+    let released=false;
+    try {
+      validateRefresh(prepared,signal);
+      const observed=await abortable(requestDetail(job,signal,prepared.profile),signal);
+      signal.throwIfAborted();
+      // An archive or maintenance operation can now own the same work.
+      // Wait without reserving its lock, so a pause can release our slot.
+      let barrier;
+      while ((barrier=workFileBarrier(layout,job.workId))) {
+        await abortable(barrier.catch(()=>{}),signal);
+        signal.throwIfAborted();
+      }
+      return await withWorkFiles(layout,job.workId,async()=>{
+        validateRefresh(prepared,signal);
+        identity.release();
+        released=true;
+        if (store.pendingFileCommits(job.workId).some(c=>
+          ['verified','swapping','moving','placed','review','hd-withdrawing'].includes(c.stage)))
+          throw failure('NAS_FILE_REVIEW','作品有待核对的文件提交，请先完成整理。');
+        const next=applyDetail(job,signal,observed);
+        // Reopen and verify the current home and target; never use paths or
+        // file handles from before the lookup. The one refresh is spent.
+        return saveJob(next,signal,index);
+      });
+    } finally {
+      if (!released) identity.release();
+    }
+  }
+
+  // Every admitted work already reserves one connection until its files
+  // settle. Lend an unused slot only when there is no other runnable work.
+  let borrowed = 0;
+  function canBorrow(additional, third = false) {
+    // A third image only helps when one album has the engine to itself.
+    // Leave a slot available for a work arriving during the transfer.
+    if (third && active.size !== 1) return false;
+    const opts=db.prepare('SELECT concurrency,paused FROM download_options').get();
+    const required=active.size+borrowed+additional+Number(third);
+    if (opts.paused || required>opts.concurrency || gate.held() ||
+        required>gate.concurrency(opts.concurrency)) return false;
+    const busy = [...active.values()].map(slot=>slot.workId);
+    if (!nextCandidates(0,busy,matcherBusy()).length) return true;
+    wake?.();
+    return false;
+  }
+  function freshImage(job,target){
+    return !db.prepare('SELECT 1 FROM media_files WHERE id=?').get(job.workId+':'+target.key) &&
+      !store.pendingFileCommits(job.workId).some(c=>c.body.key===target.key);
+  }
+  // A later image can lose its borrowed slot or run strictly in order.
+  // Validate the same target in either case, including a replaced URL list.
+  function checkImageTarget(job,target,current){
+    if (!job.instanceId || !target.key.startsWith('image-')) return;
+    current ??= getJob(db,job.id);
+    const index=job.expected.indexOf(target);
+    if (current?.instanceId!==job.instanceId || current.workId!==job.workId ||
+        !current.expected?.[index] || !Array.isArray(current.candidates?.[target.key]) ||
+        contentHash(current.expected[index])!==contentHash(target) ||
+        contentHash(current.candidates[target.key])!==contentHash(job.candidates[target.key]))
+      throw needsReview();
+  }
+  const albumWindow = 3;
+  function startNextImage(job, index, home, signal, depth = 2) {
+    if (depth > albumWindow) return;
+    const target = job.expected[index];
+    const third = depth === 3;
+    if (!job.instanceId || target?.verifyOnly || !target?.key.startsWith('image-') ||
+        !job.candidates[target.key]?.length || job.completedKeys.includes(target.key)) return;
+    if (!canBorrow(1,third)) return;
+    // Existing files and checkpoints stay on the normal repair/resume path.
+    if (!freshImage(job,target)) return;
+    const controller=new AbortController();
+    const stop=AbortSignal.any([signal,controller.signal]);
+    // Only a valid response for the second image can admit the third.
+    // Borrow again through the same live queue, rate and capacity checks.
+    const slot={controller};
+    borrowed++;
+    slot.done=downloadOne(job,target,home,stop,false,{
+      stageOnly:true,third,started:performance.now(),
+      beginNext(){
+        if (depth < albumWindow) slot.next ??= startNextImage(job,index+1,home,stop,depth+1);
+      }
+    })
+      .then(best=>({best}),error=>{
+        slot.next?.controller.abort();
+        return {error};
+      })
+      .finally(()=>{
+        borrowed--;
+        wake?.();
+      });
+    return slot;
+  }
+
+  async function downloadOne(job, target, home, signal, candidateOnly = false, pair) {
     const existing = await resolveResource({
       store,
       layout,
@@ -1019,6 +1311,17 @@ export function createDownloads({
       allowMissing: true,
       signal
     });
+    if (pair?.stageOnly && existing) return;
+    // The original image can commit progress before the borrowed slot
+    // resumes here. After a slow turn, let other work run before the next
+    // stage is allocated. Never carry the earlier admission across a yield.
+    if (pair?.stageOnly && performance.now()-pair.started>=18) {
+      await new Promise(resolve=>setImmediate(resolve));
+      signal.throwIfAborted();
+      await new Promise(resolve=>setImmediate(resolve));
+      requireWriter(job,signal);
+      if (!canBorrow(0,pair.third)||!freshImage(job,target)) return;
+    }
     const observationIdentity = target.sourceIdentity ? null : candidateDigest(job.candidates[target.key]);
     const changed =
       !!existing &&
@@ -1026,7 +1329,7 @@ export function createDownloads({
     if (existing && !candidateOnly) {
       if (!existing.missing && !changed) {
         requireWriter(job, signal);
-        saveProgress(job.id, target);
+        saveProgress(job, target);
         return;
       }
       change(job.id, (current) => {
@@ -1034,6 +1337,8 @@ export function createDownloads({
         current.filesComplete = false;
       });
     }
+    if (target.verifyOnly)
+      throw failure('NAS_MEDIA_SET_REVIEW', '复查后其他文件发生变化，请在作品检查与补齐中重新检查并确认缺失文件。');
     if (!job.candidates[target.key].length) throw notAvailable();
     requireWriter(job, signal);
     const cover = target.key === 'cover';
@@ -1059,6 +1364,9 @@ export function createDownloads({
       });
       try {
         store.fileHook('beforeFileWrite', { workId: job.workId, kind: target.kind, file: stage.dir });
+        // A waiting work or a lower limit can claim the slot while the
+        // directory opens. The ordinary path will recheck this stage.
+        if (pair?.stageOnly && !canBorrow(0,pair.third)) return;
         let lastProgress = 0;
         const result =
           (await stagedTransfer(stage, urlHash, signal)) ??
@@ -1070,6 +1378,7 @@ export function createDownloads({
             extension,
             checkpointBytes,
             fetchMedia: async (address, options) => {
+              checkImageTarget(job,target);
               const response = await fetchMedia(address, options, job);
               try {
                 await assertFileStage(stage, layout);
@@ -1095,6 +1404,8 @@ export function createDownloads({
             maxBytes: target.kind === 'audio' ? 256 * 1024 * 1024 : Infinity,
             progress(bytes, totalBytes) {
               requireWriter(job, signal);
+              if (bytes===0) pair?.beginNext();
+              if (pair?.stageOnly) return;
               if (bytes === 0 || Date.now() - lastProgress >= 750) {
                 lastProgress = Date.now();
                 change(job.id, (current) => {
@@ -1121,7 +1432,7 @@ export function createDownloads({
         if (!cover) break;
       } catch (error) {
         const saved = stage.commit.body.checkpoint;
-        if (saved?.offset && writerState.get(job.id)?.state === 'pausing')
+        if (!pair?.stageOnly && saved?.offset && writerState.get(job.id)?.state === 'pausing')
           change(job.id, current => {
             current.phase = 'transferring';
             current.bytes = saved.offset;
@@ -1132,6 +1443,7 @@ export function createDownloads({
           signal.aborted ||
           storage.has(error?.code) ||
           authErrors.has(error?.code) ||
+          (error?.code === 'NAS_MEDIA_SET_REVIEW' && job.instanceId && target.key.startsWith('image-')) ||
           ['NAS_MEDIA_TARGET', 'NAS_MEDIA_REDIRECTS', 'SOURCE_RATE_LIMITED', 'NAS_FILE_REVIEW'].includes(
             error?.code
           )
@@ -1145,7 +1457,7 @@ export function createDownloads({
     requireWriter(job, signal);
     const area = ({ dimensions }) => (dimensions.width ?? 0) * (dimensions.height ?? 0);
     const best = comparisons.toSorted((a, b) => area(b) - area(a))[0];
-    if (candidateOnly) return best;
+    if (candidateOnly || pair?.stageOnly) return best;
     if (cover && target.sourceIdentity && new Set(job.candidates.cover.map(coverObject)).size === 1) {
       best.stage.commit.body.selectedCoverIdentity = target.identity;
     }
@@ -1161,6 +1473,11 @@ export function createDownloads({
           sha256: existing.sha256
         }
       : null;
+    return publishDownload(job,target,home,signal,best,previous);
+  }
+
+  async function publishDownload(job,target,home,signal,best,previous) {
+    requireWriter(job,signal);
     await verifyAndPlace({
       store,
       layout,
@@ -1174,9 +1491,12 @@ export function createDownloads({
       dimensions: best.dimensions,
       onRegistered: () => {
         requireWriter(job, signal);
-        saveProgress(job.id, target);
+        saveProgress(job, target);
       },
-      guard: () => requireWriter(job, signal)
+      guard: () => {
+        requireWriter(job,signal);
+        checkImageTarget(job,target);
+      }
     });
     {
       const pending = await cleanFileStages({
@@ -1193,8 +1513,9 @@ export function createDownloads({
     }
   }
 
-  function saveProgress(id, target) {
-    return change(id, (job) => {
+  function saveProgress(expected, target) {
+    return change(expected.id, (job) => {
+      checkImageTarget(expected,target,job);
       job.phase = 'preparing';
       job.bytes = 0;
       job.byteTotal = null;
@@ -1293,6 +1614,7 @@ export function createDownloads({
             [
               'SOURCE_RATE_LIMITED',
               'NAS_MEDIA_SET_REVIEW',
+              'NAS_REMOVAL_BUSY',
               'NAS_FILE_REVIEW',
               'NAS_MEDIA_TARGET',
               'NAS_FILE_OPERATION'
@@ -1387,7 +1709,7 @@ export function createDownloads({
     });
   }
 
-  async function saveJob(job, signal) {
+  async function saveJob(job, signal, resumeIndex = null) {
     const { workId } = job;
     assertWorkFiles(store, workId);
     if (store.pendingFileCommits(workId).some((commit) => commit.stage === 'review')) {
@@ -1395,13 +1717,18 @@ export function createDownloads({
     }
     const home = await ensureHome({ store, layout, workId, guard: () => requireWriter(job, signal) });
 
-    let refreshed = false;
+    let refreshed = resumeIndex !== null;
     if (job.hdInputs && !job.finalizationPending) {
       change(job.id, (current) => {
         current.phase = 'matching';
       });
-      await withWorkFiles(layout, '\0hd-matching', () => repairCover(job, home, signal));
-      for (const item of job.expected) saveProgress(job.id, item);
+      try {
+        await withWorkFiles(layout, '\0hd-matching', () => repairCover(job, home, signal));
+      } finally {
+        active.get(job.id).matching=false;
+        wake?.();
+      }
+      for (const item of job.expected) saveProgress(job, item);
     }
     // A later collection read can supply the cover missing from a saved queue entry.
     if (!job.hdInputs && !job.finalizationPending && job.candidates.cover?.length === 0) {
@@ -1416,15 +1743,45 @@ export function createDownloads({
         }
       }
     }
-    for (const target of job.hdInputs || job.finalizationPending ? [] : job.expected) {
-      requireWriter(job, signal);
+    const targets = job.hdInputs || job.finalizationPending ? [] : job.expected;
+    let ahead;
+    for (let index=resumeIndex ?? 0; index<targets.length; index++) {
+      const target=targets[index];
+      const slot = active.get(job.id);
+      slot.inTransfer = true;
       try {
-        await downloadOne(job, target, home, signal);
+        requireWriter(job,signal);
+        if (ahead) {
+          const result=await ahead.done;
+          ahead=ahead.next;
+          requireWriter(job,signal);
+          if (result.error) throw result.error;
+          if (result.best) {
+            // A later image may finish first, but registration, progress
+            // and cleanup always follow the original image order.
+            checkImageTarget(job,target);
+            await publishDownload(job,target,home,signal,result.best,null);
+            continue;
+          }
+        }
+        const pair = target.key.startsWith('image-') && index+1<targets.length
+          ? {beginNext(){ ahead ??= startNextImage(job,index+1,home,signal); }}
+          : undefined;
+        await downloadOne(job,target,home,signal,false,pair);
       } catch (error) {
+        while (ahead) {
+          ahead.controller.abort();
+          await ahead.done;
+          ahead=ahead.next;
+        }
         if (!sourceRetry(error) || refreshed || signal.aborted) throw error;
+        if (job.instanceId) return {lookup:prepareRefresh(job,index,signal)};
+        // Legacy jobs without a durable instance ID retain the locked path.
         refreshed = true;
         job = await refresh(job, signal);
         await downloadOne(job, target, home, signal);
+      } finally {
+        slot.inTransfer = false;
       }
     }
     requireWriter(job, signal);
@@ -1458,21 +1815,27 @@ export function createDownloads({
         "SELECT 1 FROM maintenance_queue_links l JOIN maintenance_items i ON i.run=l.run AND i.work_id=l.work_id WHERE l.job=? AND json_extract(i.result,'$.registration')='pending' LIMIT 1"
       )
       .get(job.id);
-    if (deferred||sharedRepairPeers(db,job).some(p=>p.state==='awaiting-registration')) return job;
+    // Release the transfer's work lock before verifying all waiting read tickets.
+    if (active.get(job.id)?.archiveRequested || deferred ||
+        sharedRepairPeers(db,job).some(p=>p.state==='awaiting-registration')) return {registration:job};
+    const initial = job.id === workId && !!job.instanceId && archiveRevision(store, workId) === 0;
     const result = await finalizeWorkFiles({
       store,
       layout,
       workId,
       jobId: job.id,
+      jobInstanceId: job.instanceId,
       signal,
       guard: () => requireWriter(job, signal)
     });
-    await finishJob(job, signal, result);
+    await finishJob(job, signal, result, initial && result.verifiedMetadata === true);
   }
-  async function finishJob(job, signal, result) {
+  async function finishJob(job, signal, result, firstArchive = false) {
     const { workId } = job;
     requireWriter(job, signal);
-    const cleanupPending = await cleanFileStages({ store, layout, workId, jobId: job.id });
+    const cleanupPending = await cleanFileStages({
+      store, layout, workId, jobId: job.id, registrationPending: !result.ok
+    });
     const checkNeeded = db
       .prepare(
         'SELECT 1 FROM maintenance_file_state WHERE work_id=? UNION ALL SELECT 1 FROM maintenance_queue_links WHERE job=? LIMIT 1'
@@ -1485,7 +1848,7 @@ export function createDownloads({
     requireWriter(job, signal);
     store.withWrite((conn) => {
       const current = getJob(conn, job.id);
-      if (current.state !== 'running' || closing) return;
+      if (current?.state !== 'running' || current.workId!==workId || current.instanceId!==job.instanceId || closing) return;
       current.cleanupPending = cleanupPending;
       current.state = result.ok && !current.cleanupPending ? 'complete' : 'finalization-pending';
       current.finalizationPending = current.state !== 'complete';
@@ -1495,13 +1858,15 @@ export function createDownloads({
           ? { code: 'CLEANUP_PENDING', message: '下载已登记，临时文件仍待清理。' }
           : null;
       put(conn, current, inventory);
+      if (firstArchive && current.state === 'complete') recordFirstBackupArchive(conn, current);
     });
   }
 
   async function execute(id, controller) {
-    const { workId } = getJob(db, id);
+    const before=getJob(db,id);
+    const { workId,instanceId } = before;
+    const owns=job=>job?.workId===workId && job.instanceId===instanceId;
     try {
-      const before=getJob(db,id);
       const guardRecovery=()=>{
         controller.signal.throwIfAborted();
         if(!stopping.has(before.state))store.assertDownloadSource(db,workId,id);
@@ -1514,9 +1879,9 @@ export function createDownloads({
         jobId: id,
         guard: guardRecovery
       });
-      const deferred=await withWorkFiles(layout, workId, async () => {
+      let outcome=await withWorkFiles(layout, workId, async () => {
         const current = getJob(db, id);
-        if (!['queued', 'running'].includes(current.state) || closing) return;
+        if (!owns(current) || !['queued', 'running'].includes(current.state) || closing) return;
         const error = recovered.find((r) => r.error)?.error;
         if (error) throw failure(error.code, error.message);
         const job = change(id, (j) => {
@@ -1527,13 +1892,15 @@ export function createDownloads({
         requireWriter(job, controller.signal);
         return saveJob(job, controller.signal);
       });
+      if(outcome?.lookup) outcome=await resumeRefresh(outcome.lookup,controller.signal);
+      const deferred=outcome?.registration;
       if(deferred){
         const signal=controller.signal;
         const result=await archive.reconcileArchive({workId,signal,guard:()=>requireWriter(deferred,signal)});
         await withWorkFiles(layout,workId,()=>finishJob(deferred,signal,result));
       }
     } catch (e) {
-      if (!closing)
+      if (!closing && owns(getJob(db,id)))
         change(id, (job) => {
           if (stopping.has(job.state)||job.state==='unavailable'||active.get(id)?.fence!==(job.sourceFence??0)) return;
           job.reason =
@@ -1553,50 +1920,67 @@ export function createDownloads({
         });
     } finally {
       const job = getJob(db, id);
-      if (job.state === 'pausing')
+      if (owns(job) && job.state === 'pausing')
         change(id, (j) => {
           j.state = j.resumeAfterPause && !j.manualHold ? 'queued' : 'paused';
           delete j.resumeAfterPause;
         });
-      if (job.state === 'cancelling') await cleanCancelledJob(workId, id, 'cancelling');
+      if (owns(job) && job.state === 'cancelling') await cleanCancelledJob(workId, id, 'cancelling');
     }
   }
   async function cleanCancelledJob(workId, id, expectedState, guard) {
-    await withWorkFiles(layout, workId, async () => {
+    const requested = getJob(db,id);
+    if (requested?.workId !== workId || requested.state !== expectedState) return;
+    const owns = job => job?.workId === workId && job.instanceId === requested.instanceId &&
+      job.state === expectedState && (expectedState !== 'cancelled' || job.cleanupPending);
+    const stillCurrent = () => {
       guard?.();
-      const job = getJob(db, id);
-      if (job?.workId !== workId || job.state !== expectedState) return;
-      if (expectedState === 'cancelled' && (!job.cleanupPending || removalOwnsFiles(db, workId))) return;
+      return owns(getJob(db,id)) && !removalOwnsFiles(db,workId);
+    };
+    return withWorkFiles(layout, workId, async () => {
+      guard?.();
+      if (!owns(getJob(db,id))) return;
+      // A cancelling row must leave the dispatch set even when file removal
+      // has taken over. Retain the cleanup obligation instead of spinning.
       let reviewReason;
-      const pending = await cleanFileStages({
-        store, layout, workId, jobId: id, onReview(reason) { reviewReason = reason; }
+      const pending = removalOwnsFiles(db,workId) || await cleanFileStages({
+        store, layout, workId, jobId: id, stillCurrent, onReview(reason) {
+          // Keep precise existing review instructions ahead of generic cleanup stages.
+          if (!reviewReason || reason.code === 'NAS_FILE_REVIEW') reviewReason = reason;
+        }
       });
-      store.withWrite(conn => {
+      guard?.();
+      return store.withWrite(conn => {
         const current = getJob(conn, id);
-        if (current?.state !== expectedState || current.workId !== workId) return;
+        if (!owns(current) || (expectedState==='cancelled' && removalOwnsFiles(conn,workId))) return;
         current.state = 'cancelled';
         current.cleanupPending = pending;
         current.reason = pending ? reviewReason ?? { code: 'CLEANUP_PENDING', message: '临时文件清理未完成，请核对暂存目录。' } : null;
         put(conn, current);
+        // The cleanup flag itself advances the work version. Return only
+        // the version produced inside this transaction to the repair owner.
+        if(guard)return conn.prepare('SELECT revision FROM download_work_versions WHERE work_id=?').get(workId)?.revision;
       });
     });
   }
   const nextCandidates = createDownloadScheduler(db);
-  let wake;
-  function runJobs() {
-    if (closing) return task || Promise.resolve();
-    for (const [id, slot] of active) if (stopping.has(getJob(db, id)?.state)) slot.controller.abort();
-    if (task) {
-      rerun = true;
-      wake?.();
-      return task;
-    }
-    rerun = false;
-    task = (async () => {
-      while (!closing) {
+  const grouped = observeQueueCounts(db);
+  const matcherBusy = () => [...active.values()].some(slot=>slot.matching);
+  let wake, dispatch;
+  const failures = [];
+  function notify() { wake?.(); }
+  function failed(error) {
+    failures.push(error);
+    notify();
+  }
+  async function drain() {
+    try {
+      while (!closing && !failures.length) {
         const opts = db.prepare('SELECT concurrency,paused FROM download_options').get();
-        const candidates = active.size < opts.concurrency
-          ? nextCandidates(opts.paused, [...active.values()].map(slot => slot.workId))
+        const held = opts.paused || Number(gate.held());
+        const capacity = held ? opts.concurrency : gate.concurrency(opts.concurrency)-borrowed;
+        const candidates = active.size < capacity
+          ? nextCandidates(held, [...active.values()].map(slot => slot.workId),matcherBusy())
           : [];
         // Registration checks every registered file. Run this work's admitted byte repairs first.
         const nextByWork = new Map();
@@ -1604,11 +1988,22 @@ export function createDownloads({
           const next = nextByWork.get(row.work_id);
           if (!next || (next.registration_only && !row.registration_only)) nextByWork.set(row.work_id, row);
         }
+        let rescan=false;
         for (const row of nextByWork.values()) {
-          if (active.size >= opts.concurrency) break;
+          if (active.size >= capacity) break;
           if (active.has(row.id) || [...active.values()].some((a) => a.workId === row.work_id)) continue;
+          let admitted;
+          try{admitted=getJob(db,row.id);}
+          catch(error){
+            if(error.code!=='NAS_QUEUE_PLAN_INVALID')throw error;
+            if(!store.withWrite(conn=>rejectPendingPlan(conn,row.id,'review')))throw error;
+            rescan=true;
+            continue;
+          }
           const controller = new AbortController(),
-            slot = { workId: row.work_id, controller, fence: getJob(db,row.id).sourceFence ?? 0 };
+            slot = { workId: row.work_id, controller, fence: admitted.sourceFence ?? 0,
+              instance:admitted.instanceId ?? null,
+              matching:!!admitted.hdInputs && !admitted.finalizationPending && !stopping.has(admitted.state) };
           active.set(row.id, slot);
           // A catalogue reader may revoke the source while this socket is waiting for a response.
           const monitor = setInterval(() => {
@@ -1621,41 +2016,83 @@ export function createDownloads({
             }
           }, 350);
           monitor.unref();
-          slot.task = execute(row.id, controller).finally(() => {
+          // One completion subscription per slot, even if thousands of
+          // shorter jobs finish while this transfer is still pending.
+          slot.task = execute(row.id, controller).catch(failed).finally(() => {
             clearInterval(monitor);
             active.delete(row.id);
+            notify();
           });
+          // Requery before filling the remaining slots. Other HD repairs
+          // cannot run yet, even if they occupy the next 32 queue positions.
+          if (slot.matching) {
+            rescan=true;
+            break;
+          }
         }
-        if (!active.size) break;
-        await Promise.race(
-          [...active.values()]
-            .map((s) => s.task)
-            .concat(
-              new Promise((resolve) => {
-                wake = resolve;
-              })
-            )
-        );
+        if (rescan && active.size<capacity) continue;
+        if (!active.size && !dispatch) break;
+        // Install the waiter without yielding between the check and assignment.
+        await new Promise(resolve => { wake = resolve; });
         wake = null;
       }
-      await Promise.all([...active.values()].map((s) => s.task));
-      if (!closing) await archive.run();
-    })().finally(() => {
+    } catch (error) {
+      failed(error);
+    }
+    // Reject only after every previously admitted writer has settled.
+    if (active.size || dispatch) await Promise.all([dispatch,...[...active.values()].map(slot=>slot.task)]);
+    if (failures.length) return;
+    if (!closing) {
+      const nextPass=new AbortController();
+      wake=()=>nextPass.abort();
+      try { await archive.run(undefined,undefined,{dispatchSignal:nextPass.signal}); }
+      finally { wake=null; }
+    }
+  }
+  function wakeJobs() {
+    // A batch can cancel an active partial transfer. Interrupt that request
+    // after the batch commit, even if its body has not produced more bytes.
+    for (const [id, slot] of active) if (stopping.has(writerState.get(id)?.state)) slot.controller.abort();
+    notify();
+  }
+  function runJobs() {
+    if (closing) return task || Promise.resolve();
+    if (task) {
+      rerun = true;
+      try { wakeJobs(); } catch (error) { failed(error); }
+      return task;
+    }
+    rerun = false;
+    task = drain().catch(failed).then(async () => {
+      // A new batch may have started while the final archive was running.
+      // Keep the stop condition visible until its dispatcher has returned.
+      if (failures.length && dispatch) await dispatch;
       task = null;
+      if (failures.length === 1) throw failures.pop();
+      if (failures.length) throw new AggregateError(failures.splice(0),'下载任务异常');
       if (rerun && !closing) return runJobs();
     });
     return task;
   }
-  let dispatch;
   function run(){
     if(closing)return task??Promise.resolve();
-    if(!dispatch)dispatch=dispatchBatches(store,{enqueue:enqueueAuthorized,classify:classifyAdmission,closed:()=>closing,wake:()=>void runJobs().catch(()=>{}),
-      authorized:backgroundAuth}).finally(()=>{dispatch=null;});
-    return Promise.all([dispatch,runJobs()]).then(()=>{if(!closing)return runJobs();});
+    if(!dispatch && !failures.length)dispatch=dispatchBatches(store,{
+      enqueue:(conn,ids,scope,auth,statements)=>enqueueAuthorized(conn,ids,scope,auth,undefined,statements),
+      classify:classifyAdmission,closed:()=>closing||failures.length>0,wake:wakeJobs,
+      authorized:backgroundAuth}).catch(failed).finally(()=>{dispatch=null;notify();});
+    return runJobs();
   }
+  const backup={library,store,classify:classifyAdmission,account:()=>source?.account?.(),enqueue};
   return {
     enqueue,
     admit,submitIds,previewQuery,batchPage,authorizeBatch,explicitIds,admissionRows,admissionReport,
+    freezeBackupBlock,
+    stageBackup:(db,block,ledger)=>stageBackup(db,block,ledger,backup),
+    inspectBackup:(block,id,access,signal)=>inspectBackup(backup,block,id,access,signal),
+    reconcileBackup:(block,id,ledger,signal)=>reconcileBackup(backup,block,id,ledger,signal),
+    saveBackupResult:(block,id,ledger,signal,readOwner)=>reconcileBackup(backup,block,id,ledger,signal,{save:true,readOwner}),
+    stageBackupRepair:(block,id,ledger,proposal,signal,readOwner)=>reconcileBackup(backup,block,id,ledger,signal,{proposal,readOwner}),
+    previewBackup:(db,block,authority,receipt)=>previewBackupBlock(db,block,authority,receipt,classifyAdmission),
     previewUid:()=>source?.account()?.uid??null,
     admitPreview(conn,rows,scope,context){
       const auth=interactiveAuth(conn);
@@ -1664,9 +2101,10 @@ export function createDownloads({
     },
     fenceUnavailable,stopUnavailable,
     fetchSourceMedia,
-    sourceAuthorization: () => binding(db),
+    sourceAuthorization: () => binding(db,writerBinding,true),
     readMediaDetail:(workId,auth,signal,verifyPage)=>source.readDownloadDetail({workId,...auth,signal,verifyPage}),
     archive,
+    cardPreviews,
     retryCancelledCleanup: (workId, id, guard) => cleanCancelledJob(workId, id, 'cancelled', guard),
     control,
     preview: (conn, ids) => {
@@ -1688,8 +2126,11 @@ export function createDownloads({
     },
     audioState:db=>queueState(db,true),
     state: queueState,
-    states: db => {
-      const rows = queueCounts(db);
+    // In-process work only. Paused or queued manifests do not imply active I/O.
+    hasActiveWork:()=>!closing&&active.size>0,
+    queueReadStamp:()=>closing ? undefined : grouped.stamp(),
+    states: (db,stamp,owner) => {
+      const rows = grouped.read(db,stamp,owner);
       return { queue: queueState(db, false, rows), audioQueue: queueState(db, true, rows) };
     },
     store,
@@ -1698,11 +2139,15 @@ export function createDownloads({
     async close() {
       if (closing) return;
       closing = true;
+      gate.close();
+      cardPreviews.close();
       wake?.();
       for (const slot of active.values()) slot.controller.abort();
       try {
-        await archive.close();
-        await Promise.all([task,dispatch]);
+        const results=await Promise.allSettled([task,dispatch,archive.close()]);
+        const errors=results.filter(r=>r.status==='rejected').map(r=>r.reason);
+        if(errors.length===1)throw errors[0];
+        if(errors.length)throw new AggregateError(errors,'下载服务关闭时发生异常');
       } finally {
         store.close();
       }

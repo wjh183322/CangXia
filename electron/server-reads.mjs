@@ -39,6 +39,8 @@ export function registerReadHandlers({ ipc, client, notify, openExternal }) {
         job.steps.at(-1);
       const isBatch = batchRequested || (job.steps.length > 1 && !job.selectedStep);
       const organizing = job.organizing === true || (step.mode === 'sample' && job.running && ['sample-limit', 'sample-end'].includes(step.outcome));
+      const batchArchive = isBatch && !job.selectedStep && job.batchArchiveProgress?.batchId === jobId
+        ? job.batchArchiveProgress : null;
       const batch = isBatch ? {
         ...job,
         running: job.running || organizing,
@@ -84,6 +86,8 @@ export function registerReadHandlers({ ipc, client, notify, openExternal }) {
             added: step.added,
             restored: step.restored,
             stage: organizing ? 'organizing' : 'reading',
+            ...(batchArchive ? { archive:batchArchive } :
+              job.archiveProgress && job.archiveProgress.stepId === step.token && { archive:job.archiveProgress }),
             startedAt: Date.parse(step.startedAt)
           }
         }

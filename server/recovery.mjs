@@ -1,3 +1,4 @@
+import { INDEX_SCHEMA, isIndexTable, rebindDetachedLedger } from './catalogue-ledger.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
@@ -7,24 +8,27 @@ import { verifyFormat } from './downloads.mjs';
 import { audioInfo } from '../electron/audio-info.mjs';
 import { mediaList, serveMedia } from './media.mjs';
 import { resolveResource, moveExclusive, registeredAssetProof, currentHDCover } from './files.mjs';
-import { contentHash } from '../shared/backup-protocol.mjs';
+import { contentHash } from '../shared/content-hash.mjs';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { sqlitePath, sqliteScratch } from './sqlite-path.mjs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   APP_ID,
   CURRENT_SCHEMA,
   openLibrary,
+  openingRead,
   writeDurably,
   syncDirectory,
   connect,
   describe,
+  digestTables,
   inspectLayout,
   isUuid,
   verifyIdentity
 } from './library.mjs';
-import { detachBatchCredentials, inventory, verifiedSnapshot } from './upgrade.mjs';
+import { detachOperationalState, inventory, verifiedSnapshot } from './upgrade.mjs';
 import { child, directory, disjoint, fileProof, segment } from './rehearsal-files.mjs';
 
 // A separate process cannot release the live download worker's POSIX SQLite lock by closing a descriptor.
@@ -70,7 +74,7 @@ export async function verifyRestore({
     (await fileProof(file)).sha256 !== m.databaseSha256
   )
     throw Error('恢复数据库身份或文件摘要不符。');
-  const db = new DatabaseSync(pathToFileURL(file).href + '?mode=ro&immutable=1', { readOnly: true });
+  const db = new DatabaseSync(sqlitePath(file, 'ro&immutable=1'), { readOnly: true });
   try {
     db.exec('PRAGMA trusted_schema=OFF');
     if (
@@ -145,14 +149,13 @@ export async function verifyRestore({
   };
 }
 function businessFingerprint(db) {
+  const indexed=db.prepare('PRAGMA user_version').get().user_version===INDEX_SCHEMA;
   const hash = createHash('sha256');
-  for (const { name } of db
-    .prepare(
-      "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT IN ('interactive_lease','command_receipts') AND name NOT GLOB 'sqlite_*' ORDER BY name"
-    )
-    .iterate()) {
+  for (const { name,table,order } of digestTables(db)) {
+    if(indexed&&isIndexTable(name))continue;
+    if(name==='interactive_lease'||name==='command_receipts'||name.startsWith('sqlite_'))continue;
     hash.update(name + '\n');
-    for (const row of db.prepare('SELECT * FROM "' + name + '" ORDER BY rowid').iterate())
+    for (const row of db.prepare('SELECT * FROM ' + table + ' ORDER BY ' + order).iterate())
       hash.update(JSON.stringify(row) + '\n');
   }
   return hash.digest('hex');
@@ -176,27 +179,27 @@ export async function preserveBeforeRollback({
     throw Error('请明确确认要封存的资料库、版本及镜像摘要。');
   const layout = inspectLayout(root, libraryId),
     writer = connect(layout);
+  let phase = '读取账号';
   try {
     writer.exec('BEGIN');
     if (destination) {
       directory(destination);
       disjoint(root, destination);
     }
-    const boundUid = writer.prepare('SELECT uid FROM source_account WHERE singleton=1').get()?.uid;
+    // Establish the WAL snapshot before reading any business data. Only
+    // this first read may wait for another opener rebuilding the WAL index.
+    const boundUid = openingRead(writer, 'SELECT uid FROM source_account WHERE singleton=1')?.uid;
     if (!boundUid || (uid && uid !== boundUid)) throw Error('要封存的资料库账号不符。');
     guard();
+    phase = '核对封存前数据';
     const status = describe(layout, writer);
     const before = destination && businessFingerprint(writer);
+    const databaseBytes = BigInt(writer.prepare('PRAGMA page_count').get().page_count) *
+      BigInt(writer.prepare('PRAGMA page_size').get().page_size);
     writer.exec('COMMIT');
     const s = fs.statfsSync(destination ?? root, { bigint: true });
-    if (
-      s.bavail * s.bsize <
-      BigInt(writer.prepare('PRAGMA page_count').get().page_count) *
-        BigInt(writer.prepare('PRAGMA page_size').get().page_size) *
-        2n +
-        1048576n
-    )
-      throw Error('快照空间不足。');
+    if (s.bavail * s.bsize < databaseBytes * 2n + 1048576n) throw Error('快照空间不足。');
+    phase = '创建快照';
     const receipt = await verifiedSnapshot(layout, status, {
       imageDigest,
       rehearsal: true,
@@ -207,6 +210,7 @@ export async function preserveBeforeRollback({
         ? path.join(destination, path.basename(receipt.snapshot))
         : path.join(layout.dir, receipt.snapshot),
       mediaRoot = path.join(layout.dir, 'media');
+    phase = '验证快照';
     const verification = await verifyRestore({
       snapshot,
       mediaRoot,
@@ -215,9 +219,11 @@ export async function preserveBeforeRollback({
       libraryId,
       guard
     });
+    phase = '核对封存后数据';
     writer.exec('BEGIN');
     guard();
-    const updatedAfterSnapshot = !!destination && before !== businessFingerprint(writer);
+    const updatedAfterSnapshot = !!destination &&
+      (verifyIdentity(writer, libraryId) !== status.from || before !== businessFingerprint(writer));
     return {
       ...receipt,
       snapshot,
@@ -227,6 +233,12 @@ export async function preserveBeforeRollback({
       verification,
       requiresExternalCopy: true
     };
+  } catch (error) {
+    // The worker reports only the message. Keep the stage and SQLite
+    // extended code, never paths, statements or account information.
+    if (error?.code === 'ERR_SQLITE_ERROR' && [5, 6].includes(error.errcode & 255))
+      error.message = `封存时资料库繁忙（${phase}，SQLite ${error.errcode}）。`;
+    throw error;
   } finally {
     writer.close();
   }
@@ -406,7 +418,7 @@ export async function restoreApproved(input) {
     dbSize * 3n + manifest.media.reduce((n, r) => n + BigInt(r.size), 1048576n)
   )
     throw Error('独立恢复目标空间不足。');
-  const scratch = fs.mkdtempSync(path.join(parent, '.cx-restore-'));
+  const scratch = sqliteScratch(path.join(parent, '.cx-restore-'));
   try {
     const dir = path.join(scratch, 'cangxia-server'),
       archive = path.join(dir, 'media');
@@ -417,14 +429,16 @@ export async function restoreApproved(input) {
     await fs.promises.copyFile(child(snapshot, 'library.sqlite'), file, fs.constants.COPYFILE_EXCL);
     if ((await fileProof(file)).sha256 !== manifest.databaseSha256)
       throw Error('恢复数据库复制期间发生变化。');
-    // Also detach older v17 recovery points created before batch bindings were scrubbed.
-    // Sanitize only the verified new copy. The sealed external snapshot stays byte-identical.
-    const copy=new DatabaseSync(pathToFileURL(file).href+'?mode=rw');
+    // Redact only the verified new file. Never rewrite the sealed input
+    // or change an in-place upgrade's account and pause state.
+    const copy=new DatabaseSync(sqlitePath(file,'rw'));
     try{
-      if(copy.prepare(`SELECT 1 FROM download_batches WHERE json_type(auth,'$.sessionKey') IS NOT NULL
-        OR state IN ('pending','paused','waiting-auth') LIMIT 1`).get()){
-        copy.exec('PRAGMA secure_delete=ON');detachBatchCredentials(copy);copy.exec('VACUUM');
-      }
+      copy.exec('PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON; BEGIN IMMEDIATE');
+      detachOperationalState(copy,CURRENT_SCHEMA);
+      copy.exec('COMMIT');
+      // Already detached copies do not need another full database rewrite.
+      if(copy.prepare('SELECT total_changes() AS n').get().n)copy.exec('VACUUM');
+      if(CURRENT_SCHEMA===INDEX_SCHEMA)rebindDetachedLedger(copy);
     }finally{copy.close();}
     for (const item of manifest.media) {
       guard();

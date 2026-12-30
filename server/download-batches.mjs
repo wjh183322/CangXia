@@ -1,6 +1,6 @@
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {randomUUID} from 'node:crypto';
-import {contentHash} from '../shared/backup-protocol.mjs';
+import {contentHash} from '../shared/content-hash.mjs';
 import {failure} from './service-error.mjs';
 
 export const admissionThreshold=64;
@@ -153,14 +153,26 @@ export async function dispatchBatches(store,{enqueue,classify,authorized,closed,
         return;
       }
       const set=db.prepare("UPDATE download_batch_items SET state=?,reason=? WHERE batch=? AND work_id=? AND state IN ('pending','pending-removal')");
-      const items=db.prepare(`SELECT i.work_id,i.version,i.state,v.revision FROM download_batch_items i
+      // Each state has an index ordered by rowid within the batch. Merge the
+      // two streams before joining versions, so only this slice is resolved.
+      const items=db.prepare(`WITH first_items AS MATERIALIZED (
+        SELECT rowid AS seq FROM download_batch_items WHERE batch=? AND state='pending'
+        UNION ALL
+        SELECT rowid AS seq FROM download_batch_items WHERE batch=? AND state='pending-removal'
+        ORDER BY seq LIMIT 16
+      )
+      SELECT i.work_id,i.version,i.state,v.revision FROM first_items f
+        CROSS JOIN download_batch_items i ON i.rowid=f.seq
         LEFT JOIN download_work_versions v ON v.work_id=i.work_id
-        WHERE i.batch=? AND i.state IN ('pending','pending-removal') ORDER BY i.rowid LIMIT 16`).all(batch.id);
+        ORDER BY f.seq`).all(batch.id,batch.id);
       // One item per work in this batch. Classify the slice in the same
       // transaction as admission, and keep order and savepoints per work.
       const decisions = compact
         ? new Map(classify(db, items.map(row => row.work_id)).map(row => [row.id, row]))
         : null;
+      // Share prepared statements, never row data or authorization. A new
+      // transaction gets a fresh set even when it continues the same batch.
+      const statements={};
       for(const row of items){
         let state='changed',reason='作品、文件或已有任务的版本已变化，请重新选择。';
         let dispatch=row.version===row.revision;
@@ -174,14 +186,16 @@ export async function dispatchBatches(store,{enqueue,classify,authorized,closed,
         if(dispatch){
           db.exec('SAVEPOINT batch_item');
           try{
-            const result=enqueue(db,[row.work_id],batch.scope,auth);
+            const result=enqueue(db,[row.work_id],batch.scope,auth,statements);
             state=result.queued?'queued':result.existing?'existing':result.removed?'removed':'skipped';
             reason=null;
           }catch(error){
+            // A whole-transaction rollback also removes this savepoint.
+            if(!db.isTransaction)throw error;
             db.exec('ROLLBACK TO batch_item');
             if(!error.status && !error.code?.startsWith('NAS_') && !error.code?.startsWith('SOURCE_'))throw error;
             state='failed';reason='来源、文件或任务未通过核对，请重新选择。';
-          }finally{db.exec('RELEASE batch_item');}
+          }finally{if(db.isTransaction)db.exec('RELEASE batch_item');}
         }
         set.run(state,reason,batch.id,row.work_id);
       }

@@ -1,13 +1,13 @@
 name: Server edition candidate
 on:
   push:
-    branches: [codex/server-edition-full]
+    branches: [codex/server-edition-full, codex/server-refactor, codex/server-verify-04256]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   windows:
-    if: github.ref == 'refs/heads/codex/server-edition-full'
+    if: github.ref == 'refs/heads/codex/server-edition-full' || github.ref == 'refs/heads/codex/server-refactor' || github.ref == 'refs/heads/codex/server-verify-04256'
     runs-on: windows-2025
     timeout-minutes: 65
     steps:
@@ -38,7 +38,10 @@ jobs:
         run: |
           $env:CANGXIA_TEST_COVER_PYTHON=(Get-Command python).Source
           npm run test:server-desktop
+      - run: node tests/server-edition/upgrade-continuity.mjs --v17
+      - run: node tests/server-edition/upgrade-continuity.mjs --v17 --large
       - run: npm run dist
+      - run: node scripts/verify-server-release-files.mjs release/server
       - shell: pwsh
         run: ./scripts/smoke-server-install.ps1
       - uses: actions/upload-artifact@v4
@@ -47,8 +50,45 @@ jobs:
           path: release/server/candidate.json
           if-no-files-found: error
           retention-days: 7
+  windows-upgrade:
+    if: github.ref == 'refs/heads/codex/server-refactor' || github.ref == 'refs/heads/codex/server-verify-04256'
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c36c0b406f5c478263ca62f64d6ac2f358d60534
+          path: previous-desktop
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with: {node-version: '24.21.0', package-manager-cache: false}
+      - name: Build both installers on a fresh runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($root in @('previous-desktop', '.')) {
+            Push-Location -LiteralPath $root
+            try {
+              npm ci --ignore-scripts --no-audit --no-fund
+              node node_modules/electron/install.js
+              if ($root -eq '.') {
+                npm run dist
+                node scripts/verify-server-release-files.mjs release/server
+              } else {
+                npm run build
+                $revision = git rev-parse HEAD
+                node node_modules/electron-builder/cli.js --win nsis --x64 --publish never "-c.extraMetadata.sourceRevision=$revision" -c.extraMetadata.protocolVersion=1
+              }
+            } finally { Pop-Location }
+          }
+      - name: Upgrade the installed 0.4.13 build and verify profile continuity
+        shell: pwsh
+        run: ./scripts/smoke-server-install.ps1 -PreviousBuild
   linux:
-    if: github.ref == 'refs/heads/codex/server-edition-full'
+    if: github.ref == 'refs/heads/codex/server-edition-full' || github.ref == 'refs/heads/codex/server-refactor' || github.ref == 'refs/heads/codex/server-verify-04256'
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:

@@ -10,8 +10,18 @@ export function sourceState(work) {
   return work?.remoteState === 'unavailable' ? 'unavailable' : work?.sourceStatus?.state || 'unchecked';
 }
 
+// The legacy desktop keeps sourceState(). A server list hit can imply normal
+// availability but is not proof of a successful detail verification.
 export function hasSourceVerdict(work) {
-  return [work?.remoteState, work?.sourceStatus?.state].some(state => state === 'available' || state === 'unavailable');
+  return work?.remoteState === 'unavailable' ||
+    ['available','unavailable'].includes(work?.sourceStatus?.state);
+}
+
+export function serverSourceState(work) {
+  if (work?.remoteState === 'unavailable') return 'unavailable';
+  if (hasSourceVerdict(work)) return work.sourceStatus.state;
+  if (work?.sourceAttempt?.state === 'unknown' || work?.sourceStatus?.state === 'unknown') return 'unknown';
+  return observedAccess(work);
 }
 
 export const goneMessage=value=>{const text=String(value||'');return !/权限|私密|私享|好友可见|仅.*可见|登录|验证码|访问受限|暂时|可能|或者/.test(text)&&/作品已删除|视频已删除|作品不存在|视频不存在|作品已被删除|视频已被删除|作品已下架|视频已下架/.test(text);};
