@@ -37,6 +37,9 @@ jobs:
       - shell: pwsh
         run: |
           $env:CANGXIA_TEST_COVER_PYTHON=(Get-Command python).Source
+          $env:CANGXIA_DESKTOP_SESSION_TEST='1'
+          node --test --test-name-pattern='Windows original UI decodes' tests/server-edition/media-export.test.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           npm run test:server-desktop
       - run: node tests/server-edition/upgrade-continuity.mjs --v17
       - run: node tests/server-edition/upgrade-continuity.mjs --v17 --large

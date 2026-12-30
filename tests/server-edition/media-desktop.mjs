@@ -14,6 +14,33 @@ app.commandLine.appendSwitch('disable-gpu');
 // restored synthetic image and the NAS accepted the recovery report.
 const {ServerMedia}=await import('../../electron/server-media.mjs');
 const originalProtocol=ServerMedia.prototype.protocol;
+let exportStage='not started';
+function exportError(error){
+  const code=String(error?.code??'');
+  if(/^[A-Z_]{2,36}$/.test(code))return code;
+  const text=String(error?.message??'');
+  if(/选择范围|清单已变化/.test(text))return 'selection-changed';
+  if(/目录|文件夹/.test(text))return 'directory';
+  if(/已过期/.test(text))return 'expired';
+  if(/锁定|使用权/.test(text))return 'grant';
+  return 'other';
+}
+const prepareExport=ServerMedia.prototype.prepare, startExport=ServerMedia.prototype.start;
+ServerMedia.prototype.prepare=function(...args){
+  exportStage='prepare';
+  try{
+    const plan=prepareExport.apply(this,args);
+    exportStage=plan.nonempty?'nonempty':'prepared';
+    return plan;
+  }catch(error){exportStage+=' '+exportError(error);throw error;}
+};
+ServerMedia.prototype.start=function(...args){
+  exportStage='start';
+  const job=startExport.apply(this,args);
+  job.then(result=>{exportStage=result.needsConfirmation?'confirm':'queued';},
+    error=>{exportStage+=' '+exportError(error);});
+  return job;
+};
 const repaintStatuses=[];
 const dropRepaint=process.env.CANGXIA_TEST_DROP_FIRST_REPAINT==='1';
 ServerMedia.prototype.protocol=async function(request,epoch){
@@ -34,6 +61,10 @@ async function wait(check, label) {
     if (await check()) return;
     await delay(50);
   }
+  if(label==='.flat-directory'||label==='export complete'){
+    const evidence=await js('JSON.stringify(window.exportProbe)');
+    console.error('Export timing',exportStage,evidence);
+  }
   if(label==='missing card hidden'||label==='same-version grid recovery'){
     const picture=await js(`(()=>{const node=document.querySelector('[data-work-id="42"] .cover-button img');
       return node&&{complete:node.complete,width:node.naturalWidth,style:node.style.display,
@@ -48,7 +79,7 @@ async function wait(check, label) {
     const summary=await js(`window.cangxia.state().then(s=>s.flatQueue.batches.map(b=>({
       complete:b.complete,failed:b.failed,paused:b.paused,jobs:b.jobs.map(j=>({state:j.state,done:j.done,total:j.total,
       reason:/清单已变化/.test(j.message)?'selection changed':/目录已变化/.test(j.message)?'directory changed':/校验/.test(j.message)?'verification':'other'}))})))`);
-    throw Error('Timed out waiting for export: '+JSON.stringify(summary));
+    throw Error('Timed out waiting for export at '+exportStage+': '+JSON.stringify(summary));
   }
   throw Error(
     'Timed out: ' +
@@ -183,6 +214,19 @@ app.whenReady().then(async () => {
       return true;
     })()`), 'select work in account collection');
     await visible('.selection-dock[aria-busy="false"] .button:not(:disabled)');
+    // Only observe this synthetic window. Record the short-lived error category,
+    // never account data or paths, even if the toast disappears before timeout.
+    await js(`(() => {
+      window.exportProbe={};
+      const probe=new MutationObserver(()=>{
+        const text=document.querySelector('.toast span')?.textContent;
+        if(!text)return;
+        window.exportProbe.notice=/资料库或选择范围|导出清单|原选择/.test(text)?'selection':
+          /使用权|连接/.test(text)?'connection':/目录|文件夹/.test(text)?'directory':'other';
+      });
+      probe.observe(document.body,{subtree:true,childList:true,characterData:true});
+      window.stopExportProbe=()=>probe.disconnect();
+    })()`);
     await button('单独下载');
     await visible('.flat-directory');
     await click('.flat-directory');
@@ -201,8 +245,13 @@ app.whenReady().then(async () => {
       'chosen output'
     );
     await button('使用此目录');
+    // The confirmation is a different dialog. Wait for the chosen path to
+    // reach the enabled control, then submit once without accepting a retry.
+    await wait(()=>js(`document.querySelector('.flat-directory span')?.textContent===${JSON.stringify(dir)}
+      && !!document.querySelector('.flat-setup + .modal-footer .primary:not(:disabled)')`),'export destination ready');
     await button('开始单独下载');
     await wait(() => js("document.querySelector('.flat-badge')?.textContent==='已完成'"), 'export complete');
+    await js('window.stopExportProbe()');
     let opened;
     shell.openPath = async (dir) => {
       opened = dir;
