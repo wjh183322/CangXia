@@ -85,6 +85,17 @@ if(mode==='seed'){
   fs.writeFileSync(path.join(area,'media','fixture.png'),png);
   db.prepare('INSERT INTO media_files VALUES(?,?,?,?,?)').run('m1','501','fixture.png',png.length,createHash('sha256').update(png).digest('hex'));
   db.close();
+}else if(mode==='restore-17'){
+  const {restoreApproved,verifyRegisteredPlayback}=await import('../../server/recovery.mjs');
+  const snapshot=path.join(root,'snapshot'),mediaRoot=path.join(root,'media'),target=path.join(root,'recovered');
+  const manifestSha256=process.env.CANGXIA_RESTORE_SHA256;
+  assert.match(manifestSha256,/^[a-f0-9]{64}$/);
+  const result=await restoreApproved({snapshot,mediaRoot,target,manifestSha256,libraryId:id,uid:'42',confirmed:true});
+  assert.equal(result.databaseVerified,true);
+  assert.equal(result.registeredFiles,2);
+  assert.equal(result.verifiedPlayback,1);
+  assert.deepEqual(await verifyRegisteredPlayback(target,id),{streamed:1,inactive:[]});
+  assert.equal(createHash('sha256').update(fs.readFileSync(path.join(snapshot,'manifest.json'))).digest('hex'),manifestSha256);
 }else if(mode==='upgrade'||mode==='upgrade-17'){
   const from=mode==='upgrade'?1:17;
   const plan=inspectUpgrade(root,id),imageDigest=process.env.CANGXIA_DEPLOYED_DIGEST;
@@ -112,4 +123,5 @@ if(mode==='seed'){
   try{
     assert.equal(library.read(db=>db.prepare('SELECT title FROM works WHERE id=?').get('501')).title,expectedTitle);
   }finally{library.close();}
+  if(from===17)console.log(receipt.manifestSha256);
 }else throw Error('Unknown fixture action');

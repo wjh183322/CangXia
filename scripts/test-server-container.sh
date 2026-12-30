@@ -48,16 +48,17 @@ check_upgrade() {
   original="$CANGXIA_LIBRARY/cangxia-server"
   db="$original/library.sqlite"
   identity_before=$(sha256sum "$CANGXIA_CONFIG/identity/"*.json "$CANGXIA_CONFIG/identity/server.crt" "$CANGXIA_CONFIG/identity/library-id" "$original/identity.json")
-  local restored="$seed/restore-$version/cangxia-server"
-  mkdir -m 700 "$seed/restore-$version" "$restored" "$restored/snapshots"
-  cp -a "$original/identity.json" "$original/media" "$restored/"
+  local restored="$seed/restore-$version" seal
+  mkdir -m 700 "$restored"
+  cp -a "$original/media" "$restored/"
   old_bytes=$(sha256sum "$db")
   refuse
   grep -q migration-required "$seed/refusal"
   test "$old_bytes" = "$(sha256sum "$db")"
   test -z "$(ls -A "$original/snapshots")"
   # Only the generated offline fixture approves migration of its own v17 database.
-  fixture_run upgrade-17
+  seal=$(fixture_run upgrade-17)
+  [[ "$seal" =~ ^[a-f0-9]{64}$ ]]
   for launch in first restart; do
     echo "Verifying $version migration ($launch)"
     up
@@ -66,11 +67,14 @@ check_upgrade() {
     test "$identity_before" = "$(sha256sum "$CANGXIA_CONFIG/identity/"*.json "$CANGXIA_CONFIG/identity/server.crt" "$CANGXIA_CONFIG/identity/library-id" "$original/identity.json")"
     "${compose[@]}" down --timeout 20
   done
-  # Reopen a separate copy of the pre-upgrade snapshot with its original image.
-  snapshot=("$original"/snapshots/*/library.sqlite)
+  # The pre-upgrade database still pins the original directory and media identities.
+  # The old runtime must verify and rebind a detached copy before serving its files.
+  snapshot=("$original"/snapshots/*/manifest.json)
   test "${#snapshot[@]}" = 1
-  export CANGXIA_LIBRARY="$seed/restore-$version"
-  install -m 600 "${snapshot[0]}" "$restored/library.sqlite"
+  cp -a "${snapshot[0]%/manifest.json}" "$restored/snapshot"
+  echo "Verifying detached restore with $version"
+  CANGXIA_LIBRARY="$restored" CANGXIA_IMAGE="$old_image" CANGXIA_RESTORE_SHA256="$seal" fixture_run restore-17
+  export CANGXIA_LIBRARY="$restored/recovered"
   CANGXIA_IMAGE="$old_image" up
   node tests/server-edition/compose-fixture.mjs populated "$CANGXIA_LIBRARY" "$CANGXIA_CONFIG/identity"
   "${compose[@]}" down --timeout 20
