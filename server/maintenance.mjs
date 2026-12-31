@@ -8,6 +8,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { catalogueRevision, confirmedSelection } from './catalogue.mjs';
 import { cleanupReason, withWorkFiles } from './files.mjs';
+import { refreshCheckedMedia } from './removal.mjs';
 import {
   inventoryReasons,
   inspectInventory,
@@ -27,6 +28,7 @@ const invalid = () => failure(400, 'INVALID_CHECK', '检查范围或参数无效
 const stale = () => failure(409, 'CHECK_CHANGED', '检查结果或资料库已变化，请刷新并重新选择。');
 const reasons = {
   ...inventoryReasons,
+  NAS_MEDIA_CHECK_AGAIN: '文件状态变化或任务尚未结束，请稍后重新检查。',
   NAS_FILE_CHECK_REQUIRED: '文件状态需要重新检查。',
   NAS_DOWNLOAD_FAILED: '下载未完成，请在下载管理查看原因并重试。',
   NAS_CLEANUP_PENDING: '下载暂存尚待清理，请在下载管理核对。',
@@ -253,11 +255,11 @@ function describeJobs(db,id,rows) {
     issues.push({ ...issue('NAS_REGISTRATION_PENDING', 'registration'), scope: 'archive' });
   return issues;
 }
-async function files(downloads, id, signal, inspected) {
+async function files(downloads, id, signal, inspected, onStampChange) {
   const { store, layout } = downloads,
     work = recordedWork(store.db, id);
   if (!work) throw stale();
-  const inventory = await inspectInventory({ store, layout, work, signal, wantedResources });
+  const inventory = await inspectInventory({ store, layout, work, signal, wantedResources, onStampChange });
   inspected?.(inventory);
   const { verified, bytes } = inventory,
     issues = [...jobIssues(store.db, id), ...inventory.issues];
@@ -760,12 +762,14 @@ export function createMaintenance({ library, downloads }) {
         !/^[0-9a-f]{64}$/.test(scope.archive.journal))) ||
       typeof scope.archive.missing!=='boolean'))throw new ChangedScope();
     let scanRevision,metadataVerified;
+    const changes=[];
     const inventory=()=>withWorkFiles(downloads.layout,workId,()=>{
       session.guard(downloads.store.db);
       // A prior owner may have finished registration while this scan was
       // waiting. Read the version only after acquiring the file lock.
       scanRevision=guard(downloads.store.db).revision;
-      return files(downloads,workId,signal,info=>{metadataVerified=info.metadataVerified;});
+      return files(downloads,workId,signal,info=>{metadataVerified=info.metadataVerified;},
+        kind==='files'?change=>changes.push(change):undefined);
     });
     let result, operations = [];
     if (kind === 'reconcile') {
@@ -859,13 +863,25 @@ export function createMaintenance({ library, downloads }) {
         }
       }
     }
-    commit((db,current) => {
+    const publish=()=>commit((db,current) => {
       if(scope?.archive && result.registration==='complete' && !settleRegistration(db,result,scope.archive))
         throw new ChangedScope();
       if (kind === 'files' || kind === 'repair') {
         const mediaIssues = result.issues.filter(
           (i) => i.stage === 'files' || i.code === 'NAS_MEDIA_SET_REVIEW'
         );
+        if(changes.length && !mediaIssues.length){
+          if(current.revision===scanRevision && refreshCheckedMedia(db,downloads.layout,workId,changes)){
+            result.refreshedMedia=changes.length;
+          }else{
+            // Recording a transient block as a file-state change would
+            // itself invalidate a pending batch's confirmed work version.
+            result.issues.push(issue('NAS_MEDIA_CHECK_AGAIN','files'));
+            result.fileStatus='blocked';
+            result.repairable=false;
+            return storeResult(db,id,workId,result,observedAt);
+          }
+        }
         saveInventoryState(db, workId, mediaIssues);
         // Saving the inventory may itself advance the work version. Do not
         // certify a scan interrupted by a change to its work or queue.
@@ -899,6 +915,8 @@ export function createMaintenance({ library, downloads }) {
       }
       storeResult(db, id, workId, result, observedAt, atCheck);
     });
+    if(changes.length)await withWorkFiles(downloads.layout,workId,publish);
+    else publish();
     if (result.queued) void downloads.run().catch(() => {});
   }
 

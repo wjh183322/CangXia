@@ -1462,7 +1462,7 @@ export async function resolveResource(options) {
   return resolveRegisteredResource(options, row, registeredAssetProof(store.db, workId, row));
 }
 
-async function resolveRegisteredResource({ store, layout, workId, verify, allowMissing, signal, onMetadata }, row, proof) {
+async function resolveRegisteredResource({ store, layout, workId, verify, allowMissing, signal, onMetadata, onStampChange }, row, proof) {
   if (!permitsResource(store, workId)) return null;
   if (!proof) throw review();
   // Refresh the store pins for every asset. Never reuse the work directory
@@ -1504,13 +1504,23 @@ async function resolveRegisteredResource({ store, layout, workId, verify, allowM
   // Path, parent, inode, link count, size and mtime have already been checked above.
   const unchanged = verify === 'if-changed' && located.stat.ctimeNs > 0n &&
     proof.registeredChangeNs === String(located.stat.ctimeNs);
+  let verifiedStamp;
   if (verify && !unchanged) {
     store.fileHook('beforeResourceVerify', asset);
-    await assertDigest(located, proof, 1, signal, row.kind === 'metadata' ? onMetadata : undefined);
+    verifiedStamp = await assertDigest(located, proof, 1, signal, row.kind === 'metadata' ? onMetadata : undefined);
   }
   signal?.throwIfAborted();
   if (!permitsResource(store, workId)) return null;
   assertResourceRegistration(store, asset);
+  // Only an explicit full inventory collects these. A quick read, GET or
+  // legacy registration cannot authorize a new media version.
+  if (onStampChange && verify === true && row.kind !== 'metadata' && proof.registeredChangeNs) {
+    if (verifiedStamp !== String(located.stat.ctimeNs)) throw review();
+    if (verifiedStamp !== proof.registeredChangeNs) {
+      if (typeof proof.registeredChangeNs !== 'string' || !/^[1-9]\d*$/.test(proof.registeredChangeNs) || located.stat.ctimeNs <= 0n) throw review();
+      onStampChange({asset, verifiedStamp, homeIdentity:home.identity});
+    }
+  }
   return asset;
 }
 

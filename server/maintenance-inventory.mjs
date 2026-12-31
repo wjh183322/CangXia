@@ -10,7 +10,7 @@ export const inventoryReasons = {
 const issue = (code, stage, key) => ({ code, stage, ...(key && { key }), reason: inventoryReasons[code] });
 export const knownKey = (key) =>
   /^(?:video|cover(?:-hd)?|metadata|audio|image-\d{1,6})$/.test(key) ? key : undefined;
-export async function inspectInventory({ store, layout, work, signal, wantedResources }) {
+export async function inspectInventory({ store, layout, work, signal, wantedResources, onStampChange }) {
   const id = work.id;
   const rows = store.resources(id),
     issues = [];
@@ -30,6 +30,7 @@ export async function inspectInventory({ store, layout, work, signal, wantedReso
         key: row.key,
         verify: true,
         allowMissing: true,
+        onStampChange,
         signal
       });
       if (!value) throw Error('resource changed');

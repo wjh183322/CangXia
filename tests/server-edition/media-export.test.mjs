@@ -4005,3 +4005,107 @@ test('old per-card abort signals cannot close a reused verified connection',asyn
     assert.ok(client.state().owned);
   }finally{unblock.resolve();first.abort();second.abort();}
 });
+
+async function inspectById(f,id) {
+  const c=f.client;
+  const view=await c.query('list-works',{source:'all'});
+  const {id:run}=await c.command({kind:'start-check',entityVersion:0,operationId:randomUUID(),
+    payload:{kind:'files',selection:{source:'all',revision:view.revision,scope:view.scope,all:false,ids:[id],confirmedCount:1}}});
+  for(let i=0;i<150;i++){
+    const page=await c.query('check-page',{id:run});
+    if(page.state!=='running'){
+      assert.equal(page.state,'complete');
+      assert.equal(page.items.length,1);
+      return page.items[0];
+    }
+    await new Promise(resolve=>setTimeout(resolve,20));
+  }
+  assert.fail('file check did not settle');
+}
+
+test('full check renews two ctime-only image registrations once, keeps old URLs stale and original bytes unchanged',async t=>{
+  const f=await fixture(t);
+  await f.connect();
+  const {client,library,downloads}=f;
+  const items=async()=>(await client.query('work-detail',{id:'42'})).media.filter(m=>m.key.startsWith('image-'));
+  const saved=()=>downloads.store.resources('42').filter(r=>r.key.startsWith('image-'));
+  const stamps=()=>saved().map(r=>{
+    const s=fs.lstatSync(path.join(downloads.layout.media,r.relative_path),{bigint:true});
+    return [s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs,r.sha256];
+  });
+  const read=async (item,options={})=>{
+    const response=await pinnedMedia(client.config,client.grant,item,{signal:client.signal(),...options});
+    const data=[];
+    for await(const chunk of response)data.push(chunk);
+    return [response.statusCode,Buffer.concat(data)];
+  };
+  const queue=()=>library.read(db=>db.prepare('SELECT id,body FROM download_manifests ORDER BY id').all());
+  const before=await items(),initial=stamps(),jobs=queue();
+  assert.equal(before.length,2);
+  const mark=()=>library.read(db=>db.prepare("SELECT resource_id,json_extract(body,'$.registeredChangeNs') c FROM file_commits WHERE work_id='42' AND resource_id LIKE '42:image-%' AND stage='registered' ORDER BY resource_id").all().map(r=>r.c));
+  library.write(db=>assert.equal(db.prepare("UPDATE file_commits SET body=json_set(body,'$.registeredChangeNs','1') WHERE stage='registered' AND resource_id LIKE '42:image-%'").run().changes,2));
+  for(const item of before)assert.equal((await read(item))[0],409);
+  assert.deepEqual(mark(),['1','1']);
+  const count=f.full();
+  const result=await inspectById(f,'42');
+  assert.equal(result.fileStatus,'complete');
+  assert.equal(f.full()-count,downloads.store.resources('42').length,'only one full verification per file');
+  const fresh=await items();
+  assert.equal(fresh.length,2);
+  assert.deepEqual(mark(),initial.map(s=>String(s[4])));
+  for(let i=0;i<2;i++){
+    const item=fresh[i];
+    assert.notEqual(item.version,before[i].version);
+    assert.equal((await read(before[i]))[0],409);
+    assert.equal((await read(item,{head:true}))[0],200);
+    assert.deepEqual(await read(item,{range:'bytes=0-15'}),[206,png.subarray(0,16)]);
+    assert.deepEqual(await read(item),[200,png]);
+  }
+  await inspectById(f,'42');
+  assert.deepEqual(await items(),fresh);
+  assert.deepEqual(stamps(),initial);
+  assert.deepEqual(queue(),jobs);
+});
+
+for(const problem of ['mtime','same-size bytes','replacement','changed during scan','pending batch','no stamp','paused job','stale target']){
+  test('ctime-only update preserves all versions on '+problem,async t=>{
+    let afterFirst;
+    const f=await fixture(t,{removalHook(stage,asset){
+      if(stage==='beforeResourceVerify'&&asset.id==='42:image-1')afterFirst?.();
+    }});
+    await f.connect();
+    const {library,downloads}=f;
+    const rows=()=>library.read(db=>db.prepare(`SELECT a.id,a.revision,f.body FROM archive_assets a
+      JOIN file_commits f ON f.resource_id=a.id WHERE a.id LIKE '42:image-%' AND f.stage='registered' ORDER BY a.id`).all());
+    const filename=key=>path.join(downloads.layout.media,downloads.store.resources('42').find(r=>r.key===key).relative_path);
+    const first=filename('image-0'),second=filename('image-1');
+    const workRevision=()=>library.read(db=>db.prepare("SELECT revision FROM download_work_versions WHERE work_id='42'").get().revision);
+    library.write(db=>{
+      db.exec("UPDATE file_commits SET body=json_set(body,'$.registeredChangeNs','1') WHERE stage='registered' AND resource_id LIKE '42:image-%'");
+      if(problem==='no stamp')db.exec("UPDATE file_commits SET body=json_remove(body,'$.registeredChangeNs') WHERE resource_id LIKE '42:image-%'");
+      if(problem==='pending batch'){
+        db.exec("INSERT INTO download_batches VALUES ('batch','test','missing','{}','{}',1,'pending',1)");
+        db.exec("INSERT INTO download_batch_items SELECT 'batch',work_id,revision,'pending',NULL FROM download_work_versions WHERE work_id='42'");
+      }
+      if(problem==='paused job')db.exec("UPDATE download_jobs SET state='paused' WHERE work_id='42'");
+    });
+    if(problem==='mtime')fs.utimesSync(second,1,1);
+    if(problem==='same-size bytes'){
+      const data=fs.readFileSync(second);data[data.length-1]^=1;fs.writeFileSync(second,data);
+      library.write(db=>db.prepare("UPDATE file_commits SET body=json_set(body,'$.mtimeNs',?) WHERE resource_id='42:image-1'")
+        .run(String(fs.statSync(second,{bigint:true}).mtimeNs)));
+    }
+    if(problem==='replacement'){
+      fs.renameSync(second,second+'.first');
+      fs.copyFileSync(second+'.first',second);
+    }
+    if(problem==='changed during scan')afterFirst=()=>fs.utimesSync(first,1,1);
+    if(problem==='stale target')afterFirst=()=>library.write(db=>db.exec("UPDATE works SET title='edited' WHERE id='42'"));
+    const before=rows(),revision=workRevision();
+    assert.equal(before.length,2);
+    const result=await inspectById(f,'42');
+    assert.deepEqual(rows(),before);
+    if(problem==='pending batch'||problem==='paused job')assert.equal(workRevision(),revision);
+    if(problem!=='no stamp')assert.equal(result.fileStatus,'blocked');
+  });
+}

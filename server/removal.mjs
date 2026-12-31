@@ -4,7 +4,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { catalogueRevision, confirmedSelection, visibleRecord } from './catalogue.mjs';
 import { removeMembership } from './memberships.mjs';
 import { createTrashAdapter } from './trash.mjs';
-import { registeredAssetProof, withWorkFiles } from './files.mjs';
+import { assertResourceCurrent, registeredAssetProof, withWorkFiles } from './files.mjs';
+import { child } from './rehearsal-files.mjs';
 import { failure } from './service-error.mjs';
 import { writeDurably } from './library.mjs';
 
@@ -133,6 +134,40 @@ function registerVerifiedOriginal(db, f, changeNs, restore) {
     changeNs,
     row.id
   );
+}
+// As with a verified return from the recycle bin, the previous URL must
+// expire. The caller holds the work lock and the inventory result transaction.
+export function refreshCheckedMedia(db, layout, workId, changes) {
+  if (!db.isTransaction || fileBusy(db, workId)) return false;
+  if (db.prepare(`SELECT 1 FROM download_batches b CROSS JOIN download_batch_items i ON i.batch=b.id
+      WHERE b.state IN ('pending','paused','waiting-auth','restore-auth') AND i.work_id=?
+        AND i.state IN ('pending','pending-removal')
+      UNION ALL SELECT 1 FROM backup_work_ids w JOIN backup_items i ON i.identity=w.identity
+      WHERE w.work_id=? AND w.live=1 AND i.owns_transfer=1 LIMIT 1`).get(workId,workId)) return false;
+  const home=db.prepare('SELECT body FROM archive_homes WHERE work_id=?').get(workId);
+  if(!home)return false;
+  const identity=JSON.parse(home.body).identity;
+  const seen=new Set();
+  layout.assertCurrent();
+  for(const {asset,verifiedStamp,homeIdentity} of changes){
+    if(asset.work_id!==workId || seen.has(asset.key) || !['image','video','audio'].includes(asset.kind) ||
+      identity?.dev!==homeIdentity.dev || identity?.ino!==homeIdentity.ino ||
+      registeredAssetProof(db,workId,asset)?.registeredChangeNs!==asset.registeredChangeNs) return false;
+    seen.add(asset.key);
+    try{
+      const file=child(layout.media,asset.relative_path);
+      const parent=fs.lstatSync(path.dirname(file),{bigint:true});
+      const stat=fs.lstatSync(file,{bigint:true});
+      if(file!==asset.file || String(parent.dev)!==identity.dev || String(parent.ino)!==identity.ino ||
+        String(stat.ctimeNs)!==verifiedStamp)return false;
+      assertResourceCurrent({store:{db},resource:asset,stat});
+    }catch(e){
+      if(e.code==='ERR_SQLITE_ERROR')throw e;
+      return false;
+    }
+  }
+  for(const {asset,verifiedStamp} of changes)registerVerifiedOriginal(db,asset,verifiedStamp,false);
+  return true;
 }
 function summary(db, b, offset = 0) {
   if (!Number.isSafeInteger(offset) || offset < 0) throw stale();
